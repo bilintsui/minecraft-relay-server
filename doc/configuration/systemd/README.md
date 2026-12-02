@@ -15,6 +15,8 @@ The supplied units enable `NoNewPrivileges`, clear `CapabilityBoundingSet`, and 
 
 The units allow writes to `/var/log/mcrelay`. If `log.filename` points elsewhere on the read-only host filesystem, create its parent directory, give the service user write access, and add the directory to `ReadWritePaths` in a drop-in.
 
+The supplied logrotate rules cover `/var/log/mcrelay/access.log`. For a custom log path, set up a matching rename/create rule with an owner and mode writable by the service. The listener picks up the new file on its next access entry or Metrics snapshot. [Log rotation and delivery](../../information/metrics.md#log-transport-and-operational-cautions)
+
 For a privileged listening port, grant the service `CAP_NET_BIND_SERVICE` with the following drop-in. The kernel's `net.ipv4.ip_unprivileged_port_start` sets the first unprivileged port in the network namespace and defaults to 1024. [Linux IP sysctl reference](https://docs.kernel.org/networking/ip-sysctl.html)
 
 ```ini
