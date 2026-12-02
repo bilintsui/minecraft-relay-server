@@ -8,6 +8,7 @@
 /* section: headers (library) */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -48,6 +49,7 @@ static int close_injected_fd = -1;
 static unsigned int writev_calls;
 static failure_schedule writev_failure;
 static int writev_injected_fd = -1;
+static int writev_last_fd = -1;
 
 /* section: functions (local) */
 static bool daemon_stderr_check(bool use_socket) {
@@ -233,13 +235,33 @@ static bool filter_test(const char *directory) {
 }
 
 static void log_file_cleanup(const char *directory) {
-	static const char *const names[] = { "append.log", "close.log", "concurrent.log", "link.log", "partial.log", "pipe.log", "real.log", "writev.log", "zero.log" };
+	static const char *const names[] = { "append.log", "close.log", "concurrent.log", "first.log", "link.log", "partial.log", "pipe.log", "real.log", "second.log", "writev.log", "zero.log" };
 	char filename[256];
 	for (size_t index = 0; index < sizeof(names) / sizeof(names[0]); index++) {
 		snprintf(filename, sizeof(filename), "%s/%s", directory, names[index]);
 		(void)unlink(filename);
 	}
 	(void)rmdir(directory);
+}
+
+static bool owned_path_test(const char *directory) {
+	char first[256], selected[256], overlong[PATH_MAX + 1];
+	snprintf(first, sizeof(first), "%s/first.log", directory);
+	strcpy(selected, first);
+	CHECK(log_file_follow(selected) == 0, "cannot follow the first path");
+	snprintf(selected, sizeof(selected), "%s/second.log", directory);
+	CHECK(file_seed(selected, ""), "cannot prepare the second path");
+	CHECK(MKSYS_LOG(first, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, "first") == 0 && fcntl(writev_last_fd, F_GETFD) != -1, "editing the caller's buffer detached the first path");
+	CHECK(MKSYS_LOG(selected, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, "one shot") == 0 && fcntl(writev_last_fd, F_GETFD) == -1 && errno == EBADF, "the second path was followed before selection");
+	CHECK(log_file_follow(selected) == 0, "cannot switch to the second path");
+	CHECK(MKSYS_LOG(selected, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, "second") == 0 && fcntl(writev_last_fd, F_GETFD) != -1, "the selected second path was not followed");
+	int active_fd = writev_last_fd;
+	memset(overlong, 'x', sizeof(overlong) - 1);
+	overlong[sizeof(overlong) - 1] = '\0';
+	CHECK(log_file_follow(overlong) == -1 && errno == ENAMETOOLONG && fcntl(active_fd, F_GETFD) != -1, "an oversized path disturbed the active descriptor");
+	CHECK(MKSYS_LOG(selected, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, "still active") == 0 && writev_last_fd == active_fd && fcntl(active_fd, F_GETFD) != -1, "the second path lost its binding");
+	CHECK(log_file_follow(NULL) == 0 && fcntl(active_fd, F_GETFD) == -1 && errno == EBADF, "ending the binding left the descriptor open");
+	return true;
 }
 
 static bool prefix_off_failure_test(const char *directory) {
@@ -415,6 +437,7 @@ static bool run_all_tests(const char *directory) {
 	CHECK(prefix_off_failure_test(directory), "prefix-off failure semantics failed");
 	CHECK(rlimit_failure_test(directory), "RLIMIT_FSIZE failure semantics failed");
 	CHECK(symlink_test(directory), "symlink policy failed");
+	CHECK(owned_path_test(directory), "log pathname ownership failed");
 	return true;
 }
 
@@ -436,6 +459,7 @@ int __wrap_close(int fd) {
 
 ssize_t __wrap_writev(int fd, const struct iovec *parts, int count) {
 	writev_calls++;
+	writev_last_fd = fd;
 	if (failure_schedule_hit(&writev_failure)) {
 		writev_injected_fd = fd;
 		errno = ENOSPC;

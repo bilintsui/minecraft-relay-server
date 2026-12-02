@@ -341,7 +341,7 @@ int main(int argc, char **argv) {
 		return config_load_status;
 	}
 	resolve_path(config->log.filename, working_directory, log_filename, sizeof(log_filename));
-	if (log_file_validate(log_filename) == -1) {
+	if (log_file_follow(log_filename) == -1) {
 		LOG(MKSYS_LEVEL_CRITICAL, "Error: Cannot write log to \"%s\".", config->log.filename);
 		config_destroy(config);
 		config_cache_destroy(&config_cache_candidate);

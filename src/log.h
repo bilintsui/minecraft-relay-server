@@ -41,6 +41,8 @@ typedef enum {
 } mksys_line_end;
 
 /* section: functions (exported) */
+/* Copy and follow the configured pathname. Only initial startup creates it. NULL releases the descriptor and selects per-entry worker opens. */
+int log_file_follow(const char *filename);
 int log_file_validate(const char *filename);
 /* Make writes to inherited daemon stderr pipes and sockets best-effort and nonblocking. */
 void log_stderr_prepare(void);

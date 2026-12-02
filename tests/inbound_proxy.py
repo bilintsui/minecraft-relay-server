@@ -32,7 +32,7 @@ def unused_port():
 
 
 class Relay:
-    def __init__(self, directory, binary, listen, backend, level, pheader, pheader_version):
+    def __init__(self, directory, binary, listen, backend, level, pheader, pheader_version, *, notify_socket=None):
         self.port = unused_port()
         self.log = directory / "access.log"
         self.config = directory / "config.json"
@@ -45,9 +45,12 @@ class Relay:
         if pheader_version is not None:
             self.settings["proxy"][0]["pheader_version"] = pheader_version
         self.config.write_text(json.dumps(self.settings))
+        env = {k: v for k, v in os.environ.items() if k != "NOTIFY_SOCKET"}
+        if notify_socket is not None:
+            env["NOTIFY_SOCKET"] = str(notify_socket)
         with self.console.open("w") as output:
             self.process = subprocess.Popen([binary, "run", "-c", str(self.config)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=output,
-                                            start_new_session=True, env={k: v for k, v in os.environ.items() if k != "NOTIFY_SOCKET"})
+                                            start_new_session=True, env=env)
 
     def connect(self):
         return socket.create_connection(("127.0.0.1", self.port), timeout=4)

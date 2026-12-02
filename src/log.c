@@ -8,6 +8,7 @@
 /* section: headers (library) */
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -36,6 +37,11 @@ typedef enum {
 } log_stderr_sink;
 
 /* section: global variables */
+static int listener_fd = -1;
+static char listener_filename[PATH_MAX];
+static bool listener_owned;
+static struct stat listener_status;
+static bool runtime_logging;
 static log_stderr_sink stderr_sink;
 
 /* section: functions (local) */
@@ -56,30 +62,90 @@ static void gettime(char *target, size_t target_size) {
 	target[target_length - 2] = ':';
 }
 
-/* Opens filename append-only and safely: the final path component must not be a symlink, only regular files pass, and a FIFO without a reader fails instead of blocking. The caller owns the descriptor. */
-static int log_fd_open(const char *filename) {
+static void log_fd_detach(void) {
+	if (listener_fd != -1) {
+		close(listener_fd);
+		listener_fd = -1;
+	}
+}
+
+static bool log_fd_finish(int fd, bool failed) {
+	if (fd == listener_fd) {
+		if (failed) {
+			log_fd_detach();
+		}
+	} else if (close(fd) == -1) {
+		failed = true;
+	}
+	return failed;
+}
+
+/* The final component must be a regular file. O_NONBLOCK also keeps opens of a substituted FIFO from stalling the listener. */
+static int log_fd_open(const char *filename, bool create, struct stat *status) {
 	int fd;
-	struct stat file_status;
 	if (filename == NULL) {
 		errno = EINVAL;
 		return -1;
 	}
-	fd = open(filename, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0666);
+	fd = open(filename, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | (create ? O_CREAT : 0), 0666);
 	if (fd == -1) {
 		return -1;
 	}
-	if (fstat(fd, &file_status) == -1) {
+	if (fd <= STDERR_FILENO) {
+		int moved = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+		int saved_errno = errno;
+		close(fd);
+		if (moved == -1) {
+			errno = saved_errno;
+			return -1;
+		}
+		fd = moved;
+	}
+	if (fstat(fd, status) == -1) {
 		int saved_errno = errno;
 		close(fd);
 		errno = saved_errno;
 		return -1;
 	}
-	if (!S_ISREG(file_status.st_mode)) {
+	if (!S_ISREG(status->st_mode)) {
 		close(fd);
 		errno = EIO;
 		return -1;
 	}
 	return fd;
+}
+
+static int log_fd_open_listener(bool create) {
+	listener_fd = log_fd_open(listener_filename, create, &listener_status);
+	if (listener_fd != -1) {
+		listener_owned = listener_status.st_uid == geteuid();
+	}
+	return listener_fd;
+}
+
+static int log_fd_select(const char *filename) {
+	struct stat status;
+	if (listener_filename[0] == '\0' || strcmp(listener_filename, filename) != 0) {
+		return log_fd_open(filename, !runtime_logging, &status);
+	}
+	if (listener_fd != -1) {
+		if (lstat(filename, &status) == -1) {
+			log_fd_detach();
+			return -1;
+		}
+		if (status.st_dev == listener_status.st_dev && status.st_ino == listener_status.st_ino && status.st_mode == listener_status.st_mode
+			&& status.st_uid == listener_status.st_uid && status.st_gid == listener_status.st_gid) {
+			/* A named ACL can revoke a non-owner's write access without changing any of these stat fields. */
+			if (!listener_owned && faccessat(AT_FDCWD, filename, W_OK, AT_EACCESS) == -1) {
+				log_fd_detach();
+				return -1;
+			}
+			return listener_fd;
+		}
+		log_fd_detach();
+	}
+	/* During rename/create only the rotator may create the replacement with its configured owner and mode. */
+	return log_fd_open_listener(false);
 }
 
 static size_t log_prefix(char *prefix, size_t size, const char *level) {
@@ -136,7 +202,7 @@ static int log_write(bool noprefix, const char *logfile, uint8_t maxlevel, mksys
 	}
 	const char *level_str = msglevel == MKSYS_LEVEL_CRITICAL ? "CRIT" : msglevel == MKSYS_LEVEL_WARNING ? "WARN" : "INFO";
 	if (strcmp(logfile, MKSYS_NOLOGFILE) != 0) {
-		int logfd = log_fd_open(logfile);
+		int logfd = log_fd_select(logfile);
 		if (logfd == -1) {
 			failed = true;
 		} else {
@@ -151,10 +217,7 @@ static int log_write(bool noprefix, const char *logfile, uint8_t maxlevel, mksys
 			do {
 				written = writev(logfd, parts, 3);
 			} while (written == -1 && errno == EINTR);
-			failed = written != (ssize_t)(parts[0].iov_len + parts[1].iov_len + 1);
-			if (close(logfd) == -1) {
-				failed = true;
-			}
+			failed = log_fd_finish(logfd, written != (ssize_t)(parts[0].iov_len + parts[1].iov_len + 1));
 		}
 	}
 	if (noprefix == MKSYS_PREFIX_OFF && !isatty(STDOUT_FILENO)) {
@@ -176,9 +239,27 @@ static int log_write(bool noprefix, const char *logfile, uint8_t maxlevel, mksys
 }
 
 /* section: functions (exported) */
+int log_file_follow(const char *filename) {
+	bool initial = !runtime_logging;
+	size_t length = filename == NULL ? 0 : strnlen(filename, sizeof(listener_filename));
+	if (length == sizeof(listener_filename)) {
+		errno = ENAMETOOLONG;
+		return -1;
+	}
+	log_fd_detach();
+	runtime_logging = true;
+	if (filename == NULL) {
+		listener_filename[0] = '\0';
+		return 0;
+	}
+	memcpy(listener_filename, filename, length + 1);
+	return log_fd_open_listener(initial) == -1 ? -1 : 0;
+}
+
 int log_file_validate(const char *filename) {
-	/* The safe open creates and keeps an empty regular file in place; the previous create-then-unlink probe left a symlink swap window. */
-	int fd = log_fd_open(filename);
+	struct stat status;
+	bool create = listener_filename[0] == '\0' || (filename != NULL && strcmp(filename, listener_filename) != 0);
+	int fd = log_fd_open(filename, create, &status);
 	if (fd == -1) {
 		return -1;
 	}

@@ -599,6 +599,7 @@ exit_code listener_run(conf *config, conf_cache *config_cache, const char *confi
 	}
 	exitcode = listener_loop(&context, &listener);
 cleanup:
+	log_file_follow(NULL);
 	listener_generation_destroy(&context);
 	config_cache_destroy(context.config_cache);
 	resolver_cache_destroy(context.dns_cache);

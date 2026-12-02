@@ -284,6 +284,9 @@ int listener_reload(listener_context *context, listener_socket *listener, listen
 				listener_metrics_timer_set(context, events, 0, config_logfull_old, config_maxlevel);
 			}
 			snprintf(context->log_filename, sizeof(context->log_filename), "%s", config_logfull_candidate);
+			if (strcmp(config_logfull_old, config_logfull_candidate) != 0) {
+				log_file_follow(context->log_filename);
+			}
 			config_cache_commit(context->config_cache, &config_cache_candidate);
 			primary_published = true;
 			if (metrics_effective_new && metrics_transition) {

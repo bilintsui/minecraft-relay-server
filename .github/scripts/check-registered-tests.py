@@ -11,6 +11,7 @@ REQUIRED_TESTS = {
     "inbound_proxy",
     "listener_assembly_proxy",
     "listener_assembly_proxy_v2",
+    "log_rotation",
     "metrics_report",
     "packaging_preflight",
     "packaging_purge",

@@ -141,6 +141,7 @@ listener_connection_progress listener_workers_dispatch(listener_connection *conn
 		listener_backoff();
 		return LISTENER_CONNECTION_PENDING;
 	}
+	log_file_follow(NULL);
 	listener_connections_close_except(connections, connection);
 	net_addrbundle client = listener_connection_client(connection);
 	_exit(listener_worker_run(connection->socket_fd, client, connection->inbound, connection->inbound_size, &snapshot, listener, events, listener_pid, context));

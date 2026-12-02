@@ -18,7 +18,7 @@ jobs:
       - name: Install toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential cmake libcjson-dev libsystemd-dev python3 haproxy
+          sudo apt-get install -y build-essential cmake libcjson-dev libsystemd-dev python3 haproxy logrotate
       - name: Build release
         run: |
           cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc -DDEBUG_MODE=OFF -DBUILD_TESTING=OFF -DUBSAN_TEST=OFF
@@ -27,7 +27,7 @@ jobs:
         run: |
           cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc -DDEBUG_MODE=ON -DBUILD_TESTING=ON -DUBSAN_TEST=ON
           cmake --build build-debug --parallel "$(nproc)"
-          python3 .github/scripts/check-registered-tests.py build-debug proxy_haproxy
+          python3 .github/scripts/check-registered-tests.py build-debug proxy_haproxy logrotate_stanzas
           ctest --test-dir build-debug --output-on-failure --parallel 4
       - name: Save failed test logs
         if: failure()
