@@ -15,6 +15,7 @@
 
 /* section: headers (project) */
 #include "basic.h"
+#include "connection/setup.h"
 #include "log.h"
 
 /* section: defines */
@@ -58,6 +59,32 @@ static bool log_escape_test_control_characters(void) {
 	CHECK(escape_check("a\x80\x9f\xff", "a\\x80\\x9f\\xff"), "non-ASCII bytes were not hex-escaped");
 	CHECK(escape_check("\xc3\xa4\xe4\xb8\xad", "\\xc3\\xa4\\xe4\\xb8\\xad"), "UTF-8 bytes were not hex-escaped");
 	CHECK(escape_check("a~b", "a~b"), "upper visible ASCII bound was modified");
+	return true;
+}
+
+static bool log_escape_test_long_access(void) {
+	static const char source[] = "src: 127.0.0.1:1234, ";
+	char details[8192 - (sizeof(source) - 1)];
+	memset(details, 'a', sizeof(details) - 2);
+	details[sizeof(details) - 2] = '\n';
+	details[sizeof(details) - 1] = '\0';
+	connection_setup_snapshot snapshot = { .log_level = MKSYS_LEVEL_INFORMATION };
+	strcpy(snapshot.log_filename, "/tmp/mcrelay-long-access-XXXXXX");
+	int fd = mkstemp(snapshot.log_filename);
+	CHECK(fd >= 0 && close(fd) == 0, "cannot create access log");
+	net_addrbundle client = { .family = AF_INET, .address.v4 = "127.0.0.1", .port = 1234 };
+	connection_setup_log_access(&snapshot, MKSYS_LEVEL_INFORMATION, &client, "%s", details);
+	FILE *file = fopen(snapshot.log_filename, "r");
+	unlink(snapshot.log_filename);
+	CHECK(file != NULL, "cannot read access log");
+	char line[8192 + 64];
+	bool complete = fgets(line, sizeof(line), file) != NULL && fgetc(file) == EOF && !ferror(file);
+	fclose(file);
+	CHECK(complete, "expected one long access record");
+	const char *body = strstr(line, source);
+	CHECK(body != NULL, "missing access prefix");
+	body += sizeof(source) - 1;
+	CHECK(strspn(body, "a") == sizeof(details) - 2 && strcmp(body + sizeof(details) - 2, "\\n\n") == 0, "long access record was truncated before escaping");
 	return true;
 }
 
@@ -144,5 +171,5 @@ static bool log_escape_test_terminal_line(void) {
 
 /* section: functions (entry point) */
 int main(void) {
-	return log_escape_test_arguments() && log_escape_test_control_characters() && log_escape_test_message_line() && log_escape_test_terminal_line() ? 0 : 1;
+	return log_escape_test_arguments() && log_escape_test_control_characters() && log_escape_test_long_access() && log_escape_test_message_line() && log_escape_test_terminal_line() ? 0 : 1;
 }

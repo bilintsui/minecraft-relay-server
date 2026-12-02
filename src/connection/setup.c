@@ -44,7 +44,7 @@ void connection_setup_log_access(const connection_setup_snapshot *snapshot, mksy
 	if (snapshot == NULL || level > snapshot->log_level || format == NULL || memchr(snapshot->log_filename, '\0', sizeof(snapshot->log_filename)) == NULL) {
 		return;
 	}
-	char details[BUFSIZ];
+	char details[LOG_MESSAGE_SIZE];
 	va_list args;
 	va_start(args, format);
 	int size = vsnprintf(details, sizeof(details), format, args);

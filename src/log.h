@@ -14,6 +14,9 @@
 #include <stdint.h>
 
 /* section: defines */
+/* Formatted access and diagnostic text, including its terminating NUL. */
+#define LOG_MESSAGE_SIZE	8192U
+
 /* log file alias */
 #define MKSYS_NOLOGFILE	""
 

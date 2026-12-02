@@ -82,6 +82,12 @@ static int log_fd_open(const char *filename) {
 	return fd;
 }
 
+static size_t log_prefix(char *prefix, size_t size, const char *level) {
+	char timestamp[32];
+	gettime(timestamp, sizeof(timestamp));
+	return (size_t)snprintf(prefix, size, "[%s] [%s] ", timestamp, level);
+}
+
 static bool log_stderr_write(bool noprefix, const char *message, mksys_line_end line_end) {
 	const char *prefix = noprefix ? "" : "[CRIT] ";
 	const char *ending = line_end == MKSYS_PARAGRAPH_END ? "\n\n" : "\n";
@@ -125,43 +131,29 @@ static int log_write(bool noprefix, const char *logfile, uint8_t maxlevel, mksys
 		message = "";
 	}
 	bool failed = false;
-	char level_str[8];
 	if (msglevel > maxlevel) {
 		return 0;
 	}
-	memset(level_str, 0, 8);
-	switch (msglevel) {
-		case MKSYS_LEVEL_CRITICAL:
-			strcpy(level_str, "CRIT");
-			break;
-		case MKSYS_LEVEL_WARNING:
-			strcpy(level_str, "WARN");
-			break;
-		default:
-			strcpy(level_str, "INFO");
-			break;
-	}
+	const char *level_str = msglevel == MKSYS_LEVEL_CRITICAL ? "CRIT" : msglevel == MKSYS_LEVEL_WARNING ? "WARN" : "INFO";
 	if (strcmp(logfile, MKSYS_NOLOGFILE) != 0) {
-		char time_str[32];
-		gettime(time_str, sizeof(time_str));
 		int logfd = log_fd_open(logfile);
 		if (logfd == -1) {
 			failed = true;
 		} else {
-			FILE *log_stream = fdopen(logfd, "a");
-			if (log_stream == NULL) {
-				close(logfd);
+			char prefix[48];
+			struct iovec parts[] = {
+				{ prefix, noprefix ? 0 : log_prefix(prefix, sizeof(prefix), level_str) },
+				{ (void *)message, strlen(message) },
+				{ (void *)"\n", 1 }
+			};
+			/* O_APPEND places prefix, escaped body and LF together even with other processes writing. Never replay a positive short append. */
+			ssize_t written;
+			do {
+				written = writev(logfd, parts, 3);
+			} while (written == -1 && errno == EINTR);
+			failed = written != (ssize_t)(parts[0].iov_len + parts[1].iov_len + 1);
+			if (close(logfd) == -1) {
 				failed = true;
-			} else {
-				if (noprefix == MKSYS_PREFIX_ON && fprintf(log_stream, "[%s] [%s] ", time_str, level_str) < 0) {
-					failed = true;
-				}
-				if (fprintf(log_stream, "%s\n", message) < 0) {
-					failed = true;
-				}
-				if (fclose(log_stream) != 0) {
-					failed = true;
-				}
 			}
 		}
 	}
@@ -212,9 +204,9 @@ void log_stderr_prepare(void) {
 }
 
 int mksysmsg(bool noprefix, const char *logfile, uint8_t maxlevel, mksys_level msglevel, mksys_line_end line_end, const char *format, ...) {
-	char format_line[BUFSIZ];
-	char rendered[BUFSIZ];
-	char escaped[BUFSIZ * 4 + 1];
+	char format_line[LOG_MESSAGE_SIZE];
+	char rendered[LOG_MESSAGE_SIZE];
+	char escaped[(LOG_MESSAGE_SIZE - 1) * 4 + 1];
 	va_list varlist;
 	size_t format_length = 0;
 	if (format == NULL) {

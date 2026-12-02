@@ -17,6 +17,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -42,10 +43,11 @@ typedef struct {
 } failure_schedule;
 
 /* section: global variables */
-static failure_schedule fclose_failure;
-static int fclose_injected_fd = -1;
-static failure_schedule fdopen_failure;
-static int fdopen_injected_fd = -1;
+static failure_schedule close_failure;
+static int close_injected_fd = -1;
+static unsigned int writev_calls;
+static failure_schedule writev_failure;
+static int writev_injected_fd = -1;
 
 /* section: functions (local) */
 static bool daemon_stderr_check(bool use_socket) {
@@ -166,20 +168,20 @@ static bool append_test(const char *directory) {
 	return true;
 }
 
-static bool fclose_failure_test(const char *directory) {
+static bool close_failure_test(const char *directory) {
 	char filename[256];
-	snprintf(filename, sizeof(filename), "%s/fclose.log", directory);
-	CHECK(log_file_validate(filename) == 0, "cannot prepare the fclose failure probe");
-	fclose_injected_fd = -1;
-	failure_schedule_set(&fclose_failure, true, 1, 2);
-	CHECK(mksysmsg(MKSYS_PREFIX_ON, filename, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, MKSYS_LINE_END, "close call zero") == 0, "fclose schedule failed before its range");
-	CHECK(mksysmsg(MKSYS_PREFIX_ON, filename, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, MKSYS_LINE_END, "close call one") == 1, "first scheduled fclose failure was not reported");
-	CHECK(mksysmsg(MKSYS_PREFIX_ON, filename, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, MKSYS_LINE_END, "close call two") == 1, "second scheduled fclose failure was not reported");
-	CHECK(mksysmsg(MKSYS_PREFIX_ON, filename, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, MKSYS_LINE_END, "close call three") == 0, "fclose schedule remained active past its range");
-	failure_schedule_set(&fclose_failure, false, 0, 0);
-	CHECK(fclose_injected_fd >= 0, "fclose failure was not injected");
+	snprintf(filename, sizeof(filename), "%s/close.log", directory);
+	CHECK(log_file_validate(filename) == 0, "cannot prepare the close failure probe");
+	close_injected_fd = -1;
+	failure_schedule_set(&close_failure, true, 1, 2);
+	CHECK(mksysmsg(MKSYS_PREFIX_ON, filename, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, MKSYS_LINE_END, "close call zero") == 0, "close schedule failed before its range");
+	CHECK(mksysmsg(MKSYS_PREFIX_ON, filename, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, MKSYS_LINE_END, "close call one") == 1, "first scheduled close failure was not reported");
+	CHECK(mksysmsg(MKSYS_PREFIX_ON, filename, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, MKSYS_LINE_END, "close call two") == 1, "second scheduled close failure was not reported");
+	CHECK(mksysmsg(MKSYS_PREFIX_ON, filename, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, MKSYS_LINE_END, "close call three") == 0, "close schedule remained active past its range");
+	failure_schedule_set(&close_failure, false, 0, 0);
+	CHECK(close_injected_fd >= 0, "close failure was not injected");
 	errno = 0;
-	CHECK(fcntl(fclose_injected_fd, F_GETFD) == -1 && errno == EBADF, "fclose injection leaked the log descriptor");
+	CHECK(fcntl(close_injected_fd, F_GETFD) == -1 && errno == EBADF, "close injection leaked the log descriptor");
 	CHECK(file_contains(filename, "close call zero") && file_contains(filename, "close call one") && file_contains(filename, "close call two") && file_contains(filename, "close call three"),
 		"post-close failure incorrectly implied that a line was absent");
 	return true;
@@ -204,22 +206,22 @@ static bool file_size(const char *filename, off_t *size) {
 	return true;
 }
 
-static bool fdopen_failure_test(const char *directory) {
+static bool writev_failure_test(const char *directory) {
 	char filename[256];
 	off_t initial_size;
 	off_t final_size;
-	snprintf(filename, sizeof(filename), "%s/fdopen.log", directory);
-	CHECK(log_file_validate(filename) == 0 && file_size(filename, &initial_size), "cannot prepare the fdopen failure probe");
-	fdopen_injected_fd = -1;
-	failure_schedule_set(&fdopen_failure, true, 0, 0);
-	int result = mksysmsg(MKSYS_PREFIX_ON, filename, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, MKSYS_LINE_END, "fdopen failure probe");
-	failure_schedule_set(&fdopen_failure, false, 0, 0);
-	CHECK(result == 1, "fdopen failure was not reported");
-	CHECK(fdopen_injected_fd >= 0, "fdopen failure was not injected");
+	snprintf(filename, sizeof(filename), "%s/writev.log", directory);
+	CHECK(log_file_validate(filename) == 0 && file_size(filename, &initial_size), "cannot prepare the writev failure probe");
+	writev_injected_fd = -1;
+	failure_schedule_set(&writev_failure, true, 0, 0);
+	int result = mksysmsg(MKSYS_PREFIX_ON, filename, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, MKSYS_LINE_END, "writev failure probe");
+	failure_schedule_set(&writev_failure, false, 0, 0);
+	CHECK(result == 1, "writev failure was not reported");
+	CHECK(writev_injected_fd >= 0, "writev failure was not injected");
 	errno = 0;
-	CHECK(fcntl(fdopen_injected_fd, F_GETFD) == -1 && errno == EBADF, "fdopen failure leaked the log descriptor");
-	CHECK(file_size(filename, &final_size) && final_size == initial_size, "fdopen failure wrote a log line");
-	CHECK(mksysmsg(MKSYS_PREFIX_ON, filename, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, MKSYS_LINE_END, "fdopen recovered") == 0, "logging did not recover after fdopen injection");
+	CHECK(fcntl(writev_injected_fd, F_GETFD) == -1 && errno == EBADF, "writev failure leaked the log descriptor");
+	CHECK(file_size(filename, &final_size) && final_size == initial_size, "writev failure wrote a log line");
+	CHECK(mksysmsg(MKSYS_PREFIX_ON, filename, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, MKSYS_LINE_END, "writev recovered") == 0, "logging did not recover after writev injection");
 	return true;
 }
 
@@ -231,7 +233,7 @@ static bool filter_test(const char *directory) {
 }
 
 static void log_file_cleanup(const char *directory) {
-	static const char *const names[] = { "append.log", "fdopen.log", "fclose.log", "partial.log", "pipe.log", "real.log", "link.log", "zero.log" };
+	static const char *const names[] = { "append.log", "close.log", "concurrent.log", "link.log", "partial.log", "pipe.log", "real.log", "writev.log", "zero.log" };
 	char filename[256];
 	for (size_t index = 0; index < sizeof(names) / sizeof(names[0]); index++) {
 		snprintf(filename, sizeof(filename), "%s/%s", directory, names[index]);
@@ -254,6 +256,55 @@ static bool process_wait_success(pid_t process_id) {
 		waited = waitpid(process_id, &status, 0);
 	} while (waited == -1 && errno == EINTR);
 	return waited == process_id && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS;
+}
+
+static bool concurrent_append_test(const char *directory) {
+	enum { WRITERS = 4, RECORDS = 24, PAYLOAD = 7000 };
+	bool seen[WRITERS][RECORDS] = { { false } };
+	int gate[2];
+	pid_t pids[WRITERS];
+	char filename[256];
+	snprintf(filename, sizeof(filename), "%s/concurrent.log", directory);
+	CHECK(pipe(gate) == 0, "cannot create the append barrier");
+	for (unsigned int i = 0; i < WRITERS; i++) {
+		pids[i] = fork();
+		CHECK(pids[i] >= 0, "cannot start a concurrent writer");
+		if (pids[i] == 0) {
+			close(gate[1]);
+			char payload[PAYLOAD + 1];
+			memset(payload, 'A' + (int)i, PAYLOAD);
+			payload[PAYLOAD] = '\0';
+			char byte;
+			if (read(gate[0], &byte, 1) != 0) {
+				_exit(1);
+			}
+			close(gate[0]);
+			writev_calls = 0;
+			for (unsigned int n = 0; n < RECORDS; n++) {
+				if (mksysmsg(MKSYS_PREFIX_OFF, filename, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, MKSYS_LINE_END, "%u/%02u %s", i, n, payload) != 0) {
+					_exit(1);
+				}
+			}
+			_exit(writev_calls == RECORDS ? 0 : 1);
+		}
+	}
+	close(gate[0]);
+	close(gate[1]);
+	for (unsigned int i = 0; i < WRITERS; i++) {
+		CHECK(process_wait_success(pids[i]), "writer did not append once per line");
+	}
+	FILE *file = fopen(filename, "r");
+	CHECK(file != NULL, "cannot reopen concurrent output");
+	char line[PAYLOAD + 8];
+	for (size_t n = 0; n < WRITERS * RECORDS; n++) {
+		unsigned int writer, record;
+		CHECK(fgets(line, sizeof(line), file) != NULL && strlen(line) == PAYLOAD + 6 && sscanf(line, "%u/%u", &writer, &record) == 2, "broken concurrent record");
+		CHECK(writer < WRITERS && record < RECORDS && !seen[writer][record], "duplicate concurrent record");
+		seen[writer][record] = true;
+		CHECK(line[4] == ' ' && strspn(line + 5, (char[2]){ (char)('A' + writer), '\0' }) == PAYLOAD && line[PAYLOAD + 5] == '\n', "interleaved payload or line ending");
+	}
+	CHECK(fgetc(file) == EOF && !ferror(file) && fclose(file) == 0, "extra concurrent output");
+	return true;
 }
 
 static bool console_failure_test(void) {
@@ -352,14 +403,15 @@ static bool symlink_test(const char *directory) {
 
 static bool run_all_tests(const char *directory) {
 	CHECK(append_test(directory), "append semantics failed");
+	CHECK(concurrent_append_test(directory), "concurrent append semantics failed");
 	CHECK(console_failure_test(), "console failure semantics failed");
 	CHECK(daemon_stderr_test(false), "daemon pipe diagnostics failed");
 	CHECK(daemon_stderr_test(true), "daemon socket diagnostics failed");
 	CHECK(directory_test(directory), "directory policy failed");
-	CHECK(fdopen_failure_test(directory), "fdopen failure semantics failed");
+	CHECK(writev_failure_test(directory), "writev failure semantics failed");
 	CHECK(fifo_test(directory), "FIFO policy failed");
 	CHECK(filter_test(directory), "filter semantics failed");
-	CHECK(fclose_failure_test(directory), "fclose failure semantics failed");
+	CHECK(close_failure_test(directory), "close failure semantics failed");
 	CHECK(prefix_off_failure_test(directory), "prefix-off failure semantics failed");
 	CHECK(rlimit_failure_test(directory), "RLIMIT_FSIZE failure semantics failed");
 	CHECK(symlink_test(directory), "symlink policy failed");
@@ -367,29 +419,29 @@ static bool run_all_tests(const char *directory) {
 }
 
 /* section: functions (exported) */
-int __real_fclose(FILE *stream);
-FILE *__real_fdopen(int fd, const char *mode);
+int __real_close(int fd);
+ssize_t __real_writev(int fd, const struct iovec *parts, int count);
 
-int __wrap_fclose(FILE *stream) {
-	int fd = fileno(stream);
-	int result = __real_fclose(stream);
-	if (failure_schedule_hit(&fclose_failure)) {
-		fclose_injected_fd = fd;
+int __wrap_close(int fd) {
+	int result = __real_close(fd);
+	if (failure_schedule_hit(&close_failure)) {
+		close_injected_fd = fd;
 		if (result == 0) {
 			errno = EIO;
-			return EOF;
+			return -1;
 		}
 	}
 	return result;
 }
 
-FILE *__wrap_fdopen(int fd, const char *mode) {
-	if (failure_schedule_hit(&fdopen_failure)) {
-		fdopen_injected_fd = fd;
-		errno = EMFILE;
-		return NULL;
+ssize_t __wrap_writev(int fd, const struct iovec *parts, int count) {
+	writev_calls++;
+	if (failure_schedule_hit(&writev_failure)) {
+		writev_injected_fd = fd;
+		errno = ENOSPC;
+		return -1;
 	}
-	return __real_fdopen(fd, mode);
+	return __real_writev(fd, parts, count);
 }
 
 /* section: functions (entry point) */

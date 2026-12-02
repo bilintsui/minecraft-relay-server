@@ -99,12 +99,12 @@ static assembly_timer_fault assembly_timer_fault_get(void) {
 	return assembly_fault;
 }
 
-static bool assembly_timer_log_matches(FILE *stream) {
+static bool assembly_timer_log_matches(int fd) {
 	int saved_errno = errno;
 	const char *expected = getenv(ASSEMBLY_TIMER_LOG_ENV);
 	char filename[64];
 	char target[PATH_MAX];
-	int count = snprintf(filename, sizeof(filename), "/proc/self/fd/%d", fileno(stream));
+	int count = snprintf(filename, sizeof(filename), "/proc/self/fd/%d", fd);
 	ssize_t size = count > 0 && (size_t)count < sizeof(filename) ? readlink(filename, target, sizeof(target) - 1U) : -1;
 	bool result = false;
 	if (size >= 0) {
@@ -173,16 +173,6 @@ int __wrap_close(int fd) {
 	return result;
 }
 
-int __wrap_fclose(FILE *stream) {
-	if (assembly_expired && !assembly_io_delayed && assembly_timer_fault_get() == ASSEMBLY_TIMER_LOG_DELAY && assembly_timer_log_matches(stream)) {
-		assembly_io_delayed = true;
-		assembly_timer_event_send(ASSEMBLY_TIMER_LOG_BEGIN, fileno(stream), 0, 0, 0, NULL, 0);
-		assembly_timer_pause();
-		assembly_timer_event_send(ASSEMBLY_TIMER_LOG_END, fileno(stream), 0, 0, 0, NULL, 0);
-	}
-	return __real_fclose(stream);
-}
-
 ssize_t __wrap_read(int fd, void *buffer, size_t size) {
 	ssize_t result = __real_read(fd, buffer, size);
 	if (fd == assembly_timer_fd && assembly_socket_fd >= 0 && result == (ssize_t)sizeof(uint64_t)) {
@@ -233,4 +223,14 @@ int __wrap_timerfd_settime(int fd, int flags, const struct itimerspec *value, st
 	int result = __real_timerfd_settime(fd, flags, &setting, old_value);
 	assembly_timer_event_send(ASSEMBLY_TIMER_ARMED, fd, flags, result, errno, &setting, 0);
 	return result;
+}
+
+ssize_t __wrap_writev(int fd, const struct iovec *parts, int count) {
+	if (assembly_expired && !assembly_io_delayed && assembly_timer_fault_get() == ASSEMBLY_TIMER_LOG_DELAY && assembly_timer_log_matches(fd)) {
+		assembly_io_delayed = true;
+		assembly_timer_event_send(ASSEMBLY_TIMER_LOG_BEGIN, fd, 0, 0, 0, NULL, 0);
+		assembly_timer_pause();
+		assembly_timer_event_send(ASSEMBLY_TIMER_LOG_END, fd, 0, 0, 0, NULL, 0);
+	}
+	return __real_writev(fd, parts, count);
 }

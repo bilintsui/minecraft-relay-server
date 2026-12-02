@@ -12,9 +12,9 @@
 /* section: headers (library) */
 #include <stdbool.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <time.h>
 
 /* section: defines */
@@ -64,10 +64,10 @@ typedef struct {
 int __real_accept4(int socket_fd, struct sockaddr *address, socklen_t *address_size, int flags);
 int __real_clock_gettime(clockid_t clock_id, struct timespec *value);
 int __real_close(int fd);
-int __real_fclose(FILE *stream);
 ssize_t __real_read(int fd, void *buffer, size_t size);
 ssize_t __real_recv(int fd, void *buffer, size_t size, int flags);
 int __real_timerfd_create(int clock_id, int flags);
 int __real_timerfd_settime(int fd, int flags, const struct itimerspec *value, struct itimerspec *old_value);
+ssize_t __real_writev(int fd, const struct iovec *parts, int count);
 
 #endif
