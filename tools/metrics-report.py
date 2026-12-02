@@ -183,6 +183,7 @@ class Batch:
     time: object
     rows: dict = field(default_factory=dict)
     bad: bool = False
+    byte_count: int = 0
 
 
 @dataclass
@@ -197,6 +198,7 @@ class Instance:
     peaks: dict = field(default_factory=dict)
     unknown: set = field(default_factory=set)
     count: int = 0
+    snapshot_bytes: int = 0
     reasons: Counter = field(default_factory=Counter)
     interval_min: object = None
     interval_max: object = None
@@ -208,7 +210,7 @@ class Report:
         self.max_instances = max_instances
         self.instances = {}
         self.banners = {}
-        self.counts = Counter()
+        self.counts = Counter(input_bytes=0, metrics_bytes=0)
         self.errors = Counter()
         self.warnings = Counter()
         self.examples = []
@@ -246,7 +248,8 @@ class Report:
             if batch is not None:
                 batch.bad = True
 
-    def consume(self, raw, location, oversized=False):
+    def consume(self, raw, location, byte_count):
+        self.counts["input_bytes"] += byte_count
         self.counts["physical_lines"] += 1
         terminated = raw.endswith(b"\n")
         line = raw[:-1] if terminated else raw
@@ -255,8 +258,9 @@ class Report:
             self.counts["ignored_lines"] += 1
             return
         stamp, level, encoded = match.groups()
-        reserved = encoded.startswith((b"metrics schema=", b"resolver_helper", b"Starting mcrelay "))
-        if not reserved:
+        if encoded.startswith(b"metrics schema="):
+            self.counts["metrics_bytes"] += byte_count
+        elif not encoded.startswith((b"resolver_helper", b"Starting mcrelay ")):
             self.counts["ignored_lines"] += 1
             return
         try:
@@ -265,7 +269,7 @@ class Report:
         except (UnicodeError, ValueError):
             self.bad_record("invalid_prefix_or_encoding", location, encoded.decode("ascii", "replace"), None)
             return
-        if oversized or not terminated or len(encoded) > MAX_MESSAGE_BYTES or b"\r" in encoded or b"\0" in encoded:
+        if byte_count > MAX_RECORD_BYTES or not terminated or len(encoded) > MAX_MESSAGE_BYTES or b"\r" in encoded or b"\0" in encoded:
             self.bad_record("invalid_physical_record", location, message, time)
             return
         if message.startswith("Starting mcrelay "):
@@ -344,6 +348,7 @@ class Report:
             batch.bad = True
         else:
             batch.rows[identity] = row
+            batch.byte_count += byte_count
 
     def invariant_errors(self, state, batch):
         rows = batch.rows
@@ -388,6 +393,7 @@ class Report:
         if batch.bad:
             self.counts["rejected_snapshots"] += 1
             return
+        state.snapshot_bytes += batch.byte_count
         if state.first is None:
             if batch.sequence == 1 and batch.rows[("meta",)]["reason"] == "startup" and state.startup is not None:
                 state.version, state.version_source = state.startup
@@ -476,13 +482,16 @@ class Report:
                 "first": {"seq": state.first.sequence, "time": state.first.time, "reason": state.first.rows[("meta",)]["reason"]},
                 "last": {"seq": state.last.sequence, "time": state.last.time, "reason": state.last.rows[("meta",)]["reason"]},
                 "complete_snapshots": state.count, "reasons": dict(state.reasons), "span_seconds": span_ms / 1000 if span_ms >= 0 else None,
+                "complete_snapshot_bytes": state.snapshot_bytes, "mean_snapshot_bytes": state.snapshot_bytes / state.count,
                 "sequence_gaps": state.gaps,
                 "periodic_spacing_ms": {"min": state.interval_min, "max": state.interval_max},
                 "counter_deltas": deltas, "current": current, "lifetime_peaks": {key: value for key, value in state.peaks.items() if key.endswith("_high_water")},
                 "sampled_gauge_peaks": {key: state.peaks[key] for key in current if not key.endswith("_high_water")},
                 "limits": limits, "histograms": histograms,
             })
+        input_bytes = self.counts["input_bytes"]
         return {"report_schema": 1, "ok": not self.errors, "counts": dict(self.counts), "errors": dict(self.errors), "warnings": dict(self.warnings),
+                "metrics_byte_percent": 100 * self.counts["metrics_bytes"] / input_bytes if input_bytes else None,
                 "issue_examples": self.examples, "helper_events": dict(self.helper_events), "helper_failure_events": dict(self.helper_failures),
                 "instances": instances, "aggregate_counter_deltas": aggregate,
                 "notes": ["Counter deltas use the first complete snapshot of each instance as baseline; incomplete snapshots are excluded.",
@@ -559,15 +568,14 @@ def read_inputs(paths, report):
                 if not line:
                     break
                 number += 1
-                report.counts["input_bytes"] += len(line)
-                oversized = len(line) > MAX_RECORD_BYTES
-                if oversized and not line.endswith(b"\n"):
+                byte_count = len(line)
+                if byte_count > MAX_RECORD_BYTES and not line.endswith(b"\n"):
                     while True:
                         tail = stream.readline(MAX_RECORD_BYTES + 1)
-                        report.counts["input_bytes"] += len(tail)
+                        byte_count += len(tail)
                         if not tail or tail.endswith(b"\n"):
                             break
-                report.consume(line, {"input": name, "line": number}, oversized)
+                report.consume(line, {"input": name, "line": number}, byte_count)
 
 
 def compact_rows(report):
@@ -580,7 +588,9 @@ def compact_rows(report):
                "workers_high_water": item["lifetime_peaks"]["listener.workers_high_water"],
                "jobs_high_water": item["lifetime_peaks"]["capacity/supervisor.jobs_high_water"],
                "cache_owned_bytes_high_water": item["lifetime_peaks"]["capacity/storage.cache_owned_bytes_high_water"],
-               **{key: delta["meta." + key] for key in DELIVERY}}
+               **{key: delta["meta." + key] for key in DELIVERY},
+               "complete_snapshot_bytes": item["complete_snapshot_bytes"], "mean_snapshot_bytes": item["mean_snapshot_bytes"],
+               "periodic_spacing_min_ms": item["periodic_spacing_ms"]["min"], "periodic_spacing_max_ms": item["periodic_spacing_ms"]["max"]}
 
 
 def main(argv=None):
@@ -615,11 +625,19 @@ def main(argv=None):
         print("Snapshots: {} complete, {} rejected; helper events: {}".format(result["counts"].get("complete_snapshots", 0),
               result["counts"].get("rejected_snapshots", 0), sum(result["helper_events"].values())))
         print("Validation: {} errors, {} warnings".format(sum(result["errors"].values()), sum(result["warnings"].values())))
+        share = result["metrics_byte_percent"]
+        percent_text = "unavailable" if share is None else "{:.2f}%".format(share)
+        print("Metrics log volume: {} of {} uncompressed input bytes ({})".format(result["counts"]["metrics_bytes"], result["counts"]["input_bytes"], percent_text))
         print("Helper observations: {}; failures: {}".format(result["helper_events"], result["helper_failure_events"]))
         for row in compact_rows(result):
             print("\n{}  version={}".format(row["instance"], row["version"] or "unknown"))
             print("  {} -> {}; {} snapshots; {} seconds; {} sequence gaps".format(row["first_time"] or "unknown time", row["last_time"] or "unknown time",
                   row["snapshots"], row["span_seconds"], row["sequence_gaps"]))
+            print("  Complete snapshots: {} bytes total, {:.2f} bytes per snapshot".format(row["complete_snapshot_bytes"], row["mean_snapshot_bytes"]))
+            if row["periodic_spacing_min_ms"] is None:
+                print("  Periodic spacing: unavailable")
+            else:
+                print("  Periodic spacing: {} to {} ms".format(row["periodic_spacing_min_ms"], row["periodic_spacing_max_ms"]))
             print("  Counter deltas: accepted={}, worker spawns={}; {}".format(row["accepted_delta"], row["worker_spawn_delta"],
                   ", ".join("{}={}".format(key, row[key]) for key in DELIVERY)))
             print("  Lifetime peaks: connections={}, workers={}, jobs={}, cache owned bytes={}".format(row["connections_high_water"],

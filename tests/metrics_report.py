@@ -344,10 +344,20 @@ class MetricsReportTests(unittest.TestCase):
         text = self.run_tool(paths=paths, format="text").stdout.decode()
         self.assertIn("4 complete", text)
         self.assertIn("version=unknown", text)
+        metrics_bytes = sum(map(len, BATCHES))
+        self.assertIn("Metrics log volume: {} of {} uncompressed input bytes ({:.2f}%)".format(metrics_bytes, len(DATA), 100 * metrics_bytes / len(DATA)), text)
+        first_bytes = len(BATCHES[0]) + len(BATCHES[1])
+        self.assertIn("Complete snapshots: {} bytes total, {:.2f} bytes per snapshot".format(first_bytes, first_bytes / 2), text)
+        self.assertIn("Periodic spacing: unavailable", text)
+        self.assertIn("Periodic spacing: 900000 to 900000 ms", text)
         result = self.run_tool(paths=paths, format="csv")
         rows = list(csv.DictReader(io.StringIO(result.stdout.decode())))
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[0]["accepted_delta"], "0")
+        self.assertEqual(int(rows[0]["complete_snapshot_bytes"]), first_bytes)
+        self.assertEqual(float(rows[0]["mean_snapshot_bytes"]), first_bytes / 2)
+        self.assertEqual((rows[0]["periodic_spacing_min_ms"], rows[0]["periodic_spacing_max_ms"]), ("", ""))
+        self.assertEqual((rows[1]["periodic_spacing_min_ms"], rows[1]["periodic_spacing_max_ms"]), ("900000", "900000"))
         self.assertEqual([path.read_bytes() for path in paths], before)
 
     def test_resource_and_input_failures(self):
@@ -355,6 +365,12 @@ class MetricsReportTests(unittest.TestCase):
         self.run_tool(gzip.compress(DATA, mtime=0)[:-5], expected=2)
         self.run_tool(extra=("--max-instances", "1"), expected=2)
         self.run_tool(b"ordinary log\n", expected=1)
+
+    def test_periodic_spacing_extrema_in_text(self):
+        third = BATCHES[3].replace(b" seq=2 ", b" seq=3 ")
+        third = replace_fields(third, b" family=meta ", uptime_ms=1800155)
+        text = self.run_tool(BATCHES[2] + BATCHES[3] + third, format="text").stdout.decode()
+        self.assertIn("Periodic spacing: 900000 to 900003 ms", text)
 
     def test_route_conservation(self):
         first = replace_fields(BATCHES[0], b" family=route instance=101-1000-0 request_mode=short ", requests_started=999)
@@ -366,6 +382,12 @@ class MetricsReportTests(unittest.TestCase):
         second.write_bytes(gzip.compress((FIXTURES / "rotation-2.log").read_bytes(), mtime=0))
         report = self.run_tool(paths=[FIXTURES / "rotation-1.log", second])
         self.assertEqual(report["counts"]["complete_snapshots"], 4)
+        self.assertEqual(report["counts"]["input_bytes"], len(DATA))
+        self.assertEqual(report["counts"]["metrics_bytes"], sum(map(len, BATCHES)))
+        self.assertAlmostEqual(report["metrics_byte_percent"], 100 * sum(map(len, BATCHES)) / len(DATA))
+        for item, expected in zip(report["instances"], [len(BATCHES[0]) + len(BATCHES[1]), len(BATCHES[2]) + len(BATCHES[3])]):
+            self.assertEqual(item["complete_snapshot_bytes"], expected)
+            self.assertEqual(item["mean_snapshot_bytes"], expected / 2)
 
     def test_saturation_is_not_an_exact_zero_delta(self):
         last = replace_fields(BATCHES[1], b" family=meta ", missed_intervals=(1 << 64) - 1)
@@ -482,6 +504,30 @@ class MetricsReportTests(unittest.TestCase):
         oversized = METRICS[0][:-1] + b" ignored=" + b"x" * 70000 + b"\n"
         report = self.run_tool(oversized + b"".join(METRICS[1:48]), expected=1)
         self.assertIn("invalid_physical_record", report["errors"])
+
+    def test_volume_includes_rejected_metrics_and_full_physical_lines(self):
+        ordinary = b"[] [INFO] access text: metrics schema=1 " + b"x" * 70000 + b"\n"
+        unknown = b"[] [INFO] metrics schema=2 example=1\n"
+        # The extra unterminated row invalidates the second otherwise complete snapshot.
+        oversized = METRICS[48].rstrip(b"\n") + b" extra=" + b"x" * 150000
+        metrics = BATCHES[0] + unknown + BATCHES[1] + oversized
+        report = self.run_tool(ordinary + metrics, expected=1)
+        self.assertEqual(report["counts"]["rejected_snapshots"], 1)
+        self.assertEqual(report["counts"]["input_bytes"], len(ordinary) + len(metrics))
+        self.assertEqual(report["counts"]["metrics_bytes"], len(metrics))
+        self.assertAlmostEqual(report["metrics_byte_percent"], 100 * len(metrics) / (len(ordinary) + len(metrics)))
+        item, = report["instances"]
+        self.assertEqual(item["complete_snapshots"], 1)
+        self.assertEqual(item["complete_snapshot_bytes"], len(BATCHES[0]))
+        self.assertEqual(item["mean_snapshot_bytes"], len(BATCHES[0]))
+
+    def test_volume_without_metrics(self):
+        for data, percent in [(b"", None), (b"just an access log\n", 0)]:
+            with self.subTest(input_bytes=len(data)):
+                report = self.run_tool(data, expected=1)
+                self.assertEqual(report["counts"]["input_bytes"], len(data))
+                self.assertEqual(report["counts"]["metrics_bytes"], 0)
+                self.assertEqual(report["metrics_byte_percent"], percent)
 
 
 if __name__ == "__main__":
