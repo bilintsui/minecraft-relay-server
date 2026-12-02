@@ -11,6 +11,7 @@
 
 /* section: headers (library) */
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 /* section: defines */
@@ -28,6 +29,22 @@
 #define MKSYS_LOG(logfile, maxlevel, lvl, ...)	mksysmsg(MKSYS_PREFIX_ON, logfile, maxlevel, lvl, MKSYS_LINE_END, __VA_ARGS__)
 
 /* section: types */
+typedef struct {
+	size_t end;
+	bool console_failed;
+} log_batch_row;
+
+/* Both calls require a non-NULL batch. Set filename and rows to non-NULL pointers, provide row_limit entries in rows, and zero the remaining members before the first call. */
+typedef struct {
+	const char *filename;
+	log_batch_row *rows;
+	size_t row_limit;
+	size_t count;
+	char *data;
+	size_t length;
+	size_t capacity;
+} log_batch;
+
 /* Ordered by verbosity; keep the configured levels in this order. */
 typedef enum {
 	MKSYS_LEVEL_CRITICAL,
@@ -41,6 +58,10 @@ typedef enum {
 } mksys_line_end;
 
 /* section: functions (exported) */
+/* Append the buffered rows, release the byte buffer, and return the number of rows with a sink error. */
+size_t log_batch_finish(log_batch *batch);
+/* message must be non-NULL even when length is zero, and must contain at least length readable bytes. */
+int log_batch_info(log_batch *batch, const char *message, size_t length);
 /* Copy and follow the configured pathname. Only initial startup creates it. NULL releases the descriptor and selects per-entry worker opens. */
 int log_file_follow(const char *filename);
 int log_file_validate(const char *filename);

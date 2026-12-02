@@ -15,6 +15,7 @@
 
 /* section: headers (project) */
 #include "listener/metrics.h"
+#include "log.h"
 
 /* section: functions (local) */
 static uint64_t nanoseconds(clockid_t clock) {
@@ -124,6 +125,10 @@ int main(int argc, char **argv) {
 	if (!listener_metrics_runtime_init(&runtime, getpid(), &now)) {
 		goto cleanup;
 	}
+	if (strcmp(argv[1], MKSYS_NOLOGFILE) != 0 && log_file_follow(argv[1]) == -1) {
+		perror("cannot open snapshot log");
+		goto cleanup;
+	}
 	for (size_t index = 0; index < iterations + 10; index++) {
 		uint64_t cpu_start = nanoseconds(CLOCK_PROCESS_CPUTIME_ID);
 		uint64_t wall_start = nanoseconds(CLOCK_MONOTONIC);
@@ -156,6 +161,7 @@ int main(int argc, char **argv) {
 	output = NULL;
 
 cleanup:
+	log_file_follow(NULL);
 	if (output != NULL) {
 		fclose(output);
 	}

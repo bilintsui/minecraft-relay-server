@@ -21,21 +21,28 @@
 #define AUDIT_TEXT_LIMIT	8192
 
 /* section: types */
+enum {
+	LOG_MESSAGE_ROOT,
+	LOG_BATCH_ROOT,
+	LOG_ROOT_COUNT
+};
+
 typedef struct {
 	size_t begin;
 	size_t end;
 } audit_span;
 
 typedef struct {
+	size_t batch_call_count;
 	size_t call_count;
 	size_t config_binding_count;
 	size_t config_definition_count;
 	size_t config_message_count;
-	size_t declaration_count;
-	size_t definition_count;
+	size_t declaration_count[LOG_ROOT_COUNT];
+	size_t definition_count[LOG_ROOT_COUNT];
 	size_t direct_root_call_count;
-	size_t exception_count[7];
-	size_t macro_definition_count[6];
+	size_t exception_count[6];
+	size_t macro_definition_count[7];
 	bool quiet;
 	size_t startup_count;
 } audit_state;
@@ -65,12 +72,12 @@ static const log_exception log_exceptions[] = {
 	{ "config_errmsg((conf_error)errno)", "%s%s%s", "src/listener/reload.c" },
 	{ "config_errmsg(config_error)", "%s%s", "src/main.c" },
 	{ "config_errmsg(config_error)", "%s", "src/main.c" },
-	{ "helper_line", "%s", "src/listener/metrics.c" },
-	{ "metrics_line", "%s", "src/listener/metrics.c" }
+	{ "helper_line", "%s", "src/listener/metrics.c" }
 };
 
 static const log_symbol log_symbols[] = {
 	{ NULL, NULL, 5, "mksysmsg" },
+	{ NULL, NULL, 0, "log_batch_info" },
 	{ "#defineMKSYS_LOG(logfile,maxlevel,lvl,...)mksysmsg(MKSYS_PREFIX_ON,logfile,maxlevel,lvl,MKSYS_LINE_END,__VA_ARGS__)", "src/log.h", 3, "MKSYS_LOG" },
 	{ "#defineCONNECTION_SETUP_LOG(snapshot,lvl,...)MKSYS_LOG((snapshot)->log_filename,(snapshot)->log_level,lvl,__VA_ARGS__)", "src/connection/setup.h", 2, "CONNECTION_SETUP_LOG" },
 	{ "#defineLOG(lvl,...)MKSYS_LOG(MKSYS_NOLOGFILE,MKSYS_LEVEL_ALL,lvl,__VA_ARGS__)", "src/main.c", 1, "LOG" },
@@ -105,14 +112,21 @@ static bool audit_finalize(const audit_state *state) {
 		fprintf(stderr, "log audit startup emitter mismatch: %zu\n", state->startup_count);
 		return false;
 	}
-	if (state->call_count == 0 || state->definition_count != 1 || state->declaration_count != 1 || state->direct_root_call_count != 6
+	for (size_t i = 0; i < LOG_ROOT_COUNT; i++) {
+		if (state->definition_count[i] != 1 || state->declaration_count[i] != 1) {
+			fprintf(stderr, "log audit %s: definitions=%zu declarations=%zu\n", log_symbols[i].name, state->definition_count[i], state->declaration_count[i]);
+			return false;
+		}
+	}
+	if (state->call_count == 0 || state->direct_root_call_count != 5 || state->batch_call_count != 1
 		|| state->config_binding_count != 1 || state->config_definition_count != 1 || state->config_message_count == 0) {
-		fprintf(stderr, "log audit inventory mismatch: calls=%zu root_calls=%zu definitions=%zu declarations=%zu binding=%zu config_definition=%zu config_messages=%zu\n",
-			state->call_count, state->direct_root_call_count, state->definition_count, state->declaration_count, state->config_binding_count, state->config_definition_count,
-			state->config_message_count);
+		fprintf(stderr,
+			"log audit inventory mismatch: calls=%zu root_calls=%zu batch_calls=%zu binding=%zu config_definition=%zu config_messages=%zu\n",
+			state->call_count, state->direct_root_call_count, state->batch_call_count, state->config_binding_count, state->config_definition_count, state->config_message_count
+		);
 		return false;
 	}
-	for (size_t index = 1; index < ARRAY_SIZE(log_symbols); index++) {
+	for (size_t index = LOG_ROOT_COUNT; index < ARRAY_SIZE(log_symbols); index++) {
 		if (state->macro_definition_count[index] != 1) {
 			fprintf(stderr, "log audit macro definition mismatch for %s: %zu\n", log_symbols[index].name, state->macro_definition_count[index]);
 			return false;
@@ -457,7 +471,7 @@ static bool call_arguments_parse(const char *text, size_t size, size_t open, cal
 	return audit_error(state, path, open, "unterminated logging call");
 }
 
-static bool mksysmsg_declaration_audit(const char *text, size_t size, size_t identifier_begin, size_t open, const char *path, bool *classified, audit_state *state) {
+static bool log_declaration_audit(const char *text, size_t size, size_t identifier_begin, size_t open, int symbol, const char *path, bool *classified, audit_state *state) {
 	size_t line_begin = identifier_begin;
 	while (line_begin > 0 && text[line_begin - 1U] != '\n') {
 		line_begin--;
@@ -483,16 +497,16 @@ static bool mksysmsg_declaration_audit(const char *text, size_t size, size_t ide
 		return false;
 	}
 	if (path_has_suffix(path, "src/log.c") && following < size && text[following] == '{') {
-		state->definition_count++;
+		state->definition_count[symbol]++;
 		*classified = true;
 		return true;
 	}
 	if (path_has_suffix(path, "src/log.h") && following < size && text[following] == ';') {
-		state->declaration_count++;
+		state->declaration_count[symbol]++;
 		*classified = true;
 		return true;
 	}
-	return audit_error(state, path, identifier_begin, "mksysmsg declaration or definition appears outside its fixed location");
+	return audit_error(state, path, identifier_begin, "logging declaration or definition appears outside its fixed location");
 }
 
 static bool string_expression_decode(const char *text, size_t begin, size_t end, char *result, size_t capacity, size_t *result_size, audit_state *state, const char *path) {
@@ -746,7 +760,15 @@ static bool logging_call_audit(const char *text, size_t size, size_t open, int s
 	if (!call_arguments_parse(text, size, open, arguments, &argument_count, &close, state, path)) {
 		return false;
 	}
-	(void)close;
+	if (symbol == LOG_BATCH_ROOT) {
+		char expression[AUDIT_TEXT_LIMIT];
+		if (!path_has_suffix(path, "src/listener/metrics.c") || !code_compact(text, open, close + 1, expression, sizeof(expression), state, path)
+			|| strcmp(expression, "(batch,builder->data,builder->length)") != 0) {
+			return audit_error(state, path, open, "batch logger only accepts the Metrics row builder");
+		}
+		state->batch_call_count++;
+		return true;
+	}
 	if (log_symbols[symbol].format_index >= argument_count) {
 		return audit_error(state, path, open, "logging call has no auditable format argument");
 	}
@@ -785,7 +807,7 @@ static bool logging_call_audit(const char *text, size_t size, size_t open, int s
 		}
 	}
 	state->call_count++;
-	if (symbol == 0) {
+	if (symbol == LOG_MESSAGE_ROOT) {
 		state->direct_root_call_count++;
 	}
 	return true;
@@ -803,7 +825,7 @@ static int symbol_index(const char *text, size_t size) {
 static bool macro_registered_parse(const char *text, size_t line_begin, size_t line_end, size_t name_begin, size_t name_end, const char *path, audit_span *spans, size_t *span_count, audit_state *state) {
 	int index = symbol_index(text + name_begin, name_end - name_begin);
 	char compact[AUDIT_TEXT_LIMIT];
-	if (index == 0) {
+	if (index >= 0 && log_symbols[index].definition == NULL) {
 		return audit_error(state, path, name_begin, "logging root cannot be defined as a macro");
 	}
 	if (index > 0) {
@@ -938,9 +960,9 @@ static bool source_scan(const char *text, size_t size, const char *path, audit_s
 		if (following >= size || text[following] != '(') {
 			return audit_error(state, path, identifier_begin, "unclassified logging identifier occurrence");
 		}
-		if (symbol == 0) {
+		if (log_symbols[symbol].definition == NULL) {
 			bool classified;
-			if (!mksysmsg_declaration_audit(text, size, identifier_begin, following, path, &classified, state)) {
+			if (!log_declaration_audit(text, size, identifier_begin, following, symbol, path, &classified, state)) {
 				return false;
 			}
 			if (classified) {
@@ -983,6 +1005,8 @@ static bool self_tests(void) {
 	static const unsigned char unsafe_alias[] = "#define MYLOG MKSYS_LOG\n";
 	static const unsigned char unsafe_digraph[] = "int value = a %:%: b;\n";
 	static const unsigned char unsafe_nonliteral[] = "MKSYS_LOG(a, b, c, format);\n";
+	static const unsigned char unsafe_batch[] = "log_batch_info(batch, user_text, length);\n";
+	static const unsigned char unsafe_batch_macro[] = "#define EMIT log_batch_info\n";
 	static const unsigned char unsafe_pointer[] = "void *pointer = mksysmsg;\n";
 	static const unsigned char unsafe_split_paste[] = "#\\\n#\n";
 	static const unsigned char unsafe_token_paste[] = "#define CAT(a, b) a ## b\nCAT(MKSYS_L, OG)(a, b, c, \"safe\");\n";
@@ -999,7 +1023,8 @@ static bool self_tests(void) {
 	static const unsigned char nul_begin[] = { 0, 'x' };
 	static const unsigned char nul_middle[] = { 'x', 0, '#', '#', '\n' };
 	static const unsigned char nul_end[] = { 'x', 0 };
-	if (!expect_bytes(safe_call, sizeof(safe_call) - 1U, true)
+	if (!expect_bytes(unsafe_batch, sizeof(unsafe_batch) - 1U, false) || !expect_bytes(unsafe_batch_macro, sizeof(unsafe_batch_macro) - 1U, false)
+		|| !expect_bytes(safe_call, sizeof(safe_call) - 1U, true)
 		|| !expect_bytes_path(safe_zero_call_wrapper, sizeof(safe_zero_call_wrapper) - 1U, "src/listener/context.h", true)
 		|| !expect_bytes_path(startup_call, sizeof(startup_call) - 1U, "src/listener/runtime.c", true)
 		|| !expect_bytes_path(startup_call, sizeof(startup_call) - 1U, "src/listener.c", false)

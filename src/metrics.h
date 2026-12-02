@@ -16,6 +16,9 @@
 #include <time.h>
 
 /* section: defines */
+/* Schema-1 message bytes, excluding the logger prefix, newline and terminating NUL. */
+#define METRICS_LOG_MESSAGE_MAX	2048U
+
 #define METRICS_DURATION_BUCKET_COUNT	14
 #define METRICS_HISTOGRAM_BUCKET_COUNT	METRICS_DURATION_BUCKET_COUNT
 #define METRICS_RESOLVER_QUERY_TYPE_COUNT	3

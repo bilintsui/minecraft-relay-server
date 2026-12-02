@@ -24,7 +24,7 @@
 
 /* section: defines */
 #define LISTENER_METRICS_LINE_COUNT	48U
-#define LISTENER_METRICS_LINE_SIZE	2049U
+#define LISTENER_METRICS_LINE_SIZE	(METRICS_LOG_MESSAGE_MAX + 1U)
 
 /* section: types */
 typedef struct {

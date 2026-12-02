@@ -15,6 +15,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -24,6 +25,7 @@
 
 /* section: headers (project) */
 #include "basic.h"
+#include "metrics.h"
 
 /* section: headers (self) */
 #include "log.h"
@@ -69,17 +71,6 @@ static void log_fd_detach(void) {
 	}
 }
 
-static bool log_fd_finish(int fd, bool failed) {
-	if (fd == listener_fd) {
-		if (failed) {
-			log_fd_detach();
-		}
-	} else if (close(fd) == -1) {
-		failed = true;
-	}
-	return failed;
-}
-
 /* The final component must be a regular file. O_NONBLOCK also keeps opens of a substituted FIFO from stalling the listener. */
 static int log_fd_open(const char *filename, bool create, struct stat *status) {
 	int fd;
@@ -121,6 +112,16 @@ static int log_fd_open_listener(bool create) {
 		listener_owned = listener_status.st_uid == geteuid();
 	}
 	return listener_fd;
+}
+
+static bool log_fd_release(int fd, bool discard) {
+	if (fd == listener_fd) {
+		if (!discard) {
+			return true;
+		}
+		listener_fd = -1;
+	}
+	return close(fd) == 0;
 }
 
 static int log_fd_select(const char *filename) {
@@ -192,6 +193,17 @@ static bool log_stderr_write(bool noprefix, const char *message, mksys_line_end 
 	return written >= 0 && (size_t)written == parts[0].iov_len + parts[1].iov_len + parts[2].iov_len;
 }
 
+static bool log_terminal_write(bool noprefix, const char *level, mksys_level msglevel, mksys_line_end line_end, const char *message) {
+	if (noprefix && !isatty(STDOUT_FILENO)) {
+		return true;
+	}
+	if (msglevel == MKSYS_LEVEL_CRITICAL) {
+		return log_stderr_write(noprefix, message, line_end);
+	}
+	bool failed = !noprefix && fprintf(stdout, "[%s] ", level) < 0;
+	return fprintf(stdout, line_end == MKSYS_PARAGRAPH_END ? "%s\n\n" : "%s\n", message) >= 0 && !failed;
+}
+
 static int log_write(bool noprefix, const char *logfile, uint8_t maxlevel, mksys_level msglevel, mksys_line_end line_end, const char *message) {
 	if (message == NULL) {
 		message = "";
@@ -217,28 +229,82 @@ static int log_write(bool noprefix, const char *logfile, uint8_t maxlevel, mksys
 			do {
 				written = writev(logfd, parts, 3);
 			} while (written == -1 && errno == EINTR);
-			failed = log_fd_finish(logfd, written != (ssize_t)(parts[0].iov_len + parts[1].iov_len + 1));
+			bool complete = written == (ssize_t)(parts[0].iov_len + parts[1].iov_len + 1);
+			failed = !log_fd_release(logfd, !complete) || !complete;
 		}
 	}
-	if (noprefix == MKSYS_PREFIX_OFF && !isatty(STDOUT_FILENO)) {
-		return failed ? 1 : 0;
-	}
-	if (msglevel == MKSYS_LEVEL_CRITICAL) {
-		if (!log_stderr_write(noprefix, message, line_end)) {
-			failed = true;
-		}
-	} else {
-		if (noprefix == MKSYS_PREFIX_ON && fprintf(stdout, "[%s] ", level_str) < 0) {
-			failed = true;
-		}
-		if (fprintf(stdout, line_end == MKSYS_PARAGRAPH_END ? "%s\n\n" : "%s\n", message) < 0) {
-			failed = true;
-		}
-	}
-	return failed ? 1 : 0;
+	return !log_terminal_write(noprefix, level_str, msglevel, line_end, message) || failed;
 }
 
 /* section: functions (exported) */
+size_t log_batch_finish(log_batch *batch) {
+	if (batch->count == 0) {
+		return 0;
+	}
+	size_t completed = 0;
+	int fd = log_fd_select(batch->filename);
+	if (fd != -1) {
+		ssize_t written;
+		do {
+			written = write(fd, batch->data, batch->length);
+		} while (written == -1 && errno == EINTR);
+		if (log_fd_release(fd, written < 0 || (size_t)written != batch->length) && written > 0) {
+			completed = (size_t)written;
+		}
+	}
+	size_t errors = 0;
+	for (size_t i = 0; i < batch->count; i++) {
+		errors += batch->rows[i].console_failed || batch->rows[i].end > completed;
+	}
+	free(batch->data);
+	batch->data = NULL;
+	batch->capacity = 0;
+	batch->count = 0;
+	batch->length = 0;
+	return errors;
+}
+
+int log_batch_info(log_batch *batch, const char *message, size_t length) {
+	if (length > METRICS_LOG_MESSAGE_MAX) {
+		return 1;
+	}
+	char escaped[METRICS_LOG_MESSAGE_MAX * 4 + 1];
+	escape_default(escaped, sizeof(escaped), message, length);
+	bool console_failed = !log_terminal_write(MKSYS_PREFIX_ON, "INFO", MKSYS_LEVEL_INFORMATION, MKSYS_LINE_END, escaped);
+	if (strcmp(batch->filename, MKSYS_NOLOGFILE) == 0) {
+		return console_failed;
+	}
+	if (batch->count == batch->row_limit) {
+		return 1;
+	}
+	char prefix[48];
+	size_t prefix_size = log_prefix(prefix, sizeof(prefix), "INFO");
+	size_t body_size = strlen(escaped);
+	size_t row_size = prefix_size + body_size + 1;
+	if (row_size > SIZE_MAX - batch->length) {
+		return 1;
+	}
+	size_t end = batch->length + row_size;
+	if (end > batch->capacity) {
+		size_t capacity = batch->capacity == 0 ? 4096 : batch->capacity * 2;
+		if (end > capacity) {
+			capacity = end;
+		}
+		char *data = realloc(batch->data, capacity);
+		if (data == NULL) {
+			return 1;
+		}
+		batch->capacity = capacity;
+		batch->data = data;
+	}
+	memcpy(batch->data + batch->length, prefix, prefix_size);
+	memcpy(batch->data + batch->length + prefix_size, escaped, body_size);
+	batch->data[end - 1] = '\n';
+	batch->rows[batch->count++] = (log_batch_row){ .end = end, .console_failed = console_failed };
+	batch->length = end;
+	return 0;
+}
+
 int log_file_follow(const char *filename) {
 	bool initial = !runtime_logging;
 	size_t length = filename == NULL ? 0 : strnlen(filename, sizeof(listener_filename));

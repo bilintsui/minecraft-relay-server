@@ -117,12 +117,12 @@ static void listener_metrics_line_begin(listener_metrics_line_builder *builder, 
 	);
 }
 
-static void listener_metrics_line_emit(listener_metrics_runtime *runtime, const char *log_filename, uint8_t log_level, listener_metrics_line_builder *builder, const char *metrics_line) {
+static void listener_metrics_line_emit(listener_metrics_runtime *runtime, log_batch *batch, uint8_t log_level, const listener_metrics_line_builder *builder) {
 	if (builder->failed || builder->length == 0 || builder->length >= LISTENER_METRICS_LINE_SIZE) {
 		listener_metrics_counter_add(&runtime->format_drops, 1);
 		return;
 	}
-	if (mksysmsg(MKSYS_PREFIX_ON, log_filename, log_level, MKSYS_LEVEL_INFORMATION, MKSYS_LINE_END, "%s", metrics_line) != 0) {
+	if (log_level >= MKSYS_LEVEL_INFORMATION && log_batch_info(batch, builder->data, builder->length) != 0) {
 		listener_metrics_counter_add(&runtime->logger_errors, 1);
 	}
 }
@@ -307,6 +307,8 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 		errno = saved_errno;
 		return;
 	}
+	log_batch_row rows[LISTENER_METRICS_LINE_COUNT];
+	log_batch batch = { .filename = log_filename, .rows = rows, .row_limit = LISTENER_METRICS_LINE_COUNT };
 	char metrics_line[LISTENER_METRICS_LINE_SIZE];
 	listener_metrics_line_builder builder;
 	listener_metrics_line_begin(&builder, metrics_line, sizeof(metrics_line), runtime, sequence, "meta");
@@ -319,7 +321,7 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 		runtime->missed_intervals, runtime->scheduler_failures,
 		runtime->logger_errors, runtime->format_drops
 	);
-	listener_metrics_line_emit(runtime, log_filename, log_level, &builder, metrics_line);
+	listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 
 	const listener_metrics_snapshot *listener = &snapshot->listener;
 	listener_metrics_line_begin(&builder, metrics_line, sizeof(metrics_line), runtime, sequence, "listener");
@@ -339,7 +341,7 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 		listener->workers_high_water, listener->worker_limit,
 		listener->saturation_total
 	);
-	listener_metrics_line_emit(runtime, log_filename, log_level, &builder, metrics_line);
+	listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 
 	const resolver_cache_metrics_snapshot *cache = &snapshot->cache;
 	const resolver_ipc_assembly_metrics_snapshot *assembly = &snapshot->assembly;
@@ -359,7 +361,7 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 		assembly->owned_bytes_high_water, RESOLVER_REPLY_ASSEMBLY_BYTE_LIMIT,
 		cache->saturation_total, assembly->saturation_total
 	);
-	listener_metrics_line_emit(runtime, log_filename, log_level, &builder, metrics_line);
+	listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 
 	const resolver_supervisor_metrics_snapshot *supervisor = &snapshot->supervisor;
 	listener_metrics_line_begin(&builder, metrics_line, sizeof(metrics_line), runtime, sequence, "capacity");
@@ -383,7 +385,7 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 		supervisor->interests_current[RESOLVER_SUPERVISOR_PRIORITY_INTERACTIVE], RESOLVER_SUPERVISOR_HELPER_COUNT,
 		supervisor->saturation_total
 	);
-	listener_metrics_line_emit(runtime, log_filename, log_level, &builder, metrics_line);
+	listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 
 	for (size_t priority = 0; priority < RESOLVER_SUPERVISOR_PRIORITY_COUNT; priority++) {
 		for (size_t query = 0; query < METRICS_QUERY_TYPE_COUNT; query++) {
@@ -404,7 +406,7 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 				schedule->limit_interest_count, schedule->limit_background_admission,
 				schedule->limit_total_admission, schedule->limit_entry_reference
 			);
-			listener_metrics_line_emit(runtime, log_filename, log_level, &builder, metrics_line);
+			listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 		}
 	}
 
@@ -443,7 +445,7 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 			attempt->attempt_abandoned_shutdown, attempt->completion_abandoned_shutdown,
 			attempt->jobs_dispatched_current, attempt->jobs_complete_current
 		);
-		listener_metrics_line_emit(runtime, log_filename, log_level, &builder, metrics_line);
+		listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 	}
 
 	for (size_t query = 0; query < METRICS_QUERY_TYPE_COUNT; query++) {
@@ -476,7 +478,7 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 			entry->resident_positive, entry->resident_nxdomain,
 			entry->resident_nodata
 		);
-		listener_metrics_line_emit(runtime, log_filename, log_level, &builder, metrics_line);
+		listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 	}
 
 	for (size_t query = 0; query < METRICS_RESOLVER_QUERY_TYPE_COUNT; query++) {
@@ -493,7 +495,7 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 			item->terminal_complete, item->terminal_bad_argument,
 			item->terminal_limit, item->terminal_memory, item->terminal_protocol, item->abandoned, item->nonterminal_current
 		);
-		listener_metrics_line_emit(runtime, log_filename, log_level, &builder, metrics_line);
+		listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 	}
 
 	for (size_t mode = 0; mode < LISTENER_METRICS_REQUEST_COUNT; mode++) {
@@ -521,7 +523,7 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 			route->release_failure, route->selected_family[LISTENER_METRICS_SELECTED_FAMILY_IPV4],
 			route->selected_family[LISTENER_METRICS_SELECTED_FAMILY_IPV6]
 		);
-		listener_metrics_line_emit(runtime, log_filename, log_level, &builder, metrics_line);
+		listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 	}
 
 	listener_metrics_line_begin(&builder, metrics_line, sizeof(metrics_line), runtime, sequence, "helper");
@@ -540,7 +542,7 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 		supervisor->helper.state_current[RESOLVER_SUPERVISOR_HELPER_BUSY], supervisor->helper.state_current[RESOLVER_SUPERVISOR_HELPER_BACKOFF],
 		supervisor->helper.state_current[RESOLVER_SUPERVISOR_HELPER_SHUTTING_DOWN], supervisor->helper.state_current[RESOLVER_SUPERVISOR_HELPER_STOPPED]
 	);
-	listener_metrics_line_emit(runtime, log_filename, log_level, &builder, metrics_line);
+	listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 
 	for (size_t priority = 0; priority < RESOLVER_SUPERVISOR_PRIORITY_COUNT; priority++) {
 		for (size_t query = 0; query < METRICS_RESOLVER_QUERY_TYPE_COUNT; query++) {
@@ -564,7 +566,7 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 				histogram->count, histogram->sum,
 				histogram->sample_errors
 			);
-			listener_metrics_line_emit(runtime, log_filename, log_level, &builder, metrics_line);
+			listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 		}
 	}
 
@@ -588,7 +590,7 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 			histogram->count, histogram->sum,
 			histogram->sample_errors
 		);
-		listener_metrics_line_emit(runtime, log_filename, log_level, &builder, metrics_line);
+		listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 	}
 
 	for (size_t query = 0; query < METRICS_RESOLVER_QUERY_TYPE_COUNT; query++) {
@@ -611,7 +613,7 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 				histogram->cumulative[12], histogram->count,
 				histogram->sum
 			);
-			listener_metrics_line_emit(runtime, log_filename, log_level, &builder, metrics_line);
+			listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 		}
 	}
 
@@ -628,7 +630,7 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 			histogram->cumulative[7], histogram->cumulative[8],
 			histogram->cumulative[9], histogram->count, histogram->sum
 		);
-		listener_metrics_line_emit(runtime, log_filename, log_level, &builder, metrics_line);
+		listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 	}
 
 	for (size_t mode = 0; mode < LISTENER_METRICS_REQUEST_COUNT; mode++) {
@@ -651,8 +653,9 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 			histogram->count, histogram->sum,
 			histogram->sample_errors
 		);
-		listener_metrics_line_emit(runtime, log_filename, log_level, &builder, metrics_line);
+		listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 	}
+	listener_metrics_counter_add(&runtime->logger_errors, log_batch_finish(&batch));
 	errno = saved_errno;
 }
 
