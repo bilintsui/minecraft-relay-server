@@ -20,7 +20,7 @@
 #include "metrics.h"
 
 /* section: functions (exported) */
-listener_connection_progress listener_short_connect_failure(listener_connection *connection, const listener_events *events, const struct timespec *now);
+listener_connection_progress listener_short_connect_failure(listener_connection *connection, const listener_events *events, const struct timespec *now, connection_connect_outcome outcome);
 listener_connection_progress listener_short_event(listener_connection *connection, listener_event_kind kind, uint32_t event_flags,
 	uint64_t source_generation, const listener_events *events, const struct timespec *now);
 listener_connection_progress listener_short_refuse(listener_connection *connection, const listener_events *events, listener_metrics_state *metrics, resolver_supervisor *supervisor, const struct timespec *now);

@@ -581,8 +581,9 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 			route->release_failure, route->selected_family[LISTENER_METRICS_SELECTED_FAMILY_IPV4],
 			route->selected_family[LISTENER_METRICS_SELECTED_FAMILY_IPV6]
 		);
-		if (mode == LISTENER_METRICS_REQUEST_WORKER) {
-			listener_metrics_session_append(&builder, &route->session);
+		listener_metrics_session_append(&builder, &route->session);
+		if (mode == LISTENER_METRICS_REQUEST_SHORT) {
+			(void)listener_metrics_line_append(&builder, " local_replies_sent=%" PRIu64, route->session.local_replies_sent);
 		}
 		listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 	}

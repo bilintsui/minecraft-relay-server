@@ -192,6 +192,12 @@ bool listener_connection_destroy(listener_connection **connections, listener_con
 		return true;
 	}
 	*current = target->next;
+	if (target->route_metrics.started && target->route_metrics.mode == LISTENER_METRICS_REQUEST_SHORT) {
+		connection_observation *observation = &target->short_observation;
+		connection_observation_connect_end(observation, CONNECTION_CONNECT_CANCELLED);
+		connection_observation_relay_end(observation, unsettled_outcome == LISTENER_METRICS_OUTCOME_ABANDONED ? CONNECTION_RELAY_ERROR : CONNECTION_RELAY_INTERRUPTED);
+		(void)listener_metrics_connection_result_record(metrics, LISTENER_METRICS_REQUEST_SHORT, &observation->result);
+	}
 	if (target->route_metrics.pending) {
 		(void)listener_metrics_route_resolution_record(metrics, &target->route_metrics, LISTENER_METRICS_RESOLUTION_WAITED);
 	}

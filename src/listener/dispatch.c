@@ -87,9 +87,10 @@ static listener_connection_progress listener_connection_timeout(listener_connect
 		return listener_connection_route_progress(connection, &context->metrics, context->resolver, &current_now);
 	}
 	if (connection->timer == LISTENER_CONNECTION_TIMER_SHORT_CONNECT) {
-		return listener_short_connect_failure(connection, events, &current_now);
+		return listener_short_connect_failure(connection, events, &current_now, CONNECTION_CONNECT_TIMEOUT);
 	}
 	if (connection->timer == LISTENER_CONNECTION_TIMER_SHORT_IDLE || connection->timer == LISTENER_CONNECTION_TIMER_SHORT_LIFETIME || connection->timer == LISTENER_CONNECTION_TIMER_WORKER_REFUSAL) {
+		connection_observation_relay_end(&connection->short_observation, connection->timer == LISTENER_CONNECTION_TIMER_SHORT_IDLE ? CONNECTION_RELAY_IDLE : CONNECTION_RELAY_INTERRUPTED);
 		return LISTENER_CONNECTION_CLOSED;
 	}
 	return listener_admission_timeout(connection, context->log_filename, context->config->log.level);

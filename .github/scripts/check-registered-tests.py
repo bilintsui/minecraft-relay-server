@@ -8,6 +8,8 @@ import subprocess
 
 REQUIRED_TESTS = {
     "ci_release",
+    "connection_metrics",
+    "connection_metrics_timeout",
     "inbound_proxy",
     "listener_assembly_proxy",
     "listener_assembly_proxy_v2",

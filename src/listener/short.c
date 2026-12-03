@@ -106,7 +106,7 @@ static int listener_short_buffer_receive(listener_connection_buffer *buffer, int
 	return 0;
 }
 
-static int listener_short_buffer_send(listener_connection_buffer *buffer, int socket_fd, size_t *activity) {
+static int listener_short_buffer_send(listener_connection_buffer *buffer, int socket_fd, size_t *activity, uint64_t *delivered) {
 	if (buffer == NULL || buffer->data == NULL || buffer->capacity == 0 || buffer->offset > buffer->capacity || buffer->size > buffer->capacity - buffer->offset || activity == NULL) {
 		errno = EINVAL;
 		return -1;
@@ -116,6 +116,9 @@ static int listener_short_buffer_send(listener_connection_buffer *buffer, int so
 		if (send_size > 0) {
 			buffer->offset += (size_t)send_size;
 			buffer->size -= (size_t)send_size;
+			if (delivered != NULL) {
+				net_relay_bytes_add(delivered, (size_t)send_size);
+			}
 			*activity += (size_t)send_size;
 			if (buffer->size == 0) {
 				buffer->offset = 0;
@@ -133,7 +136,7 @@ static int listener_short_buffer_send(listener_connection_buffer *buffer, int so
 	return 0;
 }
 
-static int listener_short_data_send(int socket_fd, const uint8_t *data, size_t size, size_t *offset, size_t *activity) {
+static int listener_short_data_send(int socket_fd, const uint8_t *data, size_t size, size_t *offset, size_t *activity, uint64_t *delivered) {
 	if (socket_fd < 0 || (data == NULL && size != 0) || offset == NULL || *offset > size || activity == NULL) {
 		errno = EINVAL;
 		return -1;
@@ -142,6 +145,7 @@ static int listener_short_data_send(int socket_fd, const uint8_t *data, size_t s
 		ssize_t send_size = send(socket_fd, data + *offset, size - *offset, MSG_NOSIGNAL);
 		if (send_size > 0) {
 			*offset += (size_t)send_size;
+			net_relay_bytes_add(delivered, (size_t)send_size);
 			*activity += (size_t)send_size;
 			continue;
 		}
@@ -158,13 +162,15 @@ static int listener_short_data_send(int socket_fd, const uint8_t *data, size_t s
 
 static listener_connection_progress listener_short_drive(listener_connection *connection, const listener_events *events, const struct timespec *now, size_t activity) {
 	if (timeutil_compare(now, &connection->lifetime_deadline) >= 0) {
+		connection_observation_relay_end(&connection->short_observation, CONNECTION_RELAY_INTERRUPTED);
 		return LISTENER_CONNECTION_CLOSED;
 	}
 	if (connection->state == LISTENER_CONNECTION_SHORT_RESPONDING || connection->state == LISTENER_CONNECTION_WORKER_REFUSING) {
-		if (listener_short_buffer_send(&connection->upstream_buffer, connection->socket_fd, &activity) == -1) {
+		if (listener_short_buffer_send(&connection->upstream_buffer, connection->socket_fd, &activity, NULL) == -1) {
 			return LISTENER_CONNECTION_CLOSED;
 		}
 		if (connection->upstream_buffer.size == 0) {
+			connection->short_observation.result.local_reply_sent = connection->state == LISTENER_CONNECTION_SHORT_RESPONDING;
 			return LISTENER_CONNECTION_CLOSED;
 		}
 		if (connection->state == LISTENER_CONNECTION_SHORT_RESPONDING && activity > 0
@@ -176,7 +182,8 @@ static listener_connection_progress listener_short_drive(listener_connection *co
 	if (connection->state != LISTENER_CONNECTION_SHORT_RELAYING) {
 		return listener_connection_interests_update(connection, events) == -1 ? LISTENER_CONNECTION_FATAL : LISTENER_CONNECTION_PENDING;
 	}
-	if (listener_short_data_send(connection->upstream_fd, connection->short_plan.request, connection->short_plan.request_size, &connection->request_offset, &activity) == -1) {
+	net_relay_bytes *bytes = &connection->short_observation.result.bytes;
+	if (listener_short_data_send(connection->upstream_fd, connection->short_plan.request, connection->short_plan.request_size, &connection->request_offset, &activity, &bytes->to_upstream) == -1) {
 		return LISTENER_CONNECTION_CLOSED;
 	}
 	if (connection->request_offset == connection->short_plan.request_size && connection->short_plan.request_size > 0) {
@@ -185,8 +192,8 @@ static listener_connection_progress listener_short_drive(listener_connection *co
 		connection->short_plan.request_size = 0;
 		connection->request_offset = 0;
 	}
-	if ((connection->short_plan.request_size == 0 && listener_short_buffer_send(&connection->client_buffer, connection->upstream_fd, &activity) == -1)
-		|| listener_short_buffer_send(&connection->upstream_buffer, connection->socket_fd, &activity) == -1) {
+	if ((connection->short_plan.request_size == 0 && listener_short_buffer_send(&connection->client_buffer, connection->upstream_fd, &activity, &bytes->to_upstream) == -1)
+		|| listener_short_buffer_send(&connection->upstream_buffer, connection->socket_fd, &activity, &bytes->to_client) == -1) {
 		return LISTENER_CONNECTION_CLOSED;
 	}
 	if (connection->client_buffer.size == 0) {
@@ -208,6 +215,7 @@ static listener_connection_progress listener_short_drive(listener_connection *co
 		connection->client_write_closed = true;
 	}
 	if (connection->client_read_closed && connection->upstream_read_closed && connection->short_plan.request_size == 0 && connection->client_buffer.size == 0 && connection->upstream_buffer.size == 0) {
+		connection_observation_relay_end(&connection->short_observation, CONNECTION_RELAY_CLOSED);
 		return LISTENER_CONNECTION_CLOSED;
 	}
 	if (activity > 0 && listener_connection_timer_arm_short(connection, LISTENER_CONNECTION_TIMER_SHORT_IDLE, now, LISTENER_SHORT_RELAY_IDLE_TIMEOUT_SEC) == -1) {
@@ -246,11 +254,13 @@ static void listener_short_log(const listener_connection *connection, bool conne
 static listener_connection_progress listener_short_connect_complete(listener_connection *connection, const listener_events *events, const struct timespec *now) {
 	net_connect_status status = net_connect_nonblocking_complete(connection->upstream_fd);
 	if (status != NET_CONNECT_OK) {
-		return listener_short_connect_failure(connection, events, now);
+		return listener_short_connect_failure(connection, events, now, status == NET_CONNECT_FAILURE ? connection_observation_connect_error(errno) : CONNECTION_CONNECT_ERROR);
 	}
+	connection_observation_connect_end(&connection->short_observation, CONNECTION_CONNECT_OK);
 	if (timeutil_compare(now, &connection->lifetime_deadline) >= 0) {
 		return LISTENER_CONNECTION_CLOSED;
 	}
+	connection_observation_relay_begin(&connection->short_observation);
 	connection->state = LISTENER_CONNECTION_SHORT_RELAYING;
 	connection->upstream_buffer.offset = 0;
 	connection->upstream_buffer.size = 0;
@@ -276,7 +286,8 @@ static void listener_short_upstream_close(listener_connection *connection, const
 }
 
 /* section: functions (exported) */
-listener_connection_progress listener_short_connect_failure(listener_connection *connection, const listener_events *events, const struct timespec *now) {
+listener_connection_progress listener_short_connect_failure(listener_connection *connection, const listener_events *events, const struct timespec *now, connection_connect_outcome outcome) {
+	connection_observation_connect_end(&connection->short_observation, outcome);
 	if (timeutil_compare(now, &connection->lifetime_deadline) >= 0) {
 		return LISTENER_CONNECTION_CLOSED;
 	}
@@ -394,9 +405,10 @@ listener_connection_progress listener_short_start(listener_connection *connectio
 		}
 		return listener_short_drive(connection, events, now, 0);
 	}
+	connection_observation_connect_begin(&connection->short_observation, connection->short_plan.snapshot.endpoint.address.family);
 	net_connect_status connect_status = net_connect_nonblocking(&connection->short_plan.snapshot.endpoint.address, connection->short_plan.snapshot.endpoint.port, &connection->upstream_fd);
 	if (connect_status != NET_CONNECT_OK && connect_status != NET_CONNECT_PENDING) {
-		return listener_short_connect_failure(connection, events, now);
+		return listener_short_connect_failure(connection, events, now, connect_status == NET_CONNECT_FAILURE ? connection_observation_connect_error(errno) : CONNECTION_CONNECT_ERROR);
 	}
 	connection->upstream_source.generation = connection->upstream_source.generation == UINT64_MAX ? 1 : connection->upstream_source.generation + 1U;
 	if (connect_status == NET_CONNECT_PENDING) {
@@ -405,6 +417,8 @@ listener_connection_progress listener_short_start(listener_connection *connectio
 			return LISTENER_CONNECTION_ABORT;
 		}
 	} else {
+		connection_observation_connect_end(&connection->short_observation, CONNECTION_CONNECT_OK);
+		connection_observation_relay_begin(&connection->short_observation);
 		connection->state = LISTENER_CONNECTION_SHORT_RELAYING;
 		connection->upstream_buffer.size = 0;
 		listener_short_log(connection, true);

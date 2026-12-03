@@ -704,8 +704,8 @@ static bool listener_metrics_test_output(void) {
 			&& strstr(metrics_line, expected[line_index]) != NULL, "aggregate schema line order or dimensions were incorrect");
 		char expected_keys[LISTENER_METRICS_LINE_SIZE];
 		const char *keys = listener_metrics_schema_keys(line_index);
-		if (line_index == 23) {
-			snprintf(expected_keys, sizeof(expected_keys), "%s %s", keys, listener_metrics_session_keys);
+		if (line_index == 22 || line_index == 23) {
+			snprintf(expected_keys, sizeof(expected_keys), "%s %s%s", keys, listener_metrics_session_keys, line_index == 22 ? " local_replies_sent" : "");
 			keys = expected_keys;
 		}
 		CHECK(listener_metrics_record_valid(metrics_line, keys, NULL, false), "aggregate schema baseline key set or order was incorrect");

@@ -18,6 +18,7 @@
 #include <time.h>
 
 /* section: headers (project) */
+#include "../connection/observation.h"
 #include "../connection/setup.h"
 #include "../connection/setup_short.h"
 #include "../network.h"
@@ -92,6 +93,7 @@ typedef struct listener_connection {
 	struct listener_connection *next;
 	size_t request_offset;
 	listener_metrics_route_request route_metrics;
+	connection_observation short_observation;
 	connection_setup_short_plan short_plan;
 	int socket_fd;
 	listener_connection_state state;
