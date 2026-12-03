@@ -59,6 +59,25 @@ int timeutil_compare(const struct timespec *left, const struct timespec *right) 
 	return 0;
 }
 
+bool timeutil_elapsed_ns(const struct timespec *start, const struct timespec *end, uint64_t *nanoseconds) {
+	if (nanoseconds == NULL || !timeutil_valid(start) || !timeutil_valid(end) || timeutil_compare(end, start) < 0) {
+		return false;
+	}
+	uintmax_t seconds = (uintmax_t)end->tv_sec - (uintmax_t)start->tv_sec;
+	uintmax_t remainder;
+	if (end->tv_nsec < start->tv_nsec) {
+		seconds--;
+		remainder = UINTMAX_C(1000000000) + (uintmax_t)end->tv_nsec - (uintmax_t)start->tv_nsec;
+	} else {
+		remainder = (uintmax_t)end->tv_nsec - (uintmax_t)start->tv_nsec;
+	}
+	if (seconds > (UINT64_MAX - remainder) / UINT64_C(1000000000)) {
+		return false;
+	}
+	*nanoseconds = (uint64_t)(seconds * UINTMAX_C(1000000000) + remainder);
+	return true;
+}
+
 bool timeutil_valid(const struct timespec *value) {
 	return value != NULL && value->tv_sec >= 0 && value->tv_nsec >= 0 && value->tv_nsec < 1000000000L;
 }

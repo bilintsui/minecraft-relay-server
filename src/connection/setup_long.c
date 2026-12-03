@@ -53,55 +53,45 @@ typedef struct {
 } connection_setup_long_proxy;
 
 /* section: functions (local) */
-static net_error connection_setup_long_connect_outbound(int *socket_out, const connection_setup_snapshot *snapshot) {
-	if (socket_out == NULL) {
-		return NET_EARGADDR;
-	}
-	*socket_out = -1;
-	if (snapshot == NULL || snapshot->route_status != CONNECTION_SETUP_ROUTE_READY) {
-		return NET_ENORECORD;
-	}
-	const net_addr *address = &snapshot->endpoint.address;
-	if (!connection_setup_address_valid(address) || snapshot->endpoint.port == 0) {
-		return NET_ENORECORD;
-	}
+static connection_connect_outcome connection_setup_long_connect_wait(int *socket_out, const net_addr *address, in_port_t port) {
 	struct timespec start;
 	struct timespec deadline;
 	if (clock_gettime(CLOCK_MONOTONIC, &start) == -1 || !timeutil_add_seconds(&start, CONNECTION_SETUP_LONG_CONNECT_TIMEOUT_SEC, &deadline)) {
-		return NET_ECONNECT;
+		return CONNECTION_CONNECT_ERROR;
 	}
 	int socket_fd = -1;
-	net_connect_status connect_status = net_connect_nonblocking(address, snapshot->endpoint.port, &socket_fd);
+	net_connect_status connect_status = net_connect_nonblocking(address, port, &socket_fd);
 	if (connect_status == NET_CONNECT_OK && socket_fd >= 0) {
 		struct timespec now;
 		if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
 			close(socket_fd);
-			return NET_ECONNECT;
+			return CONNECTION_CONNECT_ERROR;
 		}
 		if (timeutil_compare(&now, &deadline) >= 0) {
 			errno = ETIMEDOUT;
 			close(socket_fd);
-			return NET_ECONNECT;
+			return CONNECTION_CONNECT_TIMEOUT;
 		}
 		*socket_out = socket_fd;
-		return NET_OK;
+		return CONNECTION_CONNECT_OK;
 	}
 	if (connect_status != NET_CONNECT_PENDING || socket_fd < 0) {
+		connection_connect_outcome outcome = connect_status == NET_CONNECT_FAILURE ? connection_observation_connect_error(errno) : CONNECTION_CONNECT_ERROR;
 		if (socket_fd >= 0) {
 			close(socket_fd);
 		}
-		return NET_ECONNECT;
+		return outcome;
 	}
 	while (true) {
 		struct timespec now;
 		if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
 			close(socket_fd);
-			return NET_ECONNECT;
+			return CONNECTION_CONNECT_ERROR;
 		}
 		if (timeutil_compare(&now, &deadline) >= 0) {
 			errno = ETIMEDOUT;
 			close(socket_fd);
-			return NET_ECONNECT;
+			return CONNECTION_CONNECT_TIMEOUT;
 		}
 		uintmax_t seconds = (uintmax_t)deadline.tv_sec - (uintmax_t)now.tv_sec;
 		long nanoseconds = deadline.tv_nsec - now.tv_nsec;
@@ -121,37 +111,56 @@ static net_error connection_setup_long_connect_outbound(int *socket_out, const c
 		if (poll_result == 0) {
 			errno = ETIMEDOUT;
 			close(socket_fd);
-			return NET_ECONNECT;
+			return CONNECTION_CONNECT_TIMEOUT;
 		}
 		if (poll_result == -1) {
 			if (errno == EINTR) {
 				continue;
 			}
 			close(socket_fd);
-			return NET_ECONNECT;
+			return CONNECTION_CONNECT_ERROR;
 		}
 		if (poll_fd.revents & POLLNVAL) {
 			errno = EBADF;
 			close(socket_fd);
-			return NET_ECONNECT;
+			return CONNECTION_CONNECT_ERROR;
 		}
 		if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
 			close(socket_fd);
-			return NET_ECONNECT;
+			return CONNECTION_CONNECT_ERROR;
 		}
 		if (timeutil_compare(&now, &deadline) >= 0) {
 			errno = ETIMEDOUT;
 			close(socket_fd);
-			return NET_ECONNECT;
+			return CONNECTION_CONNECT_TIMEOUT;
 		}
 		connect_status = net_connect_nonblocking_complete(socket_fd);
 		if (connect_status == NET_CONNECT_OK) {
 			*socket_out = socket_fd;
-			return NET_OK;
+			return CONNECTION_CONNECT_OK;
 		}
+		connection_connect_outcome outcome = connect_status == NET_CONNECT_FAILURE ? connection_observation_connect_error(errno) : CONNECTION_CONNECT_ERROR;
 		close(socket_fd);
-		return NET_ECONNECT;
+		return outcome;
 	}
+}
+
+static net_error connection_setup_long_connect_outbound(int *socket_out, const connection_setup_snapshot *snapshot, connection_observation *observation) {
+	if (socket_out == NULL) {
+		return NET_EARGADDR;
+	}
+	*socket_out = -1;
+	if (snapshot == NULL || snapshot->route_status != CONNECTION_SETUP_ROUTE_READY) {
+		return NET_ENORECORD;
+	}
+	const net_addr *address = &snapshot->endpoint.address;
+	if (!connection_setup_address_valid(address) || snapshot->endpoint.port == 0) {
+		return NET_ENORECORD;
+	}
+	connection_observation_connect_begin(observation, address->family);
+	connection_connect_outcome outcome = connection_setup_long_connect_wait(socket_out, address, snapshot->endpoint.port);
+	connection_observation_connect_end(observation, outcome);
+	return outcome == CONNECTION_CONNECT_OK ? NET_OK : NET_ECONNECT;
 }
 
 static connection_setup_long_proxy connection_setup_long_proxyinfo_prepare(const connection_setup_snapshot *snapshot) {
@@ -221,7 +230,7 @@ static bool connection_setup_long_send_client(int socket_fd, const void *data, s
 }
 
 static connection_setup_status connection_setup_long_handle_legacy_login(int socket_in, int *socket_out, net_addrbundle addrinfo_in, const uint8_t *inbound,
-	size_t inbound_size, const connection_setup_snapshot *snapshot, uint8_t *seed, size_t *seed_size) {
+	size_t inbound_size, const connection_setup_snapshot *snapshot, uint8_t *seed, size_t *seed_size, connection_observation *observation) {
 	uint8_t rewrited[BUFSIZ];
 	size_t packlen_rewrited = 0;
 	memset(rewrited, 0, sizeof(rewrited));
@@ -260,7 +269,7 @@ static connection_setup_status connection_setup_long_handle_legacy_login(int soc
 		close(socket_in);
 		return CONNECTION_SETUP_ENOVHOST;
 	}
-	net_error connect_status = connection_setup_long_connect_outbound(socket_out, snapshot);
+	net_error connect_status = connection_setup_long_connect_outbound(socket_out, snapshot, observation);
 	mksys_level outmsg_level = connect_status == NET_OK ? MKSYS_LEVEL_INFORMATION : MKSYS_LEVEL_WARNING;
 	if (connect_status == NET_OK) {
 		connection_setup_log_access(snapshot, outmsg_level, &addrinfo_in,
@@ -312,7 +321,7 @@ static connection_setup_status connection_setup_long_handle_legacy_login(int soc
 }
 
 static connection_setup_status connection_setup_long_handle_modern_handshake(int socket_in, int *socket_out, net_addrbundle addrinfo_in, const uint8_t *inbound,
-	size_t inbound_size, const connection_setup_snapshot *snapshot, uint8_t *seed, size_t *seed_size) {
+	size_t inbound_size, const connection_setup_snapshot *snapshot, uint8_t *seed, size_t *seed_size, connection_observation *observation) {
 	uint8_t rewrited[CONNECTION_SETUP_LONG_REWRITE_BUFFER_SIZE];
 	size_t packlen_rewrited = 0;
 	memset(rewrited, 0, sizeof(rewrited));
@@ -340,7 +349,7 @@ static connection_setup_status connection_setup_long_handle_modern_handshake(int
 		close(socket_in);
 		return CONNECTION_SETUP_ENOVHOST;
 	}
-	net_error connect_status = connection_setup_long_connect_outbound(socket_out, snapshot);
+	net_error connect_status = connection_setup_long_connect_outbound(socket_out, snapshot, observation);
 	mksys_level outmsg_level = connect_status == NET_OK ? MKSYS_LEVEL_INFORMATION : MKSYS_LEVEL_WARNING;
 	if (connect_status == NET_OK) {
 		connection_setup_log_access(snapshot, outmsg_level, &addrinfo_in,
@@ -430,7 +439,7 @@ static bool connection_setup_long_set_nonblocking(int socket_fd) {
 }
 
 static connection_setup_status connection_setup_long_prepared_run(int socket_in, int *socket_out, net_addrbundle addrinfo_in, const uint8_t *inbound,
-	size_t inbound_size, const connection_setup_snapshot *snapshot, uint8_t *seed, size_t *seed_size) {
+	size_t inbound_size, const connection_setup_snapshot *snapshot, uint8_t *seed, size_t *seed_size, connection_observation *observation) {
 	if (socket_out == NULL || seed == NULL || seed_size == NULL || inbound == NULL || inbound_size == 0 || inbound_size > BUFSIZ) {
 		close(socket_in);
 		return CONNECTION_SETUP_EABORT;
@@ -453,7 +462,7 @@ static connection_setup_status connection_setup_long_prepared_run(int socket_in,
 		case PVER_LEGACYL2:
 		case PVER_LEGACYL3:
 		case PVER_LEGACYL4:
-			return connection_setup_long_handle_legacy_login(socket_in, socket_out, addrinfo_in, inbound, inbound_size, snapshot, seed, seed_size);
+			return connection_setup_long_handle_legacy_login(socket_in, socket_out, addrinfo_in, inbound, inbound_size, snapshot, seed, seed_size, observation);
 		case PVER_MODERN1:
 			/* The 13w41a handshake frames its port as a varint, so it is identified and rejected without ever being parsed. */
 			if (intent == CLIENT_INTENT_LOGIN || intent == CLIENT_INTENT_TRANSFER) {
@@ -462,7 +471,7 @@ static connection_setup_status connection_setup_long_prepared_run(int socket_in,
 			break;
 		case PVER_MODERN2:
 			if (intent == CLIENT_INTENT_LOGIN || intent == CLIENT_INTENT_TRANSFER) {
-				return connection_setup_long_handle_modern_handshake(socket_in, socket_out, addrinfo_in, inbound, inbound_size, snapshot, seed, seed_size);
+				return connection_setup_long_handle_modern_handshake(socket_in, socket_out, addrinfo_in, inbound, inbound_size, snapshot, seed, seed_size, observation);
 			}
 			break;
 		case PVER_ORIGPRO:
@@ -477,16 +486,16 @@ static connection_setup_status connection_setup_long_prepared_run(int socket_in,
 
 /* section: functions (exported) */
 connection_setup_status connection_setup_long_prepared(int socket_in, int *socket_out, const connection_setup_snapshot *snapshot, net_addrbundle addrinfo_in,
-	const uint8_t *inbound, size_t inbound_size, uint8_t *seed, size_t *seed_size) {
+	const uint8_t *inbound, size_t inbound_size, uint8_t *seed, size_t *seed_size, connection_observation *observation) {
 	if (socket_out != NULL) {
 		*socket_out = -1;
 	}
 	if (seed_size != NULL) {
 		*seed_size = 0;
 	}
-	if (!connection_setup_snapshot_valid(snapshot) || seed == NULL || seed_size == NULL) {
+	if (!connection_setup_snapshot_valid(snapshot) || seed == NULL || seed_size == NULL || observation == NULL) {
 		close(socket_in);
 		return CONNECTION_SETUP_EABORT;
 	}
-	return connection_setup_long_prepared_run(socket_in, socket_out, addrinfo_in, inbound, inbound_size, snapshot, seed, seed_size);
+	return connection_setup_long_prepared_run(socket_in, socket_out, addrinfo_in, inbound, inbound_size, snapshot, seed, seed_size, observation);
 }

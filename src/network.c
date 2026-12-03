@@ -35,6 +35,7 @@ typedef enum {
 typedef struct {
 	size_t offset;
 	size_t length;
+	uint64_t delivered;
 	bool peer_eof;
 	bool shutdown_sent;
 	uint8_t data[NET_RELAY_BUFFER_BYTES];
@@ -101,6 +102,7 @@ static bool net_relay_queue_drain(net_relay_queue *queue, int socket_fd, struct 
 		ssize_t sent = send(socket_fd, queue->data + queue->offset, queue->length - queue->offset, MSG_NOSIGNAL);
 		if (sent > 0) {
 			queue->offset += (size_t)sent;
+			net_relay_bytes_add(&queue->delivered, (size_t)sent);
 			if (!net_relay_mark_activity(last_activity)) {
 				return false;
 			}
@@ -304,7 +306,7 @@ net_addrp net_ntop(sa_family_t family, const void *src, bool v6addition) {
  * Each direction has a bounded queue.  pending_out is copied into the
  * client-to-upstream queue before any client bytes are read.
  */
-net_relay_status net_relay(int socket_in, int socket_out, const void *pending_out, size_t pending_size) {
+net_relay_status net_relay(int socket_in, int socket_out, const void *pending_out, size_t pending_size, net_relay_bytes *bytes) {
 	net_relay_queue queue_c2o = { 0 };
 	net_relay_queue queue_o2c = { 0 };
 	struct pollfd events[NET_RELAY_POLL_COUNT];
@@ -398,6 +400,10 @@ net_relay_status net_relay(int socket_in, int socket_out, const void *pending_ou
 	}
 cleanup:
 	cleanup_errno = errno;
+	if (bytes != NULL) {
+		bytes->to_client = queue_o2c.delivered;
+		bytes->to_upstream = queue_c2o.delivered;
+	}
 	if (socket_in >= 0) {
 		close(socket_in);
 	}
@@ -408,6 +414,10 @@ cleanup:
 		errno = cleanup_errno;
 	}
 	return result;
+}
+
+void net_relay_bytes_add(uint64_t *total, size_t sent) {
+	*total = UINT64_MAX - *total < sent ? UINT64_MAX : *total + sent;
 }
 
 int net_socket(net_socket_action action, sa_family_t family, const void *address, in_port_t port, bool reuseaddr) {

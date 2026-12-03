@@ -192,7 +192,7 @@ static bool relay_session_cleanup(relay_test_session *session) {
 	return result;
 }
 
-static bool relay_session_start(relay_test_session *session, const void *pending_out, size_t pending_size, bool inject_backpressure) {
+static bool relay_session_start(relay_test_session *session, const void *pending_out, size_t pending_size, bool inject_backpressure, const net_relay_bytes *expected) {
 	int client_pair[2] = { -1, -1 };
 	int upstream_pair[2] = { -1, -1 };
 	int send_buffer_size = 16384;
@@ -234,7 +234,11 @@ static bool relay_session_start(relay_test_session *session, const void *pending
 			relay_send_injection_fd = upstream_pair[1];
 			relay_send_injection_pending = true;
 		}
-		net_relay_status status = net_relay(client_pair[1], upstream_pair[1], pending_out, pending_size);
+		net_relay_bytes bytes;
+		net_relay_status status = net_relay(client_pair[1], upstream_pair[1], pending_out, pending_size, &bytes);
+		if (expected != NULL && (bytes.to_client != expected->to_client || bytes.to_upstream != expected->to_upstream)) {
+			_exit(RELAY_TEST_CHILD_ERROR);
+		}
 		if (inject_backpressure && relay_send_injection_pending) {
 			_exit(RELAY_TEST_CHILD_ERROR);
 		}
@@ -282,12 +286,12 @@ static bool relay_test_arguments(void) {
 	bool test_result = false;
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "could not create argument sockets");
 	errno = 0;
-	CHECK(net_relay(pair[0], pair[1], NULL, 1) == NET_RELAY_ERROR && errno == EINVAL, "NULL non-empty seed was accepted");
+	CHECK(net_relay(pair[0], pair[1], NULL, 1, NULL) == NET_RELAY_ERROR && errno == EINVAL, "NULL non-empty seed was accepted");
 	pair[0] = -1;
 	pair[1] = -1;
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "could not recreate argument sockets");
 	errno = 0;
-	CHECK(net_relay(pair[0], pair[1], &byte, NET_RELAY_BUFFER_BYTES + 1U) == NET_RELAY_ERROR && errno == EINVAL, "oversized seed was accepted");
+	CHECK(net_relay(pair[0], pair[1], &byte, NET_RELAY_BUFFER_BYTES + 1U, NULL) == NET_RELAY_ERROR && errno == EINVAL, "oversized seed was accepted");
 	pair[0] = -1;
 	pair[1] = -1;
 	test_result = true;
@@ -310,7 +314,7 @@ static bool relay_test_hup_queued(void) {
 	size_t sent = 0;
 	bool test_result = false;
 	int send_buffer_size = 16384;
-	CHECK(relay_session_start(&session, NULL, 0, false), "could not start queued HUP relay");
+	CHECK(relay_session_start(&session, NULL, 0, false, NULL), "could not start queued HUP relay");
 	CHECK(relay_set_nonblocking(session.client_fd) && relay_set_nonblocking(session.upstream_fd), "could not make HUP sockets nonblocking");
 	CHECK(setsockopt(session.client_fd, SOL_SOCKET, SO_SNDBUF, &send_buffer_size, sizeof(send_buffer_size)) == 0, "could not limit HUP send buffer");
 	payload = malloc(payload_size);
@@ -355,7 +359,7 @@ cleanup:
 static bool relay_test_idle(void) {
 	relay_test_session session = { .client_fd = -1, .upstream_fd = -1, .relay_pid = -1 };
 	bool test_result = false;
-	CHECK(relay_session_start(&session, NULL, 0, false), "could not start idle relay");
+	CHECK(relay_session_start(&session, NULL, 0, false, NULL), "could not start idle relay");
 	CHECK(relay_session_wait(&session, NET_RELAY_IDLE, RELAY_TEST_IO_TIMEOUT_MS), "idle relay did not expire");
 	test_result = true;
 
@@ -375,7 +379,7 @@ static bool relay_test_stream(void) {
 	bool test_result = false;
 	int send_buffer_size = 16384;
 	CHECK(relay_deadline_create(&deadline, RELAY_TEST_STREAM_TIMEOUT_MS), "could not create stream deadline");
-	CHECK(relay_session_start(&session, NULL, 0, true), "could not start stream relay");
+	CHECK(relay_session_start(&session, NULL, 0, true, &(net_relay_bytes){ .to_upstream = payload_size }), "could not start stream relay");
 	CHECK(relay_set_nonblocking(session.client_fd) && relay_set_nonblocking(session.upstream_fd), "could not make stream sockets nonblocking");
 	CHECK(setsockopt(session.client_fd, SOL_SOCKET, SO_SNDBUF, &send_buffer_size, sizeof(send_buffer_size)) == 0, "could not limit stream send buffer");
 	payload = malloc(payload_size);
@@ -455,7 +459,7 @@ static bool relay_test_activity(void) {
 	relay_test_session session = { .client_fd = -1, .upstream_fd = -1, .relay_pid = -1 };
 	bool test_result = false;
 	static const uint8_t bytes[] = { 'a', 'b', 'c', 'd', 'e' };
-	CHECK(relay_session_start(&session, NULL, 0, false), "could not start activity relay");
+	CHECK(relay_session_start(&session, NULL, 0, false, NULL), "could not start activity relay");
 	CHECK(relay_set_nonblocking(session.client_fd) && relay_set_nonblocking(session.upstream_fd), "could not make activity sockets nonblocking");
 	for (size_t index = 0; index < sizeof(bytes); index++) {
 		uint8_t received;
@@ -478,7 +482,7 @@ static bool relay_test_half_close(bool client_first) {
 	uint8_t received[sizeof(request)];
 	uint8_t returned[sizeof(response)];
 	bool test_result = false;
-	CHECK(relay_session_start(&session, NULL, 0, false), "could not start half-close relay");
+	CHECK(relay_session_start(&session, NULL, 0, false, NULL), "could not start half-close relay");
 	if (client_first) {
 		CHECK(relay_write_all(session.client_fd, request, sizeof(request), RELAY_TEST_IO_TIMEOUT_MS), "could not send client half-close request");
 		CHECK(relay_shutdown_write(session.client_fd), "could not half-close client");
@@ -513,7 +517,7 @@ static bool relay_test_hup_unread(void) {
 	static const uint8_t payload[] = "data before hangup";
 	uint8_t received[sizeof(payload)];
 	bool test_result = false;
-	CHECK(relay_session_start(&session, NULL, 0, false), "could not start HUP relay");
+	CHECK(relay_session_start(&session, NULL, 0, false, NULL), "could not start HUP relay");
 	CHECK(relay_write_all(session.client_fd, payload, sizeof(payload), RELAY_TEST_IO_TIMEOUT_MS), "could not send HUP payload");
 	close(session.client_fd);
 	session.client_fd = -1;
@@ -537,7 +541,7 @@ static bool relay_test_seed(void) {
 	uint8_t received[sizeof(expected)];
 	uint8_t returned[sizeof(response)];
 	bool test_result = false;
-	CHECK(relay_session_start(&session, seed, sizeof(seed), false), "could not start seed relay");
+	CHECK(relay_session_start(&session, seed, sizeof(seed), false, &(net_relay_bytes){ .to_client = sizeof(response), .to_upstream = sizeof(expected) }), "could not start seed relay");
 	CHECK(relay_write_all(session.client_fd, client_bytes, sizeof(client_bytes), RELAY_TEST_IO_TIMEOUT_MS), "could not send seeded client bytes");
 	CHECK(relay_read_exact(session.upstream_fd, received, sizeof(received), RELAY_TEST_IO_TIMEOUT_MS) && memcmp(received, expected, sizeof(expected)) == 0, "seed was not sent before client bytes");
 	CHECK(relay_write_all(session.upstream_fd, response, sizeof(response), RELAY_TEST_IO_TIMEOUT_MS), "could not send seed response");

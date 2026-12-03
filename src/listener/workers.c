@@ -98,12 +98,16 @@ static exit_code listener_worker_run(int client_fd, net_addrbundle client, const
 	if (parent != LISTENER_WORKER_PARENT_READY) {
 		return parent == LISTENER_WORKER_PARENT_EXITED ? EXITCODE_OK : EXITCODE_INTERNAL;
 	}
+	connection_observation observation = { 0 };
 	uint8_t seed[CONNECTION_SETUP_LONG_PENDING_MAX];
 	size_t seed_size;
 	int socket_outbound;
-	connection_setup_status setup_status = connection_setup_long_prepared(client_fd, &socket_outbound, snapshot, client, inbound, inbound_size, seed, &seed_size);
+	connection_setup_status setup_status = connection_setup_long_prepared(client_fd, &socket_outbound, snapshot, client, inbound, inbound_size, seed, &seed_size, &observation);
 	if (setup_status == CONNECTION_SETUP_OK) {
-		net_relay(client_fd, socket_outbound, seed, seed_size);
+		connection_observation_relay_begin(&observation);
+		net_relay_status status = net_relay(client_fd, socket_outbound, seed, seed_size, &observation.result.bytes);
+		connection_relay_outcome outcome = status == NET_RELAY_CLOSED ? CONNECTION_RELAY_CLOSED : (status == NET_RELAY_IDLE ? CONNECTION_RELAY_IDLE : CONNECTION_RELAY_ERROR);
+		connection_observation_relay_end(&observation, outcome);
 	}
 	return EXITCODE_OK;
 }

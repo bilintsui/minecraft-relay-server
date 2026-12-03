@@ -70,6 +70,10 @@ typedef enum {
 	NET_CONNECT_BAD_ARGUMENT,
 	NET_CONNECT_INTERNAL
 } net_connect_status;
+typedef struct {
+	uint64_t to_client;
+	uint64_t to_upstream;
+} net_relay_bytes;
 typedef enum {
 	NET_RELAY_CLOSED,
 	NET_RELAY_ERROR,
@@ -89,7 +93,8 @@ net_connect_status net_connect_nonblocking(const net_addr *address, in_port_t po
 net_connect_status net_connect_nonblocking_complete(int socket_fd);
 net_addrp net_ntop(sa_family_t family, const void *src, bool v6addition);
 /* Takes ownership of both socket descriptors and closes them on every return path. */
-net_relay_status net_relay(int socket_in, int socket_out, const void *pending_out, size_t pending_size);
+net_relay_status net_relay(int socket_in, int socket_out, const void *pending_out, size_t pending_size, net_relay_bytes *bytes);
+void net_relay_bytes_add(uint64_t *total, size_t sent);
 int net_socket(net_socket_action action, sa_family_t family, const void *address, in_port_t port, bool reuseaddr);
 
 #endif

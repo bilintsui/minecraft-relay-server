@@ -18,6 +18,7 @@
 #include "../network.h"
 #include "../protocol/proxy.h"
 #include "../route/endpoint.h"
+#include "observation.h"
 #include "setup.h"
 
 /* section: defines */
@@ -32,6 +33,6 @@
 /* The snapshot is a self-contained value with no config, route, cache, resolution, or DNS-record pointers.
  * On success, the caller owns socket_in and *socket_out; on failure, this function closes socket_in and any opened outbound socket. */
 connection_setup_status connection_setup_long_prepared(int socket_in, int *socket_out, const connection_setup_snapshot *snapshot, net_addrbundle addrinfo_in,
-	const uint8_t *inbound, size_t inbound_size, uint8_t *seed, size_t *seed_size);
+	const uint8_t *inbound, size_t inbound_size, uint8_t *seed, size_t *seed_size, connection_observation *observation);
 
 #endif

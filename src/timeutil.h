@@ -18,6 +18,7 @@
 bool timeutil_add_milliseconds(const struct timespec *source, uint64_t milliseconds, struct timespec *result);
 bool timeutil_add_seconds(const struct timespec *source, uint64_t seconds, struct timespec *result);
 int timeutil_compare(const struct timespec *left, const struct timespec *right);
+bool timeutil_elapsed_ns(const struct timespec *start, const struct timespec *end, uint64_t *nanoseconds);
 bool timeutil_valid(const struct timespec *value);
 
 #endif

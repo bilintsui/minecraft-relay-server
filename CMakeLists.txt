@@ -27,7 +27,7 @@ add_custom_target(version_header ALL
 	VERBATIM)
 set(RESOLVER_DNS_SOURCES src/resolver/dns.c src/resolver/dns_address.c src/resolver/dns_srv.c)
 add_executable(mcrelay${EXEC_SUFFIX}
-	src/basic.c src/config.c src/connection/setup.c src/connection/setup_long.c src/connection/setup_short.c
+	src/basic.c src/config.c src/connection/observation.c src/connection/setup.c src/connection/setup_long.c src/connection/setup_short.c
 	src/listener/admission.c src/listener/connection.c src/listener/connection_route.c src/listener/dispatch.c src/listener/events.c src/listener/generation.c
 	src/listener/metrics.c src/listener/metrics_runtime.c src/listener/reload.c src/listener/runtime.c src/listener/short.c src/listener/socket.c src/listener/workers.c
 	src/log.c src/main.c src/metrics.c src/network.c src/process.c src/timeutil.c src/version_info.c
