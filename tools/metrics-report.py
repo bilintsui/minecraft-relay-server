@@ -82,6 +82,18 @@ FIELDS = {
     ),
 }
 
+CONNECT_BUCKETS = {family: tuple("connect_{}_le_{}".format(family, ms) for ms in (10, 50, 250, 1000)) for family in ("ipv4", "ipv6")}
+CONNECT_OUTCOMES = ("ok", "refused", "timeout", "error", "cancelled")
+RELAY_OUTCOMES = ("relay_closed", "relay_idle", "relay_error", "relay_interrupted")
+SESSION_FIELDS = (tuple("connect_{}_{}".format(family, key) for family in ("ipv4", "ipv6") for key in CONNECT_OUTCOMES + ("samples", "sum_us"))
+                  + RELAY_OUTCOMES + ("relay_samples", "relay_sum_us", "relay_to_client_bytes", "relay_to_upstream_bytes"))
+OPTIONAL_FIELDS = {
+    **{("histogram", "route_ms", mode): CONNECT_BUCKETS["ipv4"] + CONNECT_BUCKETS["ipv6"] for mode in ("short", "worker")},
+    ("listener",): ("worker_reports_received_total", "worker_reports_missing_total", "worker_reports_invalid_total", "worker_reports_unfinished_total"),
+    ("route", "short"): SESSION_FIELDS + ("local_replies_sent",),
+    ("route", "worker"): SESSION_FIELDS,
+}
+
 HISTOGRAM_FIELDS = {
     'dispatch_wait_ms': 'le_1 le_5 le_10 le_25 le_50 le_100 le_250 le_500 le_1000 le_2000 le_5000 le_10000 le_30000 le_inf count sum_us sample_errors',
     'attempt_ms': 'le_1 le_5 le_10 le_25 le_50 le_100 le_250 le_500 le_1000 le_2000 le_5000 le_10000 le_30000 le_inf count sum_us sample_errors',
@@ -332,6 +344,12 @@ class Report:
         if keys[:len(baseline)] != baseline:
             self.bad_record("invalid_baseline_order", location, message, time)
             return
+        optional = OPTIONAL_FIELDS.get(identity, ())
+        known = tuple(key for key in keys[len(baseline):] if key in optional)
+        if known != tuple(key for key in optional if key in values):
+            self.bad_record("invalid_optional_order", location, message, time)
+            return
+        fields += known
         if not numbers((values["seq"],)) or int(values["seq"]) == 0 or INSTANCE.fullmatch(values["instance"]) is None:
             self.issue("invalid_instance_or_sequence", location)
             return
@@ -368,10 +386,23 @@ class Report:
         }
         for mode in ("short", "worker"):
             row = rows[("route", mode)]
-            if all(value < MAX_U64 for value in row.values()):
-                checks["route_settlement_" + mode] = row["requests_started"] == sum(v for k, v in row.items() if k.startswith("outcome_")) + row["pending_current"]
+            settled = [v for k, v in row.items() if k.startswith("outcome_")]
+            if max(settled + [row["requests_started"], row["pending_current"]]) < MAX_U64:
+                checks["route_settlement_" + mode] = row["requests_started"] == sum(settled) + row["pending_current"]
+            if all(k in row and row[k] < MAX_U64 for k in RELAY_OUTCOMES + ("relay_samples",)):
+                checks["relay_samples_" + mode] = row["relay_samples"] <= sum(row[k] for k in RELAY_OUTCOMES)
+            for family in ("ipv4", "ipv6"):
+                prefix = "connect_" + family + "_"
+                keys = [prefix + k for k in CONNECT_OUTCOMES + ("samples",)]
+                if all(k in row and row[k] < MAX_U64 for k in keys):
+                    checks[prefix + "samples_" + mode] = row[keys[-1]] <= sum(row[k] for k in keys[:-1])
+                timing = rows[("histogram", "route_ms", mode)]
+                bounds = [timing[k] for k in CONNECT_BUCKETS[family] if k in timing]
+                if prefix + "samples" in row:
+                    bounds.append(row[prefix + "samples"])
+                checks[prefix + "buckets_" + mode] = bounds == sorted(bounds)
         for identity, row in rows.items():
-            if identity[0] == "histogram" and all(value < MAX_U64 for value in row.values()):
+            if identity[0] == "histogram" and all(row[k] < MAX_U64 for k in ROWS[identity][1]):
                 buckets = [value for key, value in row.items() if key.startswith("le_")]
                 checks["histogram/" + "/".join(identity[1:])] = buckets == sorted(buckets) and row["le_inf"] == row["count"]
         return [key for key, valid in checks.items() if not valid]
@@ -411,6 +442,11 @@ class Report:
                 state.interval_min = elapsed if state.interval_min is None else min(state.interval_min, elapsed)
                 state.interval_max = elapsed if state.interval_max is None else max(state.interval_max, elapsed)
         for identity, row in batch.rows.items():
+            previous = state.last.rows[identity] if state.last is not None else {}
+            if state.last is not None:
+                for key in OPTIONAL_FIELDS.get(identity, ()):
+                    if (key in previous) != (key in row):
+                        state.unknown.add("/".join(identity) + "." + key)
             for key, value in row.items():
                 if not isinstance(value, int):
                     continue
@@ -419,18 +455,31 @@ class Report:
                 if counter(identity, key) and value == MAX_U64 and label not in state.unknown:
                     self.issue("counter_saturated", batch.location, label, warning=True)
                     state.unknown.add(label)
-                if state.last is not None and (counter(identity, key) or key.endswith("_high_water")) and value < state.last.rows[identity][key]:
+                if key in previous and (counter(identity, key) or key.endswith("_high_water")) and value < previous[key]:
                     self.issue("counter_decreased", batch.location, label)
                     state.unknown.add(label)
                 if state.last is not None and capacity_limit(identity, key) and value != state.last.rows[identity][key]:
                     self.issue("limit_changed", batch.location, label)
             if identity[0] == "histogram" and state.last is not None:
                 old = state.last.rows[identity]
-                if all(value < MAX_U64 for value in row.values()) and all(value < MAX_U64 for value in old.values()):
+                if all(max(row[k], old[k]) < MAX_U64 for k in ROWS[identity][1]):
                     buckets = [value - old[key] for key, value in row.items() if key.startswith("le_")]
                     if buckets != sorted(buckets):
                         self.issue("invalid_histogram_delta", batch.location, "/".join(identity))
-                        state.unknown.update("/".join(identity) + "." + key for key in row)
+                        state.unknown.update("/".join(identity) + "." + key for key in ROWS[identity][1])
+                if identity[1] == "route_ms":
+                    route = ("route", identity[2])
+                    for family, keys in CONNECT_BUCKETS.items():
+                        common = [k for k in keys if k in row and k in old and max(row[k], old[k]) < MAX_U64]
+                        deltas = [row[k] - old[k] for k in common]
+                        samples = "connect_" + family + "_samples"
+                        current_samples, old_samples = batch.rows[route].get(samples), state.last.rows[route].get(samples)
+                        if current_samples is not None and old_samples is not None and max(current_samples, old_samples) < MAX_U64:
+                            deltas.append(current_samples - old_samples)
+                        if deltas != sorted(deltas):
+                            self.issue("invalid_connect_bucket_delta", batch.location, "/".join(identity) + "/" + family)
+                            state.unknown.update("/".join(identity) + "." + k for k in keys)
+                            state.unknown.update("/".join(route) + ".connect_" + family + "_" + k for k in ("samples", "sum_us"))
         state.first = state.first or batch
         state.last = batch
         state.count += 1
@@ -448,6 +497,10 @@ class Report:
                 continue
             deltas, current, limits = {}, {}, {}
             for identity, row in state.last.rows.items():
+                for key in OPTIONAL_FIELDS.get(identity, ()):
+                    if key not in row:
+                        label = "/".join(identity) + "." + key
+                        aggregate[label] = deltas[label] = None
                 for key, value in row.items():
                     if not isinstance(value, int):
                         continue
@@ -590,7 +643,8 @@ def compact_rows(report):
                "cache_owned_bytes_high_water": item["lifetime_peaks"]["capacity/storage.cache_owned_bytes_high_water"],
                **{key: delta["meta." + key] for key in DELIVERY},
                "complete_snapshot_bytes": item["complete_snapshot_bytes"], "mean_snapshot_bytes": item["mean_snapshot_bytes"],
-               "periodic_spacing_min_ms": item["periodic_spacing_ms"]["min"], "periodic_spacing_max_ms": item["periodic_spacing_ms"]["max"]}
+               "periodic_spacing_min_ms": item["periodic_spacing_ms"]["min"], "periodic_spacing_max_ms": item["periodic_spacing_ms"]["max"],
+               **{"{}_{}".format("_".join(identity), key): delta["/".join(identity) + "." + key] for identity, fields in OPTIONAL_FIELDS.items() for key in fields}}
 
 
 def main(argv=None):
@@ -643,11 +697,25 @@ def main(argv=None):
             print("  Lifetime peaks: connections={}, workers={}, jobs={}, cache owned bytes={}".format(row["connections_high_water"],
                   row["workers_high_water"], row["jobs_high_water"], row["cache_owned_bytes_high_water"]))
         for item in result["instances"]:
+            observed = report.instances[item["instance"]].peaks
             for mode in ("short", "worker"):
                 prefix = "route/" + mode + "."
                 outcomes = {key[len(prefix):]: value for key, value in item["counter_deltas"].items()
                             if key.startswith(prefix + "outcome_") and value != 0}
                 print("  {} {} route outcomes: {}".format(item["instance"], mode, outcomes))
+            for identity, fields in OPTIONAL_FIELDS.items():
+                prefix = "/".join(identity) + "."
+                if not any(prefix + key in observed for key in fields):
+                    continue
+                values = {key: item["counter_deltas"][prefix + key] for key in fields}
+                if any(value is not None for value in values.values()):
+                    summary = " ".join("{}={}".format(k, "unknown" if v is None else v) for k, v in values.items() if v != 0) or "no change"
+                else:
+                    summary = "unknown"
+                title = {"listener": "worker reports", "route": "connection results", "histogram": "connect latency buckets (ms)"}[identity[0]]
+                if len(identity) > 1:
+                    title = identity[-1] + " " + title
+                print("  {} {}: {}".format(item["instance"], title, summary))
             for name, histogram in item["histograms"].items():
                 if histogram["count"] and (name.startswith("attempt_ms/") or name.startswith("route_ms/")):
                     mean = "unavailable" if histogram["mean"] is None else format(histogram["mean"], ".3g")

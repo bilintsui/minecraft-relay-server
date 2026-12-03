@@ -143,7 +143,7 @@ These are complete grammars, not examples that permit extra fields. A missing, u
 - Resident cache payloads can include data whose expiry has not yet been discovered by a cache view; `resident` does not mean `fresh`.
 - `outcome_ready` means route resolution produced a usable local response or endpoint/worker plan. It does not mean the upstream connected, a STATUS relay completed or a player was served; `outcome_ready / requests_started` is not an end-to-end success rate.
 - `accepted_total` counts successful TCP accepts, including peers subsequently rejected by the PROXY trust policy. Individual PROXY decisions appear in access records. Schema 1 has no per-PROXY counters.
-- Stage 1 does not observe long-worker connect/relay results, worker exit success, or overall endpoint health. STATUS short-connection outcomes are also intentionally not modeled as general endpoint health.
+- Builds with the connection-result extension report observed backend connections and completed relays separately for STATUS and long workers. A TCP connection can succeed even if the session ends before a game login completes.
 
 For unsaturated values within one snapshot, these relationships are useful validation checks:
 
@@ -159,6 +159,23 @@ route.requests_started = sum(route.outcome_*) + route.pending_current
 ```
 
 The last route identity is evaluated separately for `request_mode=short` and `request_mode=worker`. There is deliberately no corresponding identity between `requests_started` and `resolution_*`: failures before waiter creation have an outcome but no resolution classification.
+
+## Connection results
+The existing Metrics configuration includes these optional schema-1 fields in the same 48 rows. Counters accumulate across reloads, including intervals with output disabled. Dimensions are limited to short STATUS/ping or long LOGIN/TRANSFER and the selected backend socket family. Clients, vhosts and individual destinations have no labels.
+
+| Row | Trailing fields in output order |
+|---|---|
+| `listener` | `worker_reports_received_total`, `worker_reports_missing_total`, `worker_reports_invalid_total`, `worker_reports_unfinished_total` |
+| `route request_mode=short\|worker` | For `connect_ipv4_`, then `connect_ipv6_`, the suffixes are `ok refused timeout error cancelled samples sum_us`. The relay fields follow in order: `relay_closed relay_idle relay_error relay_interrupted relay_samples relay_sum_us relay_to_client_bytes relay_to_upstream_bytes`. The short row also appends `local_replies_sent`. |
+| `histogram name=route_ms request_mode=short\|worker` | `connect_ipv4_le_10 connect_ipv4_le_50 connect_ipv4_le_250 connect_ipv4_le_1000`, followed by the same four IPv6 fields. Each cumulative bucket counts connect timings up to and including its bound in milliseconds. The original `le_*` fields still measure route resolution. |
+
+A connect attempt begins at the selected backend endpoint. Refusal requires `ECONNREFUSED`. A timeout is an expired connect deadline or `ETIMEDOUT`; other failures count as errors. A short connection destroyed while its dial is pending counts as cancelled. Local replies and route rejections have no upstream connect sample. `local_replies_sent` counts complete listener-generated STATUS responses accepted by the client socket, including fallback responses. A single short connection can therefore record both a failed dial and a local reply.
+
+Relay outcomes distinguish clean bidirectional close, idle timeout, I/O or setup error during relay, and interruption (such as listener shutdown or short-connection lifetime expiry). Directional byte totals count successful sends during relay, including forwarded initial bytes and any generated PROXY header. A short local reply has its own counter. Compute a phase's mean milliseconds from its window deltas as `sum_us / samples / 1000` when samples are present. A clock failure omits the timing sample while retaining the outcome. For a given family, `samples - le_250` gives the number of observed dials taking longer than 250 ms.
+
+The listener records a short connection at destruction. A long worker sends one final fixed-size datagram over a private nonblocking Unix socket pair. All workers share the kernel send buffer. How many simultaneous completions fit depends on the available buffer and the kernel's per-datagram overhead. If the buffer is full, the worker drops its report and exits. The listener matches each result to a unique fork ID. Duplicate, stale, malformed or worker-inapplicable results increment `worker_reports_invalid_total`. A reaped worker with no valid report increments `worker_reports_missing_total`.
+
+The shipped systemd units send `SIGTERM` to the entire service control group. An active worker terminated before it reports contributes to `worker_reports_missing_total` if reaped by the final check, or to `worker_reports_unfinished_total` if still registered without a report at the cutoff. A result already received is counted once. The listener takes its final snapshot after resolver shutdown and exits even if workers are still registered. The `connect_ipv4_cancelled`, `connect_ipv6_cancelled` and `relay_interrupted` counters describe listener-owned short sessions and stay zero in worker rows. Worker connect and relay totals cover reported sessions, which can end in a later snapshot than their route selection and fork.
 
 ## Resource measurements and production baselines
 Assess CPU and memory for the entire service, including resolver helpers and long workers. A listener's own CPU time or a service-status sample taken just after startup does not describe steady-state usage. For CPU, divide the service's CPU-time delta by the elapsed observation time; 100% represents one fully occupied CPU. Compare equal completed work, cache occupancy and live-worker counts, using repeated measurements and matching build options.

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Check the connection results emitted by a real listener and its workers."""
 
+import json
 import os
 from pathlib import Path
+import resource
 import signal
 import socket
+import subprocess
 import sys
 
 from inbound_proxy import backend_socket, game_request, read_exact, relay, wait_for
@@ -19,6 +22,15 @@ def finish(server):
     server.stop()
     rows = [dict(t.split("=", 1) for t in line.split("] metrics ", 1)[1].split()) for line in server.lines() if "] metrics schema=1 " in line]
     assert len(rows) == 96 and rows[48]["reason"] == "shutdown"
+    reporter = Path(__file__).resolve().parents[1] / "tools" / "metrics-report.py"
+    report = json.loads(subprocess.check_output([sys.executable, "-B", str(reporter), "--format", "json", str(server.log)], timeout=10))
+    assert report["ok"] and not report["warnings"]
+    instance, = report["instances"]
+    delta = instance["counter_deltas"]
+    for start, end in zip(rows[:48], rows[48:]):
+        if start["family"] == "route":
+            for key in ("connect_ipv4_ok", "connect_ipv4_refused", "connect_ipv4_timeout", "relay_to_upstream_bytes"):
+                assert delta["route/" + end["request_mode"] + "." + key] == int(end[key]) - int(start[key])
     return {(r["family"], r.get("request_mode")): {k: int(v) for k, v in r.items() if v.isdecimal()} for r in rows[48:]}
 
 
@@ -61,6 +73,28 @@ def completed(binary):
             assert row["relay_to_client_bytes"] == 8 and row["relay_to_upstream_bytes"] == requests[intent], row
         listener = rows["listener", None]
         assert listener["worker_reports_received_total"] == 1 and listener["worker_reports_missing_total"] == 0
+
+
+def descriptor_budget(binary):
+    # Three client descriptors fit beyond the original reserve of sixteen.
+    original = resource.getrlimit(resource.RLIMIT_NOFILE)
+    with backend_socket() as backend:
+        try:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (19, original[1]))
+            with relay(binary, {}, backend.getsockname()[1], pheader=False) as server:
+                resource.setrlimit(resource.RLIMIT_NOFILE, original)
+                enable(server)
+                with server.connect() as client:
+                    request = game_request(2)
+                    client.sendall(request)
+                    with backend.accept()[0] as upstream:
+                        upstream.settimeout(4)
+                        assert read_exact(upstream, len(request)) == request
+                wait_for(lambda: not workers(server), "worker without a reporting channel")
+                row = finish(server)["listener", None]
+                assert row["connection_limit"] == 1 and row["worker_reports_missing_total"] == 1, row
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, original)
 
 
 def failed_connect(binary, timeout):
@@ -133,6 +167,7 @@ if __name__ == "__main__":
         failed_connect(sys.argv[1], True)
     else:
         completed(sys.argv[1])
+        descriptor_budget(sys.argv[1])
         failed_connect(sys.argv[1], False)
         interrupted(sys.argv[1])
         service_stop(sys.argv[1])

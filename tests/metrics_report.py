@@ -48,6 +48,14 @@ LIMITS = {
 }
 
 
+def extend_row(batch, *selectors, **fields):
+    lines = batch.splitlines(keepends=True)
+    index, = (i for i, line in enumerate(lines) if all(part in line for part in selectors))
+    suffix = "".join(" {}={}".format(key, value) for key, value in fields.items()).encode("ascii")
+    lines[index] = lines[index].rstrip(b"\n") + suffix + b"\n"
+    return b"".join(lines)
+
+
 def replace_fields(batch, selector, **updates):
     lines = batch.splitlines(keepends=True)
     matches = 0
@@ -140,6 +148,86 @@ class MetricsReportTests(unittest.TestCase):
         self.assertEqual(result.returncode, expected, result.stderr.decode() + result.stdout.decode()[:1000])
         self.assertNotIn(b"Traceback", result.stderr)
         return json.loads(result.stdout) if format == "json" and expected != 2 else result
+
+    def test_connect_latency_buckets(self):
+        def frame(batch, samples, buckets):
+            batch = extend_row(batch, b" family=route ", b" request_mode=short ", connect_ipv4_ok=samples, connect_ipv4_samples=samples, connect_ipv4_sum_us=samples * 1000,
+                               connect_ipv6_samples=samples)
+            batch = extend_row(batch, b" family=route ", b" request_mode=worker ", connect_ipv4_samples=samples)
+            return extend_row(batch, b" name=route_ms request_mode=short ", connect_ipv4_le_10=buckets[0], connect_ipv4_le_250=buckets[1])
+
+        first = frame(BATCHES[2], 5, (1, 4))
+        key = "histogram/route_ms/short.connect_ipv4_le_250"
+        self.assertEqual(self.run_tool(data=first + frame(BATCHES[3], 8, (2, 6)))["aggregate_counter_deltas"][key], 2)
+        invalid = self.run_tool(data=first + frame(BATCHES[3], 7, (4, 3)), expected=1)
+        self.assertEqual(invalid["errors"]["invariant_violation"], 1)
+        for samples, buckets in ((8, (4, 5)), (6, (1, 6))):
+            with self.subTest(samples=samples, buckets=buckets):
+                data = first + frame(BATCHES[3], samples, buckets)
+                invalid = self.run_tool(data=data, expected=1)
+                self.assertEqual(invalid["errors"]["invalid_connect_bucket_delta"], 1)
+                for deltas in (invalid["instances"][0]["counter_deltas"], invalid["aggregate_counter_deltas"]):
+                    for field in (key, "histogram/route_ms/short.connect_ipv4_le_10", "route/short.connect_ipv4_samples", "route/short.connect_ipv4_sum_us"):
+                        self.assertIsNone(deltas[field], field)
+                    for field in ("route/short.connect_ipv4_ok", "route/short.connect_ipv6_samples", "route/worker.connect_ipv4_samples"):
+                        self.assertEqual(deltas[field], samples - 5, field)
+                csv_row, = csv.DictReader(io.StringIO(self.run_tool(data=data, format="csv", expected=1).stdout.decode()))
+                self.assertEqual((csv_row["route_short_connect_ipv4_samples"], csv_row["route_short_connect_ipv4_sum_us"]), ("", ""))
+
+    def test_relay_sample_counts(self):
+        for mode in (b"short", b"worker"):
+            row = (b" family=route ", b" request_mode=" + mode + b" ")
+            outcomes = dict(relay_closed=1, relay_idle=1, relay_error=1, relay_interrupted=0)
+            for samples in (0, 2, 3):
+                self.assertTrue(self.run_tool(extend_row(BATCHES[2], *row, **outcomes, relay_samples=samples))["ok"])
+            rejected = self.run_tool(extend_row(BATCHES[2], *row, **outcomes, relay_samples=4), expected=1)
+            self.assertEqual(rejected["counts"]["rejected_snapshots"], 1)
+            self.assertIn("relay_samples_" + mode.decode(), [issue["detail"] for issue in rejected["issue_examples"]])
+            self.assertTrue(self.run_tool(extend_row(BATCHES[2], *row, relay_closed=0, relay_samples=4))["ok"])
+            saturated = self.run_tool(extend_row(BATCHES[2], *row, **outcomes, relay_samples=REPORT.MAX_U64))
+            self.assertEqual(saturated["warnings"]["counter_saturated"], 1)
+
+    def test_connection_result_extensions(self):
+        def append(batch, extension):
+            return re.sub(rb"( family=route [^\n]* request_mode=short [^\n]*)", lambda m: m[0] + b" " + extension, batch)
+
+        first = append(BATCHES[2], b"connect_ipv4_ok=3 connect_ipv4_samples=3 relay_to_client_bytes=42")
+        last = append(BATCHES[3], b"connect_ipv4_ok=5 ignored_future=value connect_ipv4_samples=5 relay_to_client_bytes=76")
+        report = self.run_tool(data=first + last)
+        fields = report["instances"][0]["counter_deltas"]
+        key = "route/short.connect_ipv4_ok"
+        self.assertEqual((fields[key], fields["route/short.relay_to_client_bytes"]), (2, 34))
+        self.assertIsNone(fields["route/worker.connect_ipv4_ok"])
+        self.assertEqual(report["aggregate_counter_deltas"][key], 2)
+        text = self.run_tool(data=first + last, format="text").stdout
+        self.assertIn(b"short connection results", text)
+        self.assertIn(b"connect_ipv4_ok=2", text)
+        row, = csv.DictReader(io.StringIO(self.run_tool(data=first + last, format="csv").stdout.decode()))
+        self.assertEqual((row["route_short_connect_ipv4_ok"], row["route_worker_connect_ipv4_ok"]), ("2", ""))
+        for inputs in (BATCHES[2] + last, first + BATCHES[3], BATCHES[0] + first + last):
+            with self.subTest(inputs=len(inputs)):
+                self.assertIsNone(self.run_tool(data=inputs)["aggregate_counter_deltas"][key])
+        for extension, issue in ((b"connect_ipv4_samples=1 connect_ipv4_ok=1", "invalid_optional_order"),
+                                 (b"connect_ipv4_ok=no", "invalid_numeric_or_reason")):
+            with self.subTest(extension=extension):
+                self.assertEqual(self.run_tool(data=first + append(BATCHES[3], extension), expected=1)["errors"][issue], 1)
+
+    def test_text_distinguishes_absent_unknown_and_zero_worker_reports(self):
+        def frame(batch, value):
+            return extend_row(batch, b" family=listener ", worker_reports_received_total=value, worker_reports_missing_total=value,
+                              worker_reports_invalid_total=value, worker_reports_unfinished_total=value)
+
+        heading = b"102-2000-0 worker reports: "
+        self.assertNotIn(heading, self.run_tool(BATCHES[2] + BATCHES[3], format="text").stdout)
+        text = self.run_tool(BATCHES[0] + frame(BATCHES[2], REPORT.MAX_U64) + frame(BATCHES[3], REPORT.MAX_U64), format="text").stdout
+        self.assertNotIn(b"101-1000-0 worker reports:", text)
+        self.assertIn(heading + b"unknown\n", text)
+        self.assertIn(b"counter_saturated", text)
+        text = self.run_tool(frame(BATCHES[2], 1) + frame(BATCHES[3], 0), format="text", expected=1).stdout
+        self.assertIn(heading + b"unknown\n", text)
+        middle_only = BATCHES[2] + frame(BATCHES[3], 0) + BATCHES[3].replace(b" seq=2 ", b" seq=3 ")
+        self.assertIn(heading + b"unknown\n", self.run_tool(middle_only, format="text").stdout)
+        self.assertIn(heading + b"no change\n", self.run_tool(frame(BATCHES[2], 0) + frame(BATCHES[3], 0), format="text").stdout)
 
     def test_baseline_deltas_and_high_water(self):
         report = self.run_tool()
