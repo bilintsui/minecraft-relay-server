@@ -1,0 +1,95 @@
+/*
+ * worker_results.c: Worker completion delivery and bounded loss accounting
+ *
+ * SPDX-License-Identifier: GPL-3.0-only
+ * Copyright (C) 2026 Bilin Tsui
+ */
+
+/* section: headers (library) */
+#include <errno.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+/* section: headers (project) */
+#include "listener/worker_results.h"
+
+/* section: defines */
+#define CHECK(condition) do { if (!(condition)) { fprintf(stderr, "failed at line %d: %s\n", __LINE__, #condition); return 1; } } while (0)
+
+/* section: functions (local) */
+static int test_listener_only_results(int fds[2]) {
+	listener_metrics_state metrics = { 0 };
+	listener_worker_slot slot = { .id = 1 };
+	const connection_result listener_only[] = {
+		{ .family = AF_INET, .connect = CONNECTION_CONNECT_CANCELLED, .connect_us = 11 },
+		{ .family = AF_INET, .connect = CONNECTION_CONNECT_OK, .relay = CONNECTION_RELAY_INTERRUPTED, .relay_us = 13 }
+	};
+	for (size_t i = 0; i < sizeof(listener_only) / sizeof(listener_only[0]); i++) {
+		listener_worker_results_send(fds[1], slot.id, &listener_only[i]);
+		listener_worker_results_collect(fds[0], &slot, 1, &metrics);
+		CHECK(!slot.received && metrics.worker_reports[LISTENER_WORKER_REPORT_INVALID] == i + 1);
+		CHECK(listener_metrics_connection_result_record(&metrics, LISTENER_METRICS_REQUEST_SHORT, &listener_only[i]));
+	}
+	const listener_metrics_session *worker = &metrics.route[LISTENER_METRICS_REQUEST_WORKER].session;
+	const listener_metrics_session *short_session = &metrics.route[LISTENER_METRICS_REQUEST_SHORT].session;
+	CHECK(worker->connect[0].samples == 0 && worker->relay_samples == 0 && metrics.worker_reports[LISTENER_WORKER_REPORT_RECEIVED] == 0);
+	CHECK(short_session->connect[0].outcomes[CONNECTION_CONNECT_CANCELLED] == 1 && short_session->relay[CONNECTION_RELAY_INTERRUPTED] == 1);
+	return 0;
+}
+
+/* section: functions (entry point) */
+int main(void) {
+	int fds[2];
+	CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds) == 0);
+	CHECK(test_listener_only_results(fds) == 0);
+	listener_metrics_state metrics = { 0 };
+	listener_worker_slot slots[] = { { .id = 1 }, { .id = 2 }, { .id = 3 }, { .id = 4 } };
+	connection_result result = {
+		.family = AF_INET6, .connect = CONNECTION_CONNECT_OK, .relay = CONNECTION_RELAY_CLOSED,
+		.connect_us = 71, .relay_us = 82, .bytes = { .to_client = 13, .to_upstream = 17 }
+	};
+	errno = EDOM;
+	listener_worker_results_send(fds[1], 1, &result);
+	listener_worker_results_send(fds[1], 1, &result);
+	listener_worker_results_send(fds[1], 99, &result);
+	CHECK(send(fds[1], "x", 1, 0) == 1);
+	listener_worker_results_collect(fds[0], slots, 4, &metrics);
+	CHECK(errno == EDOM && slots[0].received && !slots[1].received);
+	CHECK(metrics.worker_reports[LISTENER_WORKER_REPORT_RECEIVED] == 1 && metrics.worker_reports[LISTENER_WORKER_REPORT_INVALID] == 3);
+	const listener_metrics_session *session = &metrics.route[LISTENER_METRICS_REQUEST_WORKER].session;
+	CHECK(session->connect[1].outcomes[CONNECTION_CONNECT_OK] == 1 && session->connect[1].sum_us == 71 && session->connect[1].samples == 1);
+	CHECK(session->relay[CONNECTION_RELAY_CLOSED] == 1 && session->relay_sum_us == 82 && session->bytes.to_upstream == 17 && session->bytes.to_client == 13);
+	CHECK(metrics.route[LISTENER_METRICS_REQUEST_SHORT].session.relay_samples == 0);
+	char oversized[256] = { 0 };
+	CHECK(send(fds[1], oversized, sizeof(oversized), 0) == sizeof(oversized));
+	result.relay = CONNECTION_RELAY_ACTIVE;
+	listener_worker_results_send(fds[1], 2, &result);
+	result = (connection_result){ .family = AF_INET, .connect = CONNECTION_CONNECT_REFUSED, .connect_us = UINT64_MAX };
+	listener_worker_results_send(fds[1], 2, &result);
+	listener_worker_results_collect(fds[0], slots, 4, &metrics);
+	CHECK(slots[1].received && session->connect[0].outcomes[CONNECTION_CONNECT_REFUSED] == 1 && session->connect[0].samples == 0);
+	CHECK(metrics.worker_reports[LISTENER_WORKER_REPORT_INVALID] == 5);
+	/* Fill the queue with real-sized reports without relying on a particular kernel queue capacity. */
+	listener_worker_results_send(fds[1], 4, &result);
+	ssize_t frame_size = recv(fds[0], oversized, sizeof(oversized), MSG_DONTWAIT | MSG_TRUNC);
+	CHECK(frame_size > 0 && (size_t)frame_size <= sizeof(oversized));
+	int capacity = 4096;
+	CHECK(setsockopt(fds[1], SOL_SOCKET, SO_SNDBUF, &capacity, sizeof(capacity)) == 0);
+	CHECK(send(fds[1], oversized, (size_t)frame_size, MSG_DONTWAIT) == frame_size);
+	while (send(fds[1], oversized, (size_t)frame_size, MSG_DONTWAIT) == frame_size) {}
+	CHECK(errno == EAGAIN || errno == EWOULDBLOCK);
+	listener_worker_results_send(fds[1], 3, &result);
+	while (recv(fds[0], oversized, sizeof(oversized), MSG_DONTWAIT | MSG_PEEK) > 0) {
+		listener_worker_results_collect(fds[0], slots, 4, &metrics);
+	}
+	CHECK(!slots[2].received && slots[3].received);
+	listener_worker_results_send(fds[1], 3, &result);
+	listener_worker_results_collect(fds[0], slots, 4, &metrics);
+	CHECK(slots[2].received);
+	close(fds[0]);
+	listener_worker_results_send(fds[1], 4, &result);
+	close(fds[1]);
+	return 0;
+}

@@ -33,6 +33,7 @@
 #include "metrics.h"
 #include "short.h"
 #include "socket.h"
+#include "worker_results.h"
 
 /* section: headers (self) */
 #include "workers.h"
@@ -83,9 +84,12 @@ static void listener_worker_refusal_log(listener_context *context) {
 }
 
 static exit_code listener_worker_run(int client_fd, net_addrbundle client, const uint8_t *inbound, size_t inbound_size,
-	const connection_setup_snapshot *snapshot, listener_socket *listener, listener_events *events, pid_t listener_pid, listener_context *context) {
+	const connection_setup_snapshot *snapshot, listener_socket *listener, listener_events *events, pid_t listener_pid, listener_context *context, uint64_t id) {
 	if (prctl(PR_SET_NAME, LISTENER_WORKER_PROCESS_NAME) == -1) {
 		CONNECTION_SETUP_LOG(snapshot, MKSYS_LEVEL_WARNING, "Cannot set worker process name: %s", strerror(errno));
+	}
+	if (context->workers.result_fds[0] >= 0) {
+		close(context->workers.result_fds[0]);
 	}
 	listener_events_dispose_in_child(events);
 	listener_socket_close(listener);
@@ -109,6 +113,7 @@ static exit_code listener_worker_run(int client_fd, net_addrbundle client, const
 		connection_relay_outcome outcome = status == NET_RELAY_CLOSED ? CONNECTION_RELAY_CLOSED : (status == NET_RELAY_IDLE ? CONNECTION_RELAY_IDLE : CONNECTION_RELAY_ERROR);
 		connection_observation_relay_end(&observation, outcome);
 	}
+	listener_worker_results_send(context->workers.result_fds[1], id, &observation.result);
 	return EXITCODE_OK;
 }
 
@@ -129,9 +134,10 @@ listener_connection_progress listener_workers_dispatch(listener_connection *conn
 	if (!listener_connection_route_release(connection, &context->metrics, context->resolver, now)) {
 		return LISTENER_CONNECTION_FATAL;
 	}
+	uint64_t id = context->workers.last_id == UINT64_MAX ? 0 : ++context->workers.last_id;
 	pid_t worker_pid = fork();
 	if (worker_pid > 0) {
-		context->workers.pids[context->workers.count] = worker_pid;
+		context->workers.slots[context->workers.count] = (listener_worker_slot){ .pid = worker_pid, .id = id };
 		context->workers.count++;
 		listener_metrics_worker_add(&context->metrics);
 		connection->closing = true;
@@ -148,26 +154,40 @@ listener_connection_progress listener_workers_dispatch(listener_connection *conn
 	log_file_follow(NULL);
 	listener_connections_close_except(connections, connection);
 	net_addrbundle client = listener_connection_client(connection);
-	_exit(listener_worker_run(connection->socket_fd, client, connection->inbound, connection->inbound_size, &snapshot, listener, events, listener_pid, context));
+	_exit(listener_worker_run(connection->socket_fd, client, connection->inbound, connection->inbound_size, &snapshot, listener, events, listener_pid, context, id));
 }
 
 int listener_workers_reap(listener_context *context) {
 	listener_workers *workers = &context->workers;
-	for (size_t index = 0; index < workers->count;) {
+	int error = 0;
+	/* Mark exited children before draining: every result they could send is now queued. */
+	for (size_t index = 0; index < workers->count; index++) {
+		listener_worker_slot *slot = &workers->slots[index];
 		pid_t result;
 		do {
-			result = waitpid(workers->pids[index], NULL, WNOHANG);
+			result = waitpid(slot->pid, NULL, WNOHANG);
 		} while (result == -1 && errno == EINTR);
-		if (result == workers->pids[index] || (result == -1 && errno == ECHILD)) {
-			workers->count--;
-			workers->pids[index] = workers->pids[workers->count];
-			listener_metrics_worker_remove(&context->metrics);
+		if (result == -1 && errno != ECHILD) {
+			error = errno;
+			break;
+		}
+		slot->exited = result != 0;
+	}
+	listener_worker_results_collect(workers->result_fds[0], workers->slots, workers->count, &context->metrics);
+	for (size_t index = 0; index < workers->count;) {
+		if (!workers->slots[index].exited) {
+			index++;
 			continue;
 		}
-		if (result == -1) {
-			return -1;
+		if (!workers->slots[index].received) {
+			listener_metrics_worker_report_record(&context->metrics, LISTENER_WORKER_REPORT_MISSING);
 		}
-		index++;
+		workers->slots[index] = workers->slots[--workers->count];
+		listener_metrics_worker_remove(&context->metrics);
+	}
+	if (error != 0) {
+		errno = error;
+		return -1;
 	}
 	return 0;
 }

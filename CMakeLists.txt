@@ -29,7 +29,7 @@ set(RESOLVER_DNS_SOURCES src/resolver/dns.c src/resolver/dns_address.c src/resol
 add_executable(mcrelay${EXEC_SUFFIX}
 	src/basic.c src/config.c src/connection/observation.c src/connection/setup.c src/connection/setup_long.c src/connection/setup_short.c
 	src/listener/admission.c src/listener/connection.c src/listener/connection_route.c src/listener/dispatch.c src/listener/events.c src/listener/generation.c
-	src/listener/metrics.c src/listener/metrics_runtime.c src/listener/reload.c src/listener/runtime.c src/listener/short.c src/listener/socket.c src/listener/workers.c
+	src/listener/metrics.c src/listener/metrics_runtime.c src/listener/reload.c src/listener/runtime.c src/listener/short.c src/listener/socket.c src/listener/worker_results.c src/listener/workers.c
 	src/log.c src/main.c src/metrics.c src/network.c src/process.c src/timeutil.c src/version_info.c
 	src/resolver/cache.c ${RESOLVER_DNS_SOURCES} src/resolver/helper.c src/resolver/hosts.c src/resolver/hosts_watch.c
 	src/resolver/ipc.c src/resolver/ipc_assembly.c src/resolver/supervisor.c src/resolver/util.c
@@ -295,6 +295,7 @@ if(BUILD_TESTING)
 	set_property(TARGET route_waiter_test APPEND_STRING PROPERTY LINK_FLAGS
 		" -Wl,--wrap=route_generation_resolution -Wl,--wrap=route_generation_retain -Wl,--wrap=route_generation_routes")
 	add_test(NAME route_waiter COMMAND route_waiter_test)
+	set(WORKER_RESULTS_TEST_SOURCES tests/worker_results.c src/basic.c src/listener/metrics.c src/listener/worker_results.c src/log.c src/metrics.c src/timeutil.c)
 	if(UBSAN_TEST AND CMAKE_C_COMPILER_ID MATCHES "GNU|Clang")
 		add_executable(config_parse_ubsan_test tests/config_parse.c src/basic.c src/config.c src/log.c src/network.c)
 		target_include_directories(config_parse_ubsan_test PRIVATE src)
@@ -525,11 +526,24 @@ if(BUILD_TESTING)
 			" -Wl,--wrap=route_generation_resolution -Wl,--wrap=route_generation_retain -Wl,--wrap=route_generation_routes")
 		add_test(NAME route_waiter_ubsan COMMAND route_waiter_ubsan_test)
 		set_tests_properties(route_waiter_ubsan PROPERTIES ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
+
+		add_executable(worker_results_ubsan_test ${WORKER_RESULTS_TEST_SOURCES})
+		target_include_directories(worker_results_ubsan_test PRIVATE src)
+		target_compile_definitions(worker_results_ubsan_test PRIVATE _GNU_SOURCE)
+		target_compile_options(worker_results_ubsan_test PRIVATE -fsanitize=undefined -fno-sanitize-recover=all)
+		target_link_libraries(worker_results_ubsan_test -fsanitize=undefined)
+		add_test(NAME worker_results_ubsan COMMAND worker_results_ubsan_test)
+		set_tests_properties(worker_results_ubsan PROPERTIES ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 	endif()
 
 	add_executable(systemd_notify_test tests/systemd_notify.c tests/daemon_fixture.c)
 	target_compile_definitions(systemd_notify_test PRIVATE _GNU_SOURCE)
 	add_test(NAME systemd_notify COMMAND systemd_notify_test $<TARGET_FILE:mcrelay${EXEC_SUFFIX}>)
+
+	add_executable(worker_results_test ${WORKER_RESULTS_TEST_SOURCES})
+	target_compile_definitions(worker_results_test PRIVATE _GNU_SOURCE)
+	target_include_directories(worker_results_test PRIVATE src)
+	add_test(NAME worker_results COMMAND worker_results_test)
 
 	add_executable(worker_lifecycle_test tests/worker_lifecycle.c tests/daemon_fixture.c)
 	target_compile_definitions(worker_lifecycle_test PRIVATE _GNU_SOURCE)

@@ -27,7 +27,7 @@ jobs:
         run: |
           cmake -S . -B build-debug -DCMAKE_BUILD_TYPE=Debug -DCMAKE_C_COMPILER=gcc -DDEBUG_MODE=ON -DBUILD_TESTING=ON -DUBSAN_TEST=ON
           cmake --build build-debug --parallel "$(nproc)"
-          python3 .github/scripts/check-registered-tests.py build-debug proxy_haproxy logrotate_stanzas
+          python3 .github/scripts/check-registered-tests.py build-debug proxy_haproxy logrotate_stanzas worker_results_ubsan
           ctest --test-dir build-debug --output-on-failure --parallel 4
       - name: Save failed test logs
         if: failure()
@@ -58,7 +58,7 @@ jobs:
         run: |
           cmake -S . -B build-rel-ubsan -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc -DDEBUG_MODE=OFF -DBUILD_TESTING=ON -DUBSAN_TEST=ON -DCMAKE_C_FLAGS="-Wall -Wextra -Wshadow -Wpedantic -Werror"
           cmake --build build-rel-ubsan --parallel "$(nproc)"
-          python3 .github/scripts/check-registered-tests.py build-rel-ubsan
+          python3 .github/scripts/check-registered-tests.py build-rel-ubsan worker_results_ubsan
           ctest --test-dir build-rel-ubsan --output-on-failure --parallel 4
       - name: Save failed test logs
         if: failure()

@@ -28,6 +28,7 @@
 #include "../route/resolution.h"
 #include "../route/table.h"
 #include "metrics.h"
+#include "worker_results.h"
 
 /* section: defines */
 #ifndef LISTENER_WORKER_LIMIT
@@ -46,7 +47,9 @@ typedef struct {
 	size_t count;
 	bool refusal_logged;
 	struct timespec refusal_logged_at;
-	pid_t pids[LISTENER_WORKER_LIMIT];
+	int result_fds[2];
+	uint64_t last_id;
+	listener_worker_slot slots[LISTENER_WORKER_LIMIT];
 } listener_workers;
 typedef struct listener_context {
 	conf *config;

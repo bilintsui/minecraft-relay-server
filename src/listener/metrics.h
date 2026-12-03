@@ -17,6 +17,7 @@
 
 /* section: headers (project) */
 #include "../config.h"
+#include "../connection/observation.h"
 #include "../metrics.h"
 #include "../resolver/cache.h"
 #include "../resolver/ipc_assembly.h"
@@ -96,6 +97,26 @@ typedef enum {
 	LISTENER_METRICS_OUTPUT_REASON_COUNT
 } listener_metrics_output_reason;
 typedef struct {
+	uint64_t outcomes[CONNECTION_CONNECT_PENDING];
+	uint64_t samples;
+	uint64_t sum_us;
+} listener_metrics_connect;
+typedef struct {
+	listener_metrics_connect connect[LISTENER_METRICS_SELECTED_FAMILY_COUNT];
+	uint64_t relay[CONNECTION_RELAY_ACTIVE];
+	uint64_t relay_samples;
+	uint64_t relay_sum_us;
+	net_relay_bytes bytes;
+	uint64_t local_replies_sent;
+} listener_metrics_session;
+typedef enum {
+	LISTENER_WORKER_REPORT_RECEIVED,
+	LISTENER_WORKER_REPORT_MISSING,
+	LISTENER_WORKER_REPORT_INVALID,
+	LISTENER_WORKER_REPORT_UNFINISHED,
+	LISTENER_WORKER_REPORT_COUNT
+} listener_worker_report_status;
+typedef struct {
 	uint64_t outcome[LISTENER_METRICS_OUTCOME_COUNT];
 	uint64_t pending_current;
 	uint64_t pending_high_water;
@@ -103,6 +124,7 @@ typedef struct {
 	uint64_t requests_started;
 	uint64_t resolution[LISTENER_METRICS_RESOLUTION_COUNT];
 	uint64_t selected_family[LISTENER_METRICS_SELECTED_FAMILY_COUNT];
+	listener_metrics_session session;
 } listener_metrics_route;
 typedef struct {
 	uint64_t accept_capacity_rejected;
@@ -118,6 +140,7 @@ typedef struct {
 	uint64_t worker_capacity_refusal;
 	uint64_t worker_fork_failure;
 	uint64_t worker_limit;
+	uint64_t worker_reports[LISTENER_WORKER_REPORT_COUNT];
 	uint64_t worker_spawn;
 	uint64_t workers_current;
 	uint64_t workers_high_water;
@@ -142,6 +165,7 @@ typedef struct {
 	uint64_t worker_capacity_refusal;
 	uint64_t worker_fork_failure;
 	uint64_t worker_limit;
+	uint64_t worker_reports[LISTENER_WORKER_REPORT_COUNT];
 	uint64_t worker_spawn;
 	uint64_t workers_current;
 	uint64_t workers_high_water;
@@ -153,6 +177,7 @@ void listener_metrics_accept_fd_exhausted_record(listener_metrics_state *metrics
 void listener_metrics_accept_record(listener_metrics_state *metrics);
 void listener_metrics_connection_add(listener_metrics_state *metrics);
 void listener_metrics_connection_remove(listener_metrics_state *metrics);
+bool listener_metrics_connection_result_record(listener_metrics_state *metrics, listener_metrics_request_mode mode, const connection_result *result);
 void listener_metrics_connection_track_failure_record(listener_metrics_state *metrics);
 bool listener_metrics_effectively_enabled(const conf *config);
 void listener_metrics_format_drop_record(listener_metrics_runtime *runtime);
@@ -177,5 +202,6 @@ void listener_metrics_worker_add(listener_metrics_state *metrics);
 void listener_metrics_worker_capacity_refusal_record(listener_metrics_state *metrics);
 void listener_metrics_worker_fork_failure_record(listener_metrics_state *metrics);
 void listener_metrics_worker_remove(listener_metrics_state *metrics);
+void listener_metrics_worker_report_record(listener_metrics_state *metrics, listener_worker_report_status status);
 
 #endif

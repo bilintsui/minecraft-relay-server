@@ -283,7 +283,7 @@ int listener_connection_interests_update(listener_connection *connection, const 
 	return listener_connection_interest_update(events, connection->upstream_fd, upstream_flags, &connection->upstream_source, &connection->upstream_events, &connection->upstream_registered);
 }
 
-size_t listener_connection_limit(void) {
+size_t listener_connection_limit(unsigned int reporting_fds) {
 	struct rlimit descriptor_limit;
 	if (getrlimit(RLIMIT_NOFILE, &descriptor_limit) == -1) {
 		return LISTENER_CONNECTION_LIMIT_FALLBACK;
@@ -291,10 +291,11 @@ size_t listener_connection_limit(void) {
 	if (descriptor_limit.rlim_cur == RLIM_INFINITY) {
 		return LISTENER_CONNECTION_LIMIT;
 	}
-	if (descriptor_limit.rlim_cur <= LISTENER_CONNECTION_FD_RESERVE) {
+	rlim_t reserve = (rlim_t)LISTENER_CONNECTION_FD_RESERVE + reporting_fds;
+	if (descriptor_limit.rlim_cur <= reserve) {
 		return 0;
 	}
-	rlim_t resource_limit = (descriptor_limit.rlim_cur - LISTENER_CONNECTION_FD_RESERVE) / LISTENER_CONNECTION_FD_COUNT;
+	rlim_t resource_limit = (descriptor_limit.rlim_cur - reserve) / LISTENER_CONNECTION_FD_COUNT;
 	return resource_limit < LISTENER_CONNECTION_LIMIT ? (size_t)resource_limit : LISTENER_CONNECTION_LIMIT;
 }
 

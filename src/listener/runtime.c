@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/prctl.h>
+#include <sys/socket.h>
 #include <sys/types.h>
 #include <systemd/sd-daemon.h>
 #include <time.h>
@@ -288,6 +289,13 @@ static bool listener_shutdown_drain(listener_context *context) {
 	if (!resolver_supervisor_shutdown_complete(context->resolver)) {
 		return false;
 	}
+	/* Preserve the existing shutdown deadline. Workers still running at the cutoff may have no final report. */
+	(void)listener_workers_reap(context);
+	for (size_t i = 0; i < context->workers.count; i++) {
+		if (!context->workers.slots[i].received) {
+			listener_metrics_worker_report_record(&context->metrics, LISTENER_WORKER_REPORT_UNFINISHED);
+		}
+	}
 	if (listener_metrics_effectively_enabled(context->config) && time_valid) {
 		listener_metrics_snapshot_output(context, LISTENER_METRICS_OUTPUT_SHUTDOWN, context->log_filename, context->config->log.level, &now);
 	}
@@ -317,7 +325,13 @@ static exit_code listener_loop(listener_context *context, listener_socket *liste
 	if (!listener_generation_initial_publish(context)) {
 		goto release_resources;
 	}
-	const size_t connection_limit = listener_connection_limit();
+	/* Give resolver startup and the last admissible client priority over the optional channel. */
+	size_t connection_limit = listener_connection_limit(2);
+	if (connection_limit == 0 || socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, context->workers.result_fds) == -1) {
+		context->workers.result_fds[0] = -1;
+		context->workers.result_fds[1] = -1;
+		connection_limit = listener_connection_limit(0);
+	}
 	listener_metrics_limits_set(&context->metrics, connection_limit, LISTENER_WORKER_LIMIT);
 	listener_bind_success_msg(context);
 	struct timespec route_now;
@@ -544,6 +558,11 @@ static exit_code listener_loop(listener_context *context, listener_socket *liste
 		listener_connection_destroy(&connections, connections, &events, &context->metrics, LISTENER_METRICS_OUTCOME_INTERNAL_ERROR, NULL, cleanup_now_ptr);
 	}
 release_resources:
+	for (size_t i = 0; i < 2; i++) {
+		if (context->workers.result_fds[i] >= 0) {
+			close(context->workers.result_fds[i]);
+		}
+	}
 	listener_resolver_destroy(context);
 	listener_events_destroy(&events);
 	listener_socket_close(listener);
@@ -563,6 +582,7 @@ exit_code listener_run(conf *config, conf_cache *config_cache, const char *confi
 		.config_filename = config_filename,
 		.config_filename_full = config_filename_full,
 		.generation_next_identity = 1,
+		.workers.result_fds = { -1, -1 },
 		.working_directory = working_directory
 	};
 	snprintf(context.log_filename, sizeof(context.log_filename), "%s", log_filename);

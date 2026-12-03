@@ -135,6 +135,26 @@ static bool listener_metrics_rate_limit_ready(bool valid, const struct timespec 
 	return timeutil_add_seconds(last, LISTENER_METRICS_HELPER_LOG_INTERVAL_SEC, &eligible_at) && timeutil_compare(now, &eligible_at) >= 0;
 }
 
+static void listener_metrics_session_append(listener_metrics_line_builder *builder, const listener_metrics_session *session) {
+	static const char *const families[] = { "ipv4", "ipv6" };
+	static const char *const outcomes[] = { "ok", "refused", "timeout", "error", "cancelled" };
+	for (size_t f = 0; f < LISTENER_METRICS_SELECTED_FAMILY_COUNT; f++) {
+		const listener_metrics_connect *connect = &session->connect[f];
+		for (size_t k = CONNECTION_CONNECT_OK; k < CONNECTION_CONNECT_PENDING; k++) {
+			(void)listener_metrics_line_append(builder, " connect_%s_%s=%" PRIu64, families[f], outcomes[k - CONNECTION_CONNECT_OK], connect->outcomes[k]);
+		}
+		(void)listener_metrics_line_append(builder, " connect_%s_samples=%" PRIu64 " connect_%s_sum_us=%" PRIu64, families[f], connect->samples, families[f], connect->sum_us);
+	}
+	(void)listener_metrics_line_append(builder,
+		" relay_closed=%" PRIu64 " relay_idle=%" PRIu64 " relay_error=%" PRIu64 " relay_interrupted=%" PRIu64,
+		session->relay[CONNECTION_RELAY_CLOSED], session->relay[CONNECTION_RELAY_IDLE], session->relay[CONNECTION_RELAY_ERROR], session->relay[CONNECTION_RELAY_INTERRUPTED]
+	);
+	(void)listener_metrics_line_append(builder,
+		" relay_samples=%" PRIu64 " relay_sum_us=%" PRIu64 " relay_to_client_bytes=%" PRIu64 " relay_to_upstream_bytes=%" PRIu64,
+		session->relay_samples, session->relay_sum_us, session->bytes.to_client, session->bytes.to_upstream
+	);
+}
+
 /* section: functions (exported) */
 void listener_metrics_accept_capacity_rejected_record(listener_metrics_state *metrics) {
 	if (metrics != NULL) {
@@ -166,6 +186,39 @@ void listener_metrics_connection_remove(listener_metrics_state *metrics) {
 	if (metrics != NULL) {
 		listener_metrics_decrement(metrics, &metrics->connections_current);
 	}
+}
+
+bool listener_metrics_connection_result_record(listener_metrics_state *metrics, listener_metrics_request_mode mode, const connection_result *result) {
+	if (metrics == NULL || result == NULL || (unsigned int)mode >= LISTENER_METRICS_REQUEST_COUNT
+		|| result->connect >= CONNECTION_CONNECT_PENDING || result->relay >= CONNECTION_RELAY_ACTIVE || result->local_reply_sent > 1
+		|| (mode == LISTENER_METRICS_REQUEST_WORKER && (result->connect == CONNECTION_CONNECT_CANCELLED || result->relay == CONNECTION_RELAY_INTERRUPTED || result->local_reply_sent != 0))
+		|| (result->connect == CONNECTION_CONNECT_NONE ? result->family != 0 || result->connect_us != 0 : result->family != AF_INET && result->family != AF_INET6)
+		|| (result->relay != CONNECTION_RELAY_NONE && (result->connect != CONNECTION_CONNECT_OK || result->local_reply_sent))
+		|| (result->relay == CONNECTION_RELAY_NONE && (result->relay_us != 0 || result->bytes.to_client != 0 || result->bytes.to_upstream != 0))) {
+		return false;
+	}
+	listener_metrics_session *session = &metrics->route[mode].session;
+	if (result->connect != CONNECTION_CONNECT_NONE) {
+		listener_metrics_connect *connect = &session->connect[result->family == AF_INET ? LISTENER_METRICS_SELECTED_FAMILY_IPV4 : LISTENER_METRICS_SELECTED_FAMILY_IPV6];
+		listener_metrics_increment(metrics, &connect->outcomes[result->connect]);
+		if (result->connect_us != UINT64_MAX) {
+			listener_metrics_increment(metrics, &connect->samples);
+			(void)metrics_counter_add(&connect->sum_us, result->connect_us, &metrics->saturation_total);
+		}
+	}
+	if (result->relay != CONNECTION_RELAY_NONE) {
+		listener_metrics_increment(metrics, &session->relay[result->relay]);
+		if (result->relay_us != UINT64_MAX) {
+			listener_metrics_increment(metrics, &session->relay_samples);
+			(void)metrics_counter_add(&session->relay_sum_us, result->relay_us, &metrics->saturation_total);
+		}
+		(void)metrics_counter_add(&session->bytes.to_client, result->bytes.to_client, &metrics->saturation_total);
+		(void)metrics_counter_add(&session->bytes.to_upstream, result->bytes.to_upstream, &metrics->saturation_total);
+	}
+	if (result->local_reply_sent) {
+		listener_metrics_increment(metrics, &session->local_replies_sent);
+	}
+	return true;
 }
 
 void listener_metrics_connection_track_failure_record(listener_metrics_state *metrics) {
@@ -340,6 +393,11 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 		listener->worker_capacity_refusal, listener->workers_current,
 		listener->workers_high_water, listener->worker_limit,
 		listener->saturation_total
+	);
+	(void)listener_metrics_line_append(&builder,
+		" worker_reports_received_total=%" PRIu64 " worker_reports_missing_total=%" PRIu64 " worker_reports_invalid_total=%" PRIu64 " worker_reports_unfinished_total=%" PRIu64,
+		listener->worker_reports[LISTENER_WORKER_REPORT_RECEIVED], listener->worker_reports[LISTENER_WORKER_REPORT_MISSING],
+		listener->worker_reports[LISTENER_WORKER_REPORT_INVALID], listener->worker_reports[LISTENER_WORKER_REPORT_UNFINISHED]
 	);
 	listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 
@@ -523,6 +581,9 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 			route->release_failure, route->selected_family[LISTENER_METRICS_SELECTED_FAMILY_IPV4],
 			route->selected_family[LISTENER_METRICS_SELECTED_FAMILY_IPV6]
 		);
+		if (mode == LISTENER_METRICS_REQUEST_WORKER) {
+			listener_metrics_session_append(&builder, &route->session);
+		}
 		listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 	}
 
@@ -766,6 +827,7 @@ bool listener_metrics_snapshot_get(const listener_metrics_state *metrics, listen
 	result->worker_capacity_refusal = metrics->worker_capacity_refusal;
 	result->worker_fork_failure = metrics->worker_fork_failure;
 	result->worker_limit = metrics->worker_limit;
+	memcpy(result->worker_reports, metrics->worker_reports, sizeof(result->worker_reports));
 	result->worker_spawn = metrics->worker_spawn;
 	result->workers_current = metrics->workers_current;
 	result->workers_high_water = metrics->workers_high_water;
@@ -796,5 +858,11 @@ void listener_metrics_worker_fork_failure_record(listener_metrics_state *metrics
 void listener_metrics_worker_remove(listener_metrics_state *metrics) {
 	if (metrics != NULL) {
 		listener_metrics_decrement(metrics, &metrics->workers_current);
+	}
+}
+
+void listener_metrics_worker_report_record(listener_metrics_state *metrics, listener_worker_report_status status) {
+	if (metrics != NULL && (unsigned int)status < LISTENER_WORKER_REPORT_COUNT) {
+		listener_metrics_increment(metrics, &metrics->worker_reports[status]);
 	}
 }

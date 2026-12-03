@@ -22,6 +22,7 @@ REQUIRED_TESTS = {
     "version",
     "version_log",
     "version_log_report",
+    "worker_results",
 }
 
 

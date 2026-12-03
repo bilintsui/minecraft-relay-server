@@ -76,7 +76,7 @@ static const char listener_metrics_helper_recovered_keys[] = "status slot pid re
 static const char listener_metrics_listener_keys[] =
 	"schema seq family instance accepted_total accept_capacity_rejected_total accept_fd_exhausted_total connection_track_failure_total connections_current"
 	" connections_high_water connection_limit worker_spawn_total worker_fork_failure_total worker_capacity_refusal_total workers_current workers_high_water"
-	" worker_limit listener_saturation_total";
+	" worker_limit listener_saturation_total worker_reports_received_total worker_reports_missing_total worker_reports_invalid_total worker_reports_unfinished_total";
 static const char listener_metrics_meta_keys[] =
 	"schema seq family instance reason lines pid started_mono_sec started_mono_nsec uptime_ms missed_intervals scheduler_failures logger_errors format_drops";
 static const char listener_metrics_route_duration_keys[] =
@@ -89,6 +89,10 @@ static const char listener_metrics_route_keys[] =
 static const char listener_metrics_schedule_keys[] =
 	"schema seq family instance priority qtype started coalesced complete fresh bad_argument io limit memory time limit_interest_count limit_background_admission"
 	" limit_total_admission limit_entry_reference";
+static const char listener_metrics_session_keys[] =
+	"connect_ipv4_ok connect_ipv4_refused connect_ipv4_timeout connect_ipv4_error connect_ipv4_cancelled connect_ipv4_samples connect_ipv4_sum_us"
+	" connect_ipv6_ok connect_ipv6_refused connect_ipv6_timeout connect_ipv6_error connect_ipv6_cancelled connect_ipv6_samples connect_ipv6_sum_us"
+	" relay_closed relay_idle relay_error relay_interrupted relay_samples relay_sum_us relay_to_client_bytes relay_to_upstream_bytes";
 static const char listener_metrics_ttl_keys[] =
 	"schema seq family instance name qtype payload_kind le_0 le_1 le_5 le_30 le_60 le_300 le_1800 le_3600 le_21600 le_86400 le_604800 le_2592000 le_inf"
 	" count sum_seconds";
@@ -698,7 +702,13 @@ static bool listener_metrics_test_output(void) {
 		const char *metrics_line = listener_metrics_file_message(cursor, "INFO");
 		CHECK(metrics_line != NULL && strncmp(metrics_line, "metrics schema=1 seq=2 ", strlen("metrics schema=1 seq=2 ")) == 0
 			&& strstr(metrics_line, expected[line_index]) != NULL, "aggregate schema line order or dimensions were incorrect");
-		CHECK(listener_metrics_record_valid(metrics_line, listener_metrics_schema_keys(line_index), NULL, false), "aggregate schema baseline key set or order was incorrect");
+		char expected_keys[LISTENER_METRICS_LINE_SIZE];
+		const char *keys = listener_metrics_schema_keys(line_index);
+		if (line_index == 23) {
+			snprintf(expected_keys, sizeof(expected_keys), "%s %s", keys, listener_metrics_session_keys);
+			keys = expected_keys;
+		}
+		CHECK(listener_metrics_record_valid(metrics_line, keys, NULL, false), "aggregate schema baseline key set or order was incorrect");
 		CHECK(strlen(metrics_line) <= LISTENER_METRICS_LINE_SIZE - 1U, "aggregate schema line exceeded its fixed budget");
 		if (line_index == 0) {
 			CHECK(strstr(metrics_line, "reason=periodic lines=48 pid=1234 started_mono_sec=10 started_mono_nsec=20 uptime_ms=10000") != NULL, "aggregate meta identity or reason was incorrect");
