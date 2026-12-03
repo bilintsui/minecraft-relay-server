@@ -61,6 +61,8 @@ static const char listener_metrics_capacity_supervisor_keys[] =
 	"schema seq family instance scope jobs_current jobs_high_water job_limit interactive_reserve jobs_queued jobs_sending jobs_dispatched jobs_retry_wait"
 	" jobs_complete jobs_background jobs_interactive orphaned_dispatched_current queue_background_current queue_background_high_water queue_interactive_current"
 	" queue_interactive_high_water interests_background_current interests_interactive_current helper_limit supervisor_saturation_total";
+static const char listener_metrics_connect_bucket_keys[] =
+	"connect_ipv4_le_10 connect_ipv4_le_50 connect_ipv4_le_250 connect_ipv4_le_1000 connect_ipv6_le_10 connect_ipv6_le_50 connect_ipv6_le_250 connect_ipv6_le_1000";
 static const char listener_metrics_dispatch_wait_keys[] =
 	"schema seq family instance name priority qtype le_1 le_5 le_10 le_25 le_50 le_100 le_250 le_500 le_1000 le_2000 le_5000 le_10000 le_30000"
 	" le_inf count sum_us sample_errors";
@@ -706,6 +708,9 @@ static bool listener_metrics_test_output(void) {
 		const char *keys = listener_metrics_schema_keys(line_index);
 		if (line_index == 22 || line_index == 23) {
 			snprintf(expected_keys, sizeof(expected_keys), "%s %s%s", keys, listener_metrics_session_keys, line_index == 22 ? " local_replies_sent" : "");
+			keys = expected_keys;
+		} else if (line_index >= 46) {
+			snprintf(expected_keys, sizeof(expected_keys), "%s %s", keys, listener_metrics_connect_bucket_keys);
 			keys = expected_keys;
 		}
 		CHECK(listener_metrics_record_valid(metrics_line, keys, NULL, false), "aggregate schema baseline key set or order was incorrect");

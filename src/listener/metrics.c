@@ -41,7 +41,9 @@ typedef struct {
 } listener_metrics_line_builder;
 
 /* section: global variables */
+static const unsigned int listener_metrics_connect_bounds_ms[LISTENER_METRICS_CONNECT_BOUNDS] = { 10, 50, 250, 1000 };
 static const char *const listener_metrics_failure_names[] = { "none", "exit", "io", "protocol", "spawn", "timeout" };
+static const char *const listener_metrics_family_names[] = { "ipv4", "ipv6" };
 static const char *const listener_metrics_output_reason_names[] = { "startup", "periodic", "reconfigure", "disable", "shutdown" };
 static const char *const listener_metrics_payload_kind_names[] = { "positive", "nxdomain", "nodata" };
 static const char *const listener_metrics_priority_names[] = { "background", "interactive" };
@@ -107,6 +109,17 @@ static bool listener_metrics_line_append(listener_metrics_line_builder *builder,
 	return true;
 }
 
+static void listener_metrics_connect_buckets_append(listener_metrics_line_builder *builder, const listener_metrics_session *session) {
+	for (size_t family = 0; family < LISTENER_METRICS_SELECTED_FAMILY_COUNT; family++) {
+		for (size_t i = 0; i < LISTENER_METRICS_CONNECT_BOUNDS; i++) {
+			(void)listener_metrics_line_append(builder,
+				" connect_%s_le_%u=%" PRIu64,
+				listener_metrics_family_names[family], listener_metrics_connect_bounds_ms[i], session->connect[family].within[i]
+			);
+		}
+	}
+}
+
 static void listener_metrics_line_begin(listener_metrics_line_builder *builder, char *line, size_t line_size, const listener_metrics_runtime *runtime, uint64_t sequence, const char *family) {
 	memset(builder, 0, sizeof(*builder));
 	builder->data = line;
@@ -136,14 +149,19 @@ static bool listener_metrics_rate_limit_ready(bool valid, const struct timespec 
 }
 
 static void listener_metrics_session_append(listener_metrics_line_builder *builder, const listener_metrics_session *session) {
-	static const char *const families[] = { "ipv4", "ipv6" };
 	static const char *const outcomes[] = { "ok", "refused", "timeout", "error", "cancelled" };
 	for (size_t f = 0; f < LISTENER_METRICS_SELECTED_FAMILY_COUNT; f++) {
 		const listener_metrics_connect *connect = &session->connect[f];
 		for (size_t k = CONNECTION_CONNECT_OK; k < CONNECTION_CONNECT_PENDING; k++) {
-			(void)listener_metrics_line_append(builder, " connect_%s_%s=%" PRIu64, families[f], outcomes[k - CONNECTION_CONNECT_OK], connect->outcomes[k]);
+			(void)listener_metrics_line_append(builder,
+				" connect_%s_%s=%" PRIu64,
+				listener_metrics_family_names[f], outcomes[k - CONNECTION_CONNECT_OK], connect->outcomes[k]
+			);
 		}
-		(void)listener_metrics_line_append(builder, " connect_%s_samples=%" PRIu64 " connect_%s_sum_us=%" PRIu64, families[f], connect->samples, families[f], connect->sum_us);
+		(void)listener_metrics_line_append(builder,
+			" connect_%s_samples=%" PRIu64 " connect_%s_sum_us=%" PRIu64,
+			listener_metrics_family_names[f], connect->samples, listener_metrics_family_names[f], connect->sum_us
+		);
 	}
 	(void)listener_metrics_line_append(builder,
 		" relay_closed=%" PRIu64 " relay_idle=%" PRIu64 " relay_error=%" PRIu64 " relay_interrupted=%" PRIu64,
@@ -204,6 +222,11 @@ bool listener_metrics_connection_result_record(listener_metrics_state *metrics, 
 		if (result->connect_us != UINT64_MAX) {
 			listener_metrics_increment(metrics, &connect->samples);
 			(void)metrics_counter_add(&connect->sum_us, result->connect_us, &metrics->saturation_total);
+			for (size_t i = 0; i < LISTENER_METRICS_CONNECT_BOUNDS; i++) {
+				if (result->connect_us <= UINT64_C(1000) * listener_metrics_connect_bounds_ms[i]) {
+					listener_metrics_increment(metrics, &connect->within[i]);
+				}
+			}
 		}
 	}
 	if (result->relay != CONNECTION_RELAY_NONE) {
@@ -583,7 +606,10 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 		);
 		listener_metrics_session_append(&builder, &route->session);
 		if (mode == LISTENER_METRICS_REQUEST_SHORT) {
-			(void)listener_metrics_line_append(&builder, " local_replies_sent=%" PRIu64, route->session.local_replies_sent);
+			(void)listener_metrics_line_append(&builder,
+				" local_replies_sent=%" PRIu64,
+				route->session.local_replies_sent
+			);
 		}
 		listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 	}
@@ -715,6 +741,7 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 			histogram->count, histogram->sum,
 			histogram->sample_errors
 		);
+		listener_metrics_connect_buckets_append(&builder, &listener->route[mode].session);
 		listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 	}
 	listener_metrics_counter_add(&runtime->logger_errors, log_batch_finish(&batch));

@@ -66,11 +66,18 @@ int main(void) {
 	CHECK(send(fds[1], oversized, sizeof(oversized), 0) == sizeof(oversized));
 	result.relay = CONNECTION_RELAY_ACTIVE;
 	listener_worker_results_send(fds[1], 2, &result);
+	CHECK(session->connect[1].within[0] == 1 && session->connect[1].within[3] == 1);
 	result = (connection_result){ .family = AF_INET, .connect = CONNECTION_CONNECT_REFUSED, .connect_us = UINT64_MAX };
 	listener_worker_results_send(fds[1], 2, &result);
 	listener_worker_results_collect(fds[0], slots, 4, &metrics);
 	CHECK(slots[1].received && session->connect[0].outcomes[CONNECTION_CONNECT_REFUSED] == 1 && session->connect[0].samples == 0);
 	CHECK(metrics.worker_reports[LISTENER_WORKER_REPORT_INVALID] == 5);
+	/* Inclusive family buckets use the observed microseconds, including failed attempts. */
+	result.connect_us = 250000;
+	CHECK(listener_metrics_connection_result_record(&metrics, LISTENER_METRICS_REQUEST_WORKER, &result));
+	result.connect_us++;
+	CHECK(listener_metrics_connection_result_record(&metrics, LISTENER_METRICS_REQUEST_WORKER, &result));
+	CHECK(session->connect[0].within[1] == 0 && session->connect[0].within[2] == 1 && session->connect[0].within[3] == 2);
 	/* Fill the queue with real-sized reports without relying on a particular kernel queue capacity. */
 	listener_worker_results_send(fds[1], 4, &result);
 	ssize_t frame_size = recv(fds[0], oversized, sizeof(oversized), MSG_DONTWAIT | MSG_TRUNC);
