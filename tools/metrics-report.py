@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Offline validation and reporting for mcrelay schema-1 metrics (Python 3.8+)."""
+"""Offline reporting for mcrelay schema-1 Metrics and long-session logs (Python 3.8+)."""
 
 import argparse
 from collections import Counter
@@ -113,6 +113,26 @@ DECIMAL = re.compile(r"^[0-9]{1,20}$")
 INSTANCE = re.compile(r"^([0-9]{1,20})-([0-9]{1,20})-([0-9]{1,20})$")
 STARTUP = re.compile(r"^Starting mcrelay (v[!-~]+) on PID ([0-9]+)\.\.\.$")
 REASONS = {"startup", "periodic", "reconfigure", "disable", "shutdown"}
+ACCESS_ENDPOINT = rb"(?:[0-9.]+|\[[0-9a-fA-F:.]+\]):[0-9]{1,5}"
+ACCESS_SOURCE = re.compile(rb"(?:peer: " + ACCESS_ENDPOINT + rb", proxy: (?:accepted_trusted|accepted_untrusted|ignored_untrusted|unknown), )?src: " + ACCESS_ENDPOINT + rb"(?=, )")
+WORKER_ACCESS_PREFIX = (b", type: game, ", b", type: transfer, ", b", worker_pid: ")
+WORKER_BOUNDARY = re.compile(r", worker_pid: ([^,]*(?:, session: [^,]*)?), status: ([^, ]+)(?=, |$)")
+WORKER_IDENTITY = re.compile(r"([0-9]{1,10})(?:, session: (" + r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/([1-9][0-9]{0,19})))?")
+WORKER_TYPE = r", type: (?P<type>game|transfer)"
+WORKER_VHOST = r", vhost: (?P<vhost>.*)"
+WORKER_DST = r", dst: .*:[0-9]{1,5}"
+WORKER_ROUTE_STATUSES = ("accept", "reject_dstnoresolve", "reject_dstnoconnect", "reject_seedoverflow")
+WORKER_LOG_FIELDS = {
+    **{status: (WORKER_TYPE + WORKER_VHOST, r", username: .*") for status in WORKER_ROUTE_STATUSES},
+    "reject_vhostinvalid": (WORKER_TYPE + WORKER_VHOST, r", username: .*"),
+    "reject_rewritefailed": (WORKER_TYPE + WORKER_DST, r", username: .*"),
+    **{status: (r", type: (?P<type>game)", "") for status in ("reject_gamerelay_oldclient", "reject_gamerelay_12w17a", "reject_gamerelay_13w41*")},
+    "reject_unidentproto": ("", ""),
+    "disconnect": (WORKER_TYPE, r", reason: (?P<reason>closed|idle|error)(?:, errno: (?P<errno>E[A-Z0-9_]+|[1-9][0-9]{0,9}))?"),
+    "worker_exit": ("", r", (?:signal: (?P<signal>SIG[A-Z0-9]+|[1-9][0-9]{0,2})|exit_code: (?P<exit_code>[0-9]{1,3})|reason: (?P<reason>unknown))"),
+}
+LEGACY_LOGIN_BOUNDARY = re.compile(
+    r", status: (" + "|".join(re.escape(status) for status, (_, suffix) in WORKER_LOG_FIELDS.items() if suffix.startswith(", username: ")) + r"), username: ")
 
 
 def schema_rows():
@@ -217,22 +237,27 @@ class Instance:
     gaps: int = 0
 
 
-class Report:
-    def __init__(self, max_instances=1024):
-        self.max_instances = max_instances
-        self.instances = {}
-        self.banners = {}
-        self.counts = Counter(input_bytes=0, metrics_bytes=0)
+class Diagnostics:
+    def __init__(self):
         self.errors = Counter()
         self.warnings = Counter()
         self.examples = []
-        self.helper_events = Counter()
-        self.helper_failures = Counter()
 
     def issue(self, code, location, detail="", warning=False):
         (self.warnings if warning else self.errors)[code] += 1
         if len(self.examples) < 30:
             self.examples.append(dict(location, code=code, detail=detail, severity="warning" if warning else "error"))
+
+
+class Report(Diagnostics):
+    def __init__(self, max_instances=1024):
+        super().__init__()
+        self.max_instances = max_instances
+        self.instances = {}
+        self.banners = {}
+        self.counts = Counter(input_bytes=0, metrics_bytes=0)
+        self.helper_events = Counter()
+        self.helper_failures = Counter()
 
     def batch_for(self, name, sequence, location, time):
         state = self.instances.get(name)
@@ -554,6 +579,208 @@ class Report:
                           "Route ready is not end-to-end connection success. Resource-cost acceptance requires separate measurements."]}
 
 
+@dataclass
+class SessionEvent:
+    time: object
+    status: str
+    fields: dict
+    location: dict = field(compare=False)
+
+
+@dataclass
+class Session:
+    pid: int
+    kind: object = None
+    events: dict = field(default_factory=dict)
+    conflicting: bool = False
+
+
+def session_setup_fields(setup, status):
+    if status in WORKER_ROUTE_STATUSES:
+        setup, has_dst, destination = setup.rpartition(", dst: ")
+        if not has_dst or not re.search(r":[0-9]{1,5}$", destination):
+            return None
+    match = re.fullmatch(WORKER_LOG_FIELDS[status][0], setup)
+    if match is None:
+        return None
+    fields = match.groupdict()
+    if status in WORKER_ROUTE_STATUSES and ", dst: " in fields["vhost"]:
+        # Route values are escaped for display, but commas do not delimit them unambiguously.
+        fields["vhost"] = None
+    return fields
+
+
+def parse_worker_record(setup, identity, status, suffix):
+    match = WORKER_IDENTITY.fullmatch(identity)
+    if match is None or not 0 < int(match[1]) < (1 << 31) or (match[3] and int(match[3]) > MAX_U64):
+        raise ValueError("invalid_worker_identity")
+    if status not in WORKER_LOG_FIELDS:
+        raise ValueError("invalid_session_status")
+    fields = session_setup_fields(setup, status)
+    end = re.fullmatch(WORKER_LOG_FIELDS[status][1], suffix)
+    if fields is None or end is None:
+        raise ValueError("invalid_session_fields")
+    fields.update(end.groupdict())
+    if fields.get("errno") and fields["reason"] != "error":
+        raise ValueError("invalid_session_fields")
+    if fields.get("exit_code") is not None:
+        fields["exit_code"] = int(fields["exit_code"])
+        if fields["exit_code"] > 255:
+            raise ValueError("invalid_session_fields")
+    return int(match[1]), match[2], status, fields
+
+
+def parse_session(details):
+    record = error = None
+    boundary = len(details)
+    # Field values can contain the text of a delimiter. Match the adjacent worker
+    # and status fields and require the setup and ending fields to fit that status.
+    for match in WORKER_BOUNDARY.finditer(details):
+        try:
+            candidate = parse_worker_record(details[:match.start()], match[1], match[2], details[match.end():])
+        except ValueError as invalid:
+            if error is None:
+                error = str(invalid)
+            continue
+        if record is not None:
+            raise ValueError("ambiguous_session_record")
+        record = candidate
+        boundary = match.start()
+    # In an earlier log format, the remaining text after the username label is
+    # also client data. A candidate within it cannot establish a worker identity.
+    for match in LEGACY_LOGIN_BOUNDARY.finditer(details, 0, boundary):
+        if session_setup_fields(details[:match.start()], match[1]) is not None:
+            if record is not None:
+                raise ValueError("ambiguous_session_record")
+            return None
+    if record is None and error is not None:
+        raise ValueError(error)
+    return record
+
+
+def valid_session_level(level, status, fields):
+    if status == "worker_exit" and fields.get("signal") in ("SIGINT", "SIGTERM", "2", "15"):
+        return level in (b"INFO", b"WARN")
+    informational = status == "accept" or (status == "disconnect" and fields["reason"] != "error") or (status == "worker_exit" and fields.get("exit_code") == 0)
+    return level == (b"INFO" if informational else b"WARN")
+
+
+class SessionReport(Diagnostics):
+    def __init__(self, max_sessions):
+        super().__init__()
+        self.max_sessions = max_sessions
+        self.sessions = {}
+        self.counts = Counter(input_bytes=0, physical_lines=0, ignored_lines=0, session_lines=0, session_bytes=0, unkeyed_lines=0, ambiguous_lines=0, duplicate_lines=0,
+                              conflicting_sessions=0, sessions=0, paired=0, accept_only=0, end_only=0)
+
+    def consume(self, raw, location, byte_count):
+        self.counts["input_bytes"] += byte_count
+        self.counts["physical_lines"] += 1
+        terminated = raw.endswith(b"\n")
+        prefix = PREFIX.fullmatch(raw[:-1] if terminated else raw) if b", worker_pid: " in raw else None
+        source = ACCESS_SOURCE.match(prefix[3]) if prefix else None
+        if source is None or not prefix[3].startswith(WORKER_ACCESS_PREFIX, source.end()):
+            self.counts["ignored_lines"] += 1
+            return
+        if not terminated or byte_count > MAX_RECORD_BYTES or re.search(rb"[^ -~]", prefix[3]):
+            self.issue("invalid_physical_record", location)
+            return
+        try:
+            record = parse_session(prefix[3][source.end():].decode("ascii"))
+        except ValueError as error:
+            ambiguous = str(error) == "ambiguous_session_record"
+            if ambiguous:
+                self.counts["ambiguous_lines"] += 1
+            self.issue(str(error), location, warning=ambiguous)
+            return
+        if record is None:
+            self.counts["ignored_lines"] += 1
+            return
+        try:
+            time = timestamp(prefix[1].decode("ascii"))
+        except (UnicodeError, ValueError):
+            self.issue("invalid_prefix_or_encoding", location)
+            return
+        pid, session_id, status, fields = record
+        if not valid_session_level(prefix[2], status, fields):
+            self.issue("invalid_session_level", location)
+            return
+        self.counts["session_lines"] += 1
+        self.counts["session_bytes"] += byte_count
+        if session_id is None:
+            self.counts["unkeyed_lines"] += 1
+            return
+        session = self.sessions.get(session_id)
+        if session is None:
+            if len(self.sessions) >= self.max_sessions:
+                raise ValueError("session limit exceeded; increase --max-sessions if intentional")
+            session = self.sessions[session_id] = Session(pid)
+        if session.conflicting:
+            return
+        kind = fields.get("type")
+        key = status if status in ("accept", "worker_exit") else "terminal"
+        old = session.events.get(key)
+        event = SessionEvent(time, status, fields, location)
+        if session.pid != pid or (kind and session.kind and session.kind != kind) or (old is not None and old != event):
+            self.issue("conflicting_session_records", location, session_id)
+            session.conflicting = True
+            self.counts["conflicting_sessions"] += 1
+        elif old is not None:
+            self.counts["duplicate_lines"] += 1
+        else:
+            session.kind = session.kind or kind
+            session.events[key] = event
+
+    def session_row(self, session_id, session):
+        accepted = session.events.get("accept")
+        worker_exit = session.events.get("worker_exit")
+        terminal = session.events.get("terminal") or worker_exit
+        coverage = "paired" if accepted and terminal else "accept_only" if accepted else "end_only"
+        duration = None
+        if accepted and terminal and terminal.status == "disconnect" and accepted.time and terminal.time:
+            seconds = int((datetime.fromisoformat(terminal.time) - datetime.fromisoformat(accepted.time)).total_seconds())
+            if seconds < 0:
+                self.issue("session_clock_reversed", terminal.location, session_id, warning=True)
+            else:
+                duration = seconds
+        vhost = accepted.fields.get("vhost") if accepted else None
+        if vhost is None and terminal:
+            vhost = terminal.fields.get("vhost")
+        exit_fields = worker_exit.fields if worker_exit else {}
+        return {"session": session_id, "worker_pid": session.pid, "type": session.kind, "vhost": vhost, "coverage": coverage,
+                "accept_time": accepted.time if accepted else None, "end_time": terminal.time if terminal else None, "duration_seconds": duration,
+                "end_status": terminal.status if terminal else None, "end_reason": terminal.fields.get("reason") if terminal else None,
+                "errno": terminal.fields.get("errno") if terminal else None, "worker_exit_time": worker_exit.time if worker_exit else None,
+                "worker_signal": exit_fields.get("signal"), "worker_exit_code": exit_fields.get("exit_code"), "worker_exit_reason": exit_fields.get("reason")}
+
+    def result(self):
+        rows = [self.session_row(session_id, session) for session_id, session in self.sessions.items() if not session.conflicting]
+        if not rows:
+            self.issue("no_sessions", {})
+        end_statuses, disconnect_reasons = Counter(), Counter()
+        groups = {"type": {}, "vhost": {}}
+        durations = []
+        for row in rows:
+            coverage = row["coverage"]
+            self.counts[coverage] += 1
+            if row["end_status"]:
+                end_statuses[row["end_status"]] += 1
+            if row["end_status"] == "disconnect":
+                disconnect_reasons[row["end_reason"]] += 1
+            for name, group in groups.items():
+                group.setdefault(row[name], Counter(paired=0, accept_only=0, end_only=0))[coverage] += 1
+            if row["duration_seconds"] is not None:
+                durations.append(row["duration_seconds"])
+        self.counts["sessions"] = len(rows)
+        return {"report_schema": 1, "mode": "sessions", "ok": not self.errors, "counts": dict(self.counts),
+                "errors": dict(self.errors), "warnings": dict(self.warnings), "issue_examples": self.examples,
+                "end_statuses": dict(end_statuses), "disconnect_reasons": dict(disconnect_reasons),
+                "duration_seconds": {"samples": len(durations), "min": min(durations, default=None),
+                                     "mean": sum(durations) / len(durations) if durations else None, "max": max(durations, default=None)},
+                "by_type": [{"type": key, **counts} for key, counts in groups["type"].items()],
+                "by_vhost": [{"vhost": key, **counts} for key, counts in groups["vhost"].items()], "sessions": rows}
+
+
 def expand_inputs(paths, log_name):
     expanded = []
     pattern = re.compile(re.escape(log_name) + r"(?:\.([0-9]+))?(?:\.gz)?$")
@@ -647,6 +874,37 @@ def compact_rows(report):
                **{"{}_{}".format("_".join(identity), key): delta["/".join(identity) + "." + key] for identity, fields in OPTIONAL_FIELDS.items() for key in fields}}
 
 
+def session_csv_rows(result):
+    for row in result["sessions"]:
+        vhost = row["vhost"]
+        if vhost is not None and vhost.lstrip().startswith(("=", "+", "-", "@")):
+            row = dict(row, vhost="'" + vhost)
+        yield row
+
+
+def print_session_summary(result):
+    counts = result["counts"]
+    print("Sessions: {sessions} total, {paired} paired, {accept_only} accept-only, {end_only} end-only".format(**counts))
+    print("Session log volume: {session_lines} records, {session_bytes} of {input_bytes} uncompressed input bytes".format(**counts))
+    print("Unkeyed records: {unkeyed_lines}; ambiguous records: {ambiguous_lines}; duplicate records: {duplicate_lines}; conflicting sessions: {conflicting_sessions}".format(**counts))
+    print("End statuses: {}".format(result["end_statuses"]))
+    print("Disconnect reasons: {}".format(result["disconnect_reasons"]))
+    stats = result["duration_seconds"]
+    if stats["samples"]:
+        print("Accept-to-disconnect wall time: {samples} samples, min={min}s, mean={mean:.1f}s, max={max}s".format(**stats))
+    else:
+        print("Accept-to-disconnect wall time: unavailable")
+    for key, title in (("type", "Request type"), ("vhost", "Virtual host")):
+        if result["by_" + key]:
+            print(title)
+            for row in result["by_" + key]:
+                label = repr(row[key]) if row[key] is not None else "unknown"
+                print("  {}: {paired} paired, {accept_only} accept-only, {end_only} end-only".format(label, **row))
+    print("Validation: {} errors, {} warnings".format(sum(result["errors"].values()), sum(result["warnings"].values())))
+    for issue in result["issue_examples"]:
+        print("{}: {}:{} {} {}".format(issue["severity"], issue.get("input", "-"), issue.get("line", "-"), issue["code"], issue["detail"]))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, epilog="Logrotate families are sorted oldest first; other inputs retain their supplied order. Exit: 0 valid report, 1 data errors, 2 usage/input error.")
@@ -654,10 +912,14 @@ def main(argv=None):
     parser.add_argument("--log-name", default="access.log", help="base filename for directory scanning and explicit rotation ordering (default: access.log)")
     parser.add_argument("--format", choices=("text", "json", "csv"), default="text")
     parser.add_argument("--max-instances", type=int, default=1024, help="bound retained instance/startup state (default: 1024)")
+    parser.add_argument("--sessions", action="store_true", help="report LOGIN and TRANSFER worker sessions instead of aggregate Metrics")
+    parser.add_argument("--max-sessions", type=int, default=100000, help="bound retained session IDs with --sessions (default: 100000)")
     args = parser.parse_args(argv)
     if args.logs.count("-") > 1 or args.max_instances <= 0 or Path(args.log_name).name != args.log_name:
         parser.error("stdin can appear once, --max-instances must be positive, and --log-name must be a basename")
-    report = Report(args.max_instances)
+    if args.max_sessions <= 0:
+        parser.error("--max-sessions must be positive")
+    report = SessionReport(args.max_sessions) if args.sessions else Report(args.max_instances)
     try:
         read_inputs(expand_inputs(args.logs, args.log_name), report)
         result = report.result()
@@ -668,13 +930,17 @@ def main(argv=None):
         json.dump(result, sys.stdout, indent=2, ensure_ascii=True)
         print()
     elif args.format == "csv":
-        rows = list(compact_rows(result))
+        rows = list(session_csv_rows(result) if args.sessions else compact_rows(result))
         if rows:
             writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]))
             writer.writeheader()
             writer.writerows(rows)
         if not result["ok"]:
             print("metrics-report: {} validation errors; use --format json for details".format(sum(result["errors"].values())), file=sys.stderr)
+        if args.sessions and result["warnings"]:
+            print("metrics-report: {} validation warnings; use --format json for details".format(sum(result["warnings"].values())), file=sys.stderr)
+    elif args.sessions:
+        print_session_summary(result)
     else:
         print("Snapshots: {} complete, {} rejected; helper events: {}".format(result["counts"].get("complete_snapshots", 0),
               result["counts"].get("rejected_snapshots", 0), sum(result["helper_events"].values())))

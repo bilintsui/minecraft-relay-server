@@ -4,11 +4,13 @@
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
+import json
 import os
 import re
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import time
 from uuid import UUID
@@ -18,6 +20,7 @@ from inbound_proxy import backend_socket, game_request, read_exact, relay, requi
 
 
 ACCEPT = re.compile(r"(worker_pid: ([1-9][0-9]*), session: ([0-9a-f-]+)/([1-9][0-9]*)), status: accept, username: U$")
+REPORT_TOOL = Path(__file__).resolve().parents[1] / "tools" / "metrics-report.py"
 
 
 @contextmanager
@@ -90,7 +93,7 @@ def closed_after_reload(binary):
             assert accept in archive.read_text().splitlines() and identity not in destination.read_text()
 
         server.log = destination
-        with game_session(server, backend) as (client, upstream, _, next_identity, _, next_instance, next_sequence):
+        with game_session(server, backend) as (client, upstream, _, next_identity, next_pid, next_instance, next_sequence):
             assert next_instance == instance and next_sequence == sequence + 1
             upstream.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             upstream.close()
@@ -98,6 +101,15 @@ def closed_after_reload(binary):
             record = terminal(server.lines, next_identity, "disconnect, reason: error, errno: ECONNRESET")
             assert "[WARN] src: 127.0.0.1:" in record and ", type: game, " in record, record
         assert not any("] metrics schema=" in line for line in server.lines())
+        analysis = subprocess.run([sys.executable, str(REPORT_TOOL), "--sessions", "--format", "json", str(archive), str(previous), str(destination)],
+                                  capture_output=True, text=True, timeout=5)
+        assert analysis.returncode == 0, analysis.stderr + analysis.stdout
+        report = json.loads(analysis.stdout)
+        assert report["counts"]["session_lines"] == 4 and report["counts"]["paired"] == 2, report
+        assert report["errors"] == {} and report["warnings"] == {}, report
+        observed = {row["session"]: (row["worker_pid"], row["type"], row["end_status"], row["end_reason"], row["errno"]) for row in report["sessions"]}
+        assert observed == {f"{instance}/{sequence}": (pid, "transfer", "disconnect", "closed", None),
+                            f"{next_instance}/{next_sequence}": (next_pid, "game", "disconnect", "error", "ECONNRESET")}, observed
     return instance
 
 

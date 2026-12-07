@@ -47,6 +47,17 @@ LIMITS = {
     "capacity/supervisor.helper_limit": 2,
 }
 
+SESSION = "2a9b84f4-7a50-46e9-bf59-25000a52651a/37"
+NEXT_SESSION = "badc111e-e494-48f1-955b-be9737947c18/37"
+PROXIED_SRC = "peer: [::1]:41234, proxy: accepted_trusted, src: 192.0.2.11:51025"
+GAME_ROUTE = ", type: game, vhost: play.example, dst: 192.0.2.20:25565"
+LOGIN_NAME = ", username: Alex"
+
+
+def worker_record(status, fields="", suffix="", session=SESSION, pid=18432, time="2026-12-07 15:00:00 UTC+08:00", source="src: 192.0.2.10:51024", level="INFO"):
+    identity = ", session: " + session if session is not None else ""
+    return "[{}] [{}] {}{}, worker_pid: {}{}, status: {}{}\n".format(time, level, source, fields, pid, identity, status, suffix).encode("ascii")
+
 
 def extend_row(batch, *selectors, **fields):
     lines = batch.splitlines(keepends=True)
@@ -616,6 +627,152 @@ class MetricsReportTests(unittest.TestCase):
                 self.assertEqual(report["counts"]["input_bytes"], len(data))
                 self.assertEqual(report["counts"]["metrics_bytes"], 0)
                 self.assertEqual(report["metrics_byte_percent"], percent)
+
+    def test_sessions_pair_across_rotations_and_do_not_pair_reused_pids(self):
+        first = worker_record("accept", GAME_ROUTE, LOGIN_NAME)
+        end = worker_record("disconnect", ", type: game", ", reason: closed", time="2026-12-07 15:08:12 UTC+08:00")
+        next_accept = worker_record("accept", ", type: transfer, vhost: next.example, dst: [2001:db8::20]:25565", LOGIN_NAME, session=NEXT_SESSION, source=PROXIED_SRC)
+        old = self.root / "access.log.2.gz"
+        active = self.root / "access.log"
+        old.write_bytes(gzip.compress(first))
+        active.write_bytes(end + first + next_accept)
+        report = self.run_tool(paths=[active, old], extra=("--sessions",))
+        self.assertEqual(report["counts"]["sessions"], 2)
+        self.assertEqual(report["counts"]["session_lines"], 4)
+        self.assertEqual(report["counts"]["session_bytes"], len(first) * 2 + len(end) + len(next_accept))
+        self.assertEqual(report["counts"]["duplicate_lines"], 1)
+        self.assertEqual(report["counts"]["accept_only"], 1)
+        self.assertEqual(report["duration_seconds"], {"samples": 1, "min": 492, "mean": 492, "max": 492})
+        self.assertEqual(report["by_type"], [{"type": "game", "paired": 1, "accept_only": 0, "end_only": 0},
+                                             {"type": "transfer", "paired": 0, "accept_only": 1, "end_only": 0}])
+        game, transfer = report["sessions"]
+        self.assertEqual((game["session"], game["end_status"], game["end_reason"], game["vhost"]), (SESSION, "disconnect", "closed", "play.example"))
+        self.assertEqual((transfer["session"], transfer["end_status"], transfer["vhost"]), (NEXT_SESSION, None, "next.example"))
+        for private in ("192.0.2.10", "192.0.2.11", "192.0.2.20", "Alex"):
+            self.assertNotIn(private, json.dumps(report))
+
+    def test_session_worker_exit_fallback_and_setup_rejection(self):
+        accept = worker_record("accept", GAME_ROUTE, LOGIN_NAME, source=PROXIED_SRC)
+        rejected = worker_record("reject_rewritefailed", ", type: game, dst: 192.0.2.20:25565", LOGIN_NAME, source=PROXIED_SRC, level="WARN")
+        reaped = worker_record("worker_exit", suffix=", signal: SIGKILL", source=PROXIED_SRC, level="WARN")
+        other_accept = worker_record("accept", GAME_ROUTE, LOGIN_NAME, session=NEXT_SESSION)
+        other_exit = worker_record("worker_exit", suffix=", exit_code: 0", session=NEXT_SESSION)
+        no_exit_status = worker_record("worker_exit", suffix=", reason: unknown", session=SESSION.replace("/37", "/38"), level="WARN")
+        report = self.run_tool(reaped + rejected + accept + other_accept + other_exit + no_exit_status, extra=("--sessions",))
+        setup_failed, fallback, unknown = report["sessions"]
+        self.assertEqual(report["end_statuses"], {"reject_rewritefailed": 1, "worker_exit": 2})
+        self.assertEqual(report["counts"]["end_only"], 1)
+        self.assertEqual(report["duration_seconds"]["samples"], 0)
+        self.assertEqual((setup_failed["end_status"], setup_failed["worker_signal"], setup_failed["vhost"]), ("reject_rewritefailed", "SIGKILL", "play.example"))
+        self.assertEqual((fallback["end_status"], fallback["worker_exit_code"], fallback["duration_seconds"]), ("worker_exit", 0, None))
+        self.assertEqual((unknown["type"], unknown["worker_exit_reason"]), (None, "unknown"))
+
+    def test_session_duration_uses_wall_time_and_handles_missing_or_reversed_clocks(self):
+        finished = []
+        for index, time in enumerate(("2026-12-07 07:00:00 UTC+00:00", "2026-12-07 14:59:59 UTC+08:00", ""), start=1):
+            session = SESSION.replace("/37", "/" + str(index))
+            finished.append(worker_record("accept", GAME_ROUTE, LOGIN_NAME, session=session))
+            finished.append(worker_record("disconnect", ", type: game", ", reason: error, errno: ECONNRESET", session=session, time=time, level="WARN"))
+        report = self.run_tool(b"".join(finished), extra=("--sessions",))
+        self.assertEqual(report["warnings"], {"session_clock_reversed": 1})
+        self.assertEqual(report["disconnect_reasons"], {"error": 3})
+        self.assertEqual([row["errno"] for row in report["sessions"]], ["ECONNRESET"] * 3)
+        self.assertEqual([row["duration_seconds"] for row in report["sessions"]], [0, None, None])
+
+    def test_session_mode_ignores_legacy_and_short_records_and_leaves_metrics_usable(self):
+        short = b"[] [WARN] src: 192.0.2.5:25, type: motd, vhost: play.example, worker_pid: 1, status: reject_vhostinvalid\n"
+        legacy = b"[] [INFO] src: 192.0.2.5:25, type: game, vhost: play.example, dst: 192.0.2.20:25565, status: accept, username: User, worker_pid: 18432, status: note\n"
+        admission = b"[] [WARN] src: 192.0.2.5:25, status: abort_init, worker_pid: 1, status: reject_vhostinvalid\n"
+        keyed = worker_record("disconnect", ", type: transfer", ", reason: idle", session=NEXT_SESSION)
+        unkeyed = worker_record("accept", GAME_ROUTE, LOGIN_NAME, session=None)
+        mixed = short + legacy + admission + keyed + unkeyed
+        session_report = self.run_tool(mixed, extra=("--sessions",))
+        self.assertEqual(session_report["counts"]["ignored_lines"], 3)
+        self.assertEqual(session_report["counts"]["unkeyed_lines"], 1)
+        self.assertEqual(session_report["disconnect_reasons"], {"idle": 1})
+        self.assertEqual(session_report["sessions"][0]["coverage"], "end_only")
+        metrics = self.run_tool(BATCHES[0] + mixed)
+        self.assertEqual(metrics["counts"]["complete_snapshots"], 1)
+        self.assertEqual(metrics["counts"]["ignored_lines"], 5)
+        empty = self.run_tool(BATCHES[0] + short + legacy + unkeyed, extra=("--sessions",), expected=1)
+        self.assertEqual(empty["errors"], {"no_sessions": 1})
+
+    def test_session_labels_inside_access_values(self):
+        vhost = "play.example, status: observed, worker_pid: 1, status: draft"
+        accept = worker_record("accept", GAME_ROUTE.replace("play.example", vhost), LOGIN_NAME + ", status: ready")
+        end = worker_record("disconnect", ", type: game", ", reason: closed")
+        reject = worker_record("reject_vhostinvalid", ", type: game, vhost: " + vhost, LOGIN_NAME, session=NEXT_SESSION, level="WARN")
+        report = self.run_tool(accept + reject + end, extra=("--sessions",))
+        self.assertEqual(report["warnings"], {})
+        self.assertEqual(report["counts"]["session_lines"], 3)
+        self.assertEqual([(row["vhost"], row["coverage"]) for row in report["sessions"]], [(vhost, "paired"), (vhost, "end_only")])
+
+    def test_session_ambiguous_boundary_is_counted_and_skipped(self):
+        first = worker_record("reject_vhostinvalid", ", type: game, vhost: play.example", LOGIN_NAME, level="WARN")
+        second = worker_record("reject_vhostinvalid", ", type: game, vhost: next.example", LOGIN_NAME, session=NEXT_SESSION, level="WARN")
+        separator = b", worker_pid: "
+        ambiguous = first.rstrip(b"\n") + separator + second.split(separator, 1)[1]
+        report = self.run_tool(ambiguous + second, extra=("--sessions",))
+        self.assertEqual(report["warnings"], {"ambiguous_session_record": 1})
+        self.assertEqual(report["counts"]["ambiguous_lines"], 1)
+        self.assertEqual([(row["session"], row["vhost"]) for row in report["sessions"]], [(NEXT_SESSION, "next.example")])
+        exported = self.run_tool(ambiguous + second, extra=("--sessions",), format="csv")
+        self.assertIn(b"1 validation warnings", exported.stderr)
+
+    def test_session_checks_physical_record_before_fields(self):
+        missing_reason = worker_record("disconnect", ", type: game").rstrip(b"\n")
+        oversized = missing_reason + b", reason: " + b"x" * REPORT.MAX_RECORD_BYTES + b"\n"
+        nonprintable = missing_reason + b", reason: \x00\n"
+        regular = worker_record("disconnect", ", type: game", ", reason: closed")
+        report = self.run_tool(oversized + nonprintable + regular, extra=("--sessions",), expected=1)
+        self.assertEqual(report["errors"], {"invalid_physical_record": 2})
+        self.assertEqual(report["counts"]["session_lines"], 1)
+        self.assertEqual(report["counts"]["input_bytes"], len(oversized) + len(nonprintable) + len(regular))
+
+    def test_session_checks_levels_against_worker_outcomes(self):
+        outcomes = (
+            ("accept", GAME_ROUTE, LOGIN_NAME, ("INFO",)),
+            ("reject_vhostinvalid", ", type: game, vhost: play.example", LOGIN_NAME, ("WARN",)),
+            ("disconnect", ", type: game", ", reason: idle", ("INFO",)),
+            ("disconnect", ", type: game", ", reason: error, errno: EIO", ("WARN",)),
+            ("worker_exit", "", ", exit_code: 0", ("INFO",)),
+            ("worker_exit", "", ", exit_code: 1", ("WARN",)),
+            ("worker_exit", "", ", reason: unknown", ("WARN",)),
+            ("worker_exit", "", ", signal: SIGKILL", ("WARN",)),
+            ("worker_exit", "", ", signal: SIGINT", ("INFO", "WARN")),
+            ("worker_exit", "", ", signal: 15", ("INFO", "WARN")),
+        )
+        for status, fields, suffix, allowed in outcomes:
+            for level in ("INFO", "WARN", "CRIT"):
+                with self.subTest(status=status, suffix=suffix, level=level):
+                    record = worker_record(status, fields, suffix, level=level)
+                    report = REPORT.SessionReport(1)
+                    report.consume(record, {"input": "fixture", "line": 1}, len(record))
+                    self.assertEqual(report.errors, {} if level in allowed else {"invalid_session_level": 1})
+                    self.assertEqual(report.counts["session_lines"], int(level in allowed))
+
+    def test_session_rejects_conflicting_or_malformed_records(self):
+        accepted = worker_record("accept", GAME_ROUTE, LOGIN_NAME)
+        wrong_pid = worker_record("disconnect", ", type: game", ", reason: closed", pid=18433)
+        bad_id = worker_record("disconnect", ", type: game", ", reason: closed", session=SESSION.replace("/37", "/18446744073709551616"))
+        bad_reason = worker_record("disconnect", ", type: game", ", reason: idle, errno: EIO", session=NEXT_SESSION)
+        incomplete = worker_record("worker_exit", suffix=", signal: 9", session=NEXT_SESSION).rstrip(b"\n")
+        report = self.run_tool(accepted + wrong_pid + bad_id + bad_reason + incomplete, extra=("--sessions",), expected=1)
+        self.assertEqual(report["errors"], {"conflicting_session_records": 1, "invalid_worker_identity": 1, "invalid_session_fields": 1,
+                                            "invalid_physical_record": 1, "no_sessions": 1})
+        self.assertFalse(report["sessions"])
+
+    def test_session_text_csv_and_state_limit(self):
+        denied = worker_record("reject_vhostinvalid", ", type: transfer, vhost: +unused.example", LOGIN_NAME, level="WARN")
+        old_client = worker_record("reject_gamerelay_13w41*", ", type: game", session=NEXT_SESSION, level="WARN")
+        plain = self.run_tool(denied + old_client, extra=("--sessions",), format="text")
+        self.assertIn(b"2 total, 0 paired, 0 accept-only, 2 end-only", plain.stdout)
+        self.assertIn(b"reject_gamerelay_13w41*", plain.stdout)
+        exported = self.run_tool(paths=["-"], stdin=gzip.compress(denied + old_client), extra=("--sessions",), format="csv")
+        rows = list(csv.DictReader(io.StringIO(exported.stdout.decode())))
+        self.assertEqual([(r["vhost"], r["end_status"]) for r in rows], [("'+unused.example", "reject_vhostinvalid"), ("", "reject_gamerelay_13w41*")])
+        limited = self.run_tool(denied + old_client, extra=("--sessions", "--max-sessions", "1"), expected=2)
+        self.assertIn(b"session limit exceeded", limited.stderr)
 
 
 if __name__ == "__main__":
