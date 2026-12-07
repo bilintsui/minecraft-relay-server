@@ -55,6 +55,11 @@ void connection_setup_log_access(const connection_setup_snapshot *snapshot, mksy
 }
 
 void connection_setup_log_record(const char *filename, uint8_t maxlevel, mksys_level level, const connection_proxy_provenance *proxy, const net_addrbundle *source, const char *details) {
+	connection_setup_log_record_at(filename, maxlevel, level, proxy, source, (time_t)-1, details);
+}
+
+void connection_setup_log_record_at(const char *filename, uint8_t maxlevel, mksys_level level, const connection_proxy_provenance *proxy, const net_addrbundle *source,
+	time_t at, const char *details) {
 	static const char *const outcomes[] = {
 		[CONNECTION_PROXY_TRUSTED] = "accepted_trusted",
 		[CONNECTION_PROXY_UNTRUSTED_ACCEPT] = "accepted_untrusted",
@@ -65,9 +70,9 @@ void connection_setup_log_record(const char *filename, uint8_t maxlevel, mksys_l
 		return;
 	}
 	if (proxy->origin == CONNECTION_PROXY_DIRECT) {
-		MKSYS_LOG(filename, maxlevel, level, "src: %s:%u, %s", source->address.v6, source->port, details);
+		mksysmsg_at(filename, maxlevel, level, at, "src: %s:%u, %s", source->address.v6, source->port, details);
 	} else {
-		MKSYS_LOG(filename, maxlevel, level, "peer: %s:%u, proxy: %s, src: %s:%u, %s", proxy->peer.v6, proxy->peer_port, outcomes[proxy->origin], source->address.v6, source->port, details);
+		mksysmsg_at(filename, maxlevel, level, at, "peer: %s:%u, proxy: %s, src: %s:%u, %s", proxy->peer.v6, proxy->peer_port, outcomes[proxy->origin], source->address.v6, source->port, details);
 	}
 }
 

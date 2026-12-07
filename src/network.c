@@ -114,6 +114,9 @@ static bool net_relay_queue_drain(net_relay_queue *queue, int socket_fd, struct 
 		if ((sent < 0) && ((errno == EAGAIN) || (errno == EWOULDBLOCK))) {
 			break;
 		}
+		if (sent == 0) {
+			errno = EIO;
+		}
 		return false;
 	}
 	net_relay_queue_compact(queue);
@@ -320,9 +323,9 @@ net_relay_status net_relay(int socket_in, int socket_out, const void *pending_ou
 	if (clock_gettime(CLOCK_MONOTONIC, &last_activity) == -1) {
 		goto cleanup;
 	}
-	int flags_in = fcntl(socket_in, F_GETFL);
-	int flags_out = fcntl(socket_out, F_GETFL);
-	if ((flags_in == -1) || (flags_out == -1) || (fcntl(socket_in, F_SETFL, flags_in | O_NONBLOCK) == -1) || (fcntl(socket_out, F_SETFL, flags_out | O_NONBLOCK) == -1)) {
+	int flags_in, flags_out;
+	if ((flags_in = fcntl(socket_in, F_GETFL)) == -1 || (flags_out = fcntl(socket_out, F_GETFL)) == -1
+		|| fcntl(socket_in, F_SETFL, flags_in | O_NONBLOCK) == -1 || fcntl(socket_out, F_SETFL, flags_out | O_NONBLOCK) == -1) {
 		goto cleanup;
 	}
 	if (pending_size > 0) {

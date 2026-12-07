@@ -29,10 +29,22 @@
 #error "The long-worker seed must fit in the relay buffer."
 #endif
 
+/* section: types */
+typedef struct {
+	const connection_setup_snapshot *snapshot;
+	const net_addrbundle *source;
+	const char *log_fields;
+} connection_setup_long_request;
+typedef enum {
+	CONNECTION_SETUP_LONG_ABORTED,
+	CONNECTION_SETUP_LONG_REJECTED,
+	CONNECTION_SETUP_LONG_GAME,
+	CONNECTION_SETUP_LONG_TRANSFER
+} connection_setup_long_status;
+
 /* section: functions (exported) */
-/* The snapshot is a self-contained value with no config, route, cache, resolution, or DNS-record pointers.
- * On success, the caller owns socket_in and *socket_out; on failure, this function closes socket_in and any opened outbound socket. */
-connection_setup_status connection_setup_long_prepared(int socket_in, int *socket_out, const connection_setup_snapshot *snapshot, net_addrbundle addrinfo_in,
+/* For GAME or TRANSFER the caller owns both sockets. For ABORTED or REJECTED this function closes them. */
+connection_setup_long_status connection_setup_long_prepared(int socket_in, int *socket_out, const connection_setup_long_request *request,
 	const uint8_t *inbound, size_t inbound_size, uint8_t *seed, size_t *seed_size, connection_observation *observation);
 
 #endif

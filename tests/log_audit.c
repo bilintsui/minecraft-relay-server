@@ -23,6 +23,7 @@
 /* section: types */
 enum {
 	LOG_MESSAGE_ROOT,
+	LOG_MESSAGE_AT_ROOT,
 	LOG_BATCH_ROOT,
 	LOG_ROOT_COUNT
 };
@@ -33,16 +34,15 @@ typedef struct {
 } audit_span;
 
 typedef struct {
-	size_t batch_call_count;
 	size_t call_count;
 	size_t config_binding_count;
 	size_t config_definition_count;
 	size_t config_message_count;
 	size_t declaration_count[LOG_ROOT_COUNT];
 	size_t definition_count[LOG_ROOT_COUNT];
-	size_t direct_root_call_count;
+	size_t root_call_count[LOG_ROOT_COUNT];
 	size_t exception_count[6];
-	size_t macro_definition_count[7];
+	size_t macro_definition_count[LOG_ROOT_COUNT + 5];
 	bool quiet;
 	size_t startup_count;
 } audit_state;
@@ -75,8 +75,15 @@ static const log_exception log_exceptions[] = {
 	{ "helper_line", "%s", "src/listener/metrics.c" }
 };
 
+static const size_t log_root_call_counts[LOG_ROOT_COUNT] = {
+	[LOG_MESSAGE_ROOT] = 5,
+	[LOG_MESSAGE_AT_ROOT] = 2,
+	[LOG_BATCH_ROOT] = 1
+};
+
 static const log_symbol log_symbols[] = {
 	{ NULL, NULL, 5, "mksysmsg" },
+	{ NULL, NULL, 4, "mksysmsg_at" },
 	{ NULL, NULL, 0, "log_batch_info" },
 	{ "#defineMKSYS_LOG(logfile,maxlevel,lvl,...)mksysmsg(MKSYS_PREFIX_ON,logfile,maxlevel,lvl,MKSYS_LINE_END,__VA_ARGS__)", "src/log.h", 3, "MKSYS_LOG" },
 	{ "#defineCONNECTION_SETUP_LOG(snapshot,lvl,...)MKSYS_LOG((snapshot)->log_filename,(snapshot)->log_level,lvl,__VA_ARGS__)", "src/connection/setup.h", 2, "CONNECTION_SETUP_LOG" },
@@ -113,16 +120,17 @@ static bool audit_finalize(const audit_state *state) {
 		return false;
 	}
 	for (size_t i = 0; i < LOG_ROOT_COUNT; i++) {
-		if (state->definition_count[i] != 1 || state->declaration_count[i] != 1) {
-			fprintf(stderr, "log audit %s: definitions=%zu declarations=%zu\n", log_symbols[i].name, state->definition_count[i], state->declaration_count[i]);
+		if (state->definition_count[i] != 1 || state->declaration_count[i] != 1 || state->root_call_count[i] != log_root_call_counts[i]) {
+			fprintf(stderr, "log audit %s: definitions=%zu declarations=%zu calls=%zu expected_calls=%zu\n",
+				log_symbols[i].name, state->definition_count[i], state->declaration_count[i], state->root_call_count[i], log_root_call_counts[i]
+			);
 			return false;
 		}
 	}
-	if (state->call_count == 0 || state->direct_root_call_count != 5 || state->batch_call_count != 1
-		|| state->config_binding_count != 1 || state->config_definition_count != 1 || state->config_message_count == 0) {
+	if (state->call_count == 0 || state->config_binding_count != 1 || state->config_definition_count != 1 || state->config_message_count == 0) {
 		fprintf(stderr,
-			"log audit inventory mismatch: calls=%zu root_calls=%zu batch_calls=%zu binding=%zu config_definition=%zu config_messages=%zu\n",
-			state->call_count, state->direct_root_call_count, state->batch_call_count, state->config_binding_count, state->config_definition_count, state->config_message_count
+			"log audit inventory mismatch: calls=%zu binding=%zu config_definition=%zu config_messages=%zu\n",
+			state->call_count, state->config_binding_count, state->config_definition_count, state->config_message_count
 		);
 		return false;
 	}
@@ -501,10 +509,20 @@ static bool log_declaration_audit(const char *text, size_t size, size_t identifi
 		*classified = true;
 		return true;
 	}
-	if (path_has_suffix(path, "src/log.h") && following < size && text[following] == ';') {
-		state->declaration_count[symbol]++;
-		*classified = true;
-		return true;
+	if (path_has_suffix(path, "src/log.h")) {
+		if (symbol == LOG_MESSAGE_AT_ROOT) {
+			size_t end = following + strcspn(text + following, ";\n");
+			char attribute[64];
+			if (!code_compact(text, following, end, attribute, sizeof(attribute), state, path) || strcmp(attribute, "__attribute__((format(printf,5,6)))") != 0) {
+				return audit_error(state, path, following, "timestamped logger declaration has an unexpected format attribute");
+			}
+			following = end;
+		}
+		if (following < size && text[following] == ';') {
+			state->declaration_count[symbol]++;
+			*classified = true;
+			return true;
+		}
 	}
 	return audit_error(state, path, identifier_begin, "logging declaration or definition appears outside its fixed location");
 }
@@ -766,7 +784,7 @@ static bool logging_call_audit(const char *text, size_t size, size_t open, int s
 			|| strcmp(expression, "(batch,builder->data,builder->length)") != 0) {
 			return audit_error(state, path, open, "batch logger only accepts the Metrics row builder");
 		}
-		state->batch_call_count++;
+		state->root_call_count[symbol]++;
 		return true;
 	}
 	if (log_symbols[symbol].format_index >= argument_count) {
@@ -807,8 +825,8 @@ static bool logging_call_audit(const char *text, size_t size, size_t open, int s
 		}
 	}
 	state->call_count++;
-	if (symbol == LOG_MESSAGE_ROOT) {
-		state->direct_root_call_count++;
+	if (symbol < LOG_ROOT_COUNT) {
+		state->root_call_count[symbol]++;
 	}
 	return true;
 }
@@ -1000,6 +1018,7 @@ static bool expect_bytes(const unsigned char *input, size_t input_size, bool exp
 
 static bool self_tests(void) {
 	static const unsigned char safe_call[] = "MKSYS_LOG(a, b, c, \"safe %s\", value);\n";
+	static const unsigned char safe_timed_call[] = "mksysmsg_at(file, level, INFO, at, \"src: %s\", address);\n";
 	static const unsigned char safe_zero_call_wrapper[] = "#define LISTENER_LOG_TERMINAL(ctx, lvl, ...) MKSYS_LOG(MKSYS_NOLOGFILE, (ctx)->config->log.level, lvl, __VA_ARGS__)\n";
 	static const unsigned char startup_call[] = "LISTENER_LOG(&context, MKSYS_LEVEL_INFORMATION, \"Starting mcrelay %s on PID %jd...\", version_info_get(), (intmax_t)getpid());\n";
 	static const unsigned char unsafe_alias[] = "#define MYLOG MKSYS_LOG\n";
@@ -1009,6 +1028,9 @@ static bool self_tests(void) {
 	static const unsigned char unsafe_batch_macro[] = "#define EMIT log_batch_info\n";
 	static const unsigned char unsafe_pointer[] = "void *pointer = mksysmsg;\n";
 	static const unsigned char unsafe_split_paste[] = "#\\\n#\n";
+	static const unsigned char unsafe_timed_macro[] = "#define EMIT(...) mksysmsg_at(__VA_ARGS__)\n";
+	static const unsigned char unsafe_timed_nonliteral[] = "mksysmsg_at(file, level, INFO, at, format);\n";
+	static const unsigned char unsafe_timed_prefix[] = "mksysmsg_at(file, level, INFO, at, \"metrics schema=%d\", schema);\n";
 	static const unsigned char unsafe_token_paste[] = "#define CAT(a, b) a ## b\nCAT(MKSYS_L, OG)(a, b, c, \"safe\");\n";
 	static const unsigned char unsafe_value[] = "consume(MKSYS_LOG);\n";
 	static const unsigned char unsafe_wrapper[] = "#define MYLOG(...) MKSYS_LOG(__VA_ARGS__)\n";
@@ -1024,7 +1046,7 @@ static bool self_tests(void) {
 	static const unsigned char nul_middle[] = { 'x', 0, '#', '#', '\n' };
 	static const unsigned char nul_end[] = { 'x', 0 };
 	if (!expect_bytes(unsafe_batch, sizeof(unsafe_batch) - 1U, false) || !expect_bytes(unsafe_batch_macro, sizeof(unsafe_batch_macro) - 1U, false)
-		|| !expect_bytes(safe_call, sizeof(safe_call) - 1U, true)
+		|| !expect_bytes(safe_call, sizeof(safe_call) - 1U, true) || !expect_bytes(safe_timed_call, sizeof(safe_timed_call) - 1U, true)
 		|| !expect_bytes_path(safe_zero_call_wrapper, sizeof(safe_zero_call_wrapper) - 1U, "src/listener/context.h", true)
 		|| !expect_bytes_path(startup_call, sizeof(startup_call) - 1U, "src/listener/runtime.c", true)
 		|| !expect_bytes_path(startup_call, sizeof(startup_call) - 1U, "src/listener.c", false)
@@ -1033,6 +1055,8 @@ static bool self_tests(void) {
 		|| !expect_bytes(crlf, sizeof(crlf) - 1U, true) || !expect_bytes(unsafe_alias, sizeof(unsafe_alias) - 1U, false)
 		|| !expect_bytes(unsafe_digraph, sizeof(unsafe_digraph) - 1U, false) || !expect_bytes(unsafe_pointer, sizeof(unsafe_pointer) - 1U, false)
 		|| !expect_bytes(unsafe_nonliteral, sizeof(unsafe_nonliteral) - 1U, false) || !expect_bytes(unsafe_split_paste, sizeof(unsafe_split_paste) - 1U, false)
+		|| !expect_bytes(unsafe_timed_macro, sizeof(unsafe_timed_macro) - 1U, false) || !expect_bytes(unsafe_timed_nonliteral, sizeof(unsafe_timed_nonliteral) - 1U, false)
+		|| !expect_bytes(unsafe_timed_prefix, sizeof(unsafe_timed_prefix) - 1U, false)
 		|| !expect_bytes(unsafe_token_paste, sizeof(unsafe_token_paste) - 1U, false) || !expect_bytes(unsafe_value, sizeof(unsafe_value) - 1U, false)
 		|| !expect_bytes(unsafe_wrapper, sizeof(unsafe_wrapper) - 1U, false)
 		|| !expect_bytes(bare_cr, sizeof(bare_cr) - 1U, false) || !expect_bytes(extended_space, sizeof(extended_space) - 1U, false)

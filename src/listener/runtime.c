@@ -290,7 +290,7 @@ static bool listener_shutdown_drain(listener_context *context) {
 		return false;
 	}
 	/* Preserve the existing shutdown deadline. Workers still running at the cutoff may have no final report. */
-	(void)listener_workers_reap(context);
+	(void)listener_workers_reap(context, true);
 	for (size_t i = 0; i < context->workers.count; i++) {
 		if (!context->workers.slots[i].received) {
 			listener_metrics_worker_report_record(&context->metrics, LISTENER_WORKER_REPORT_UNFINISHED);
@@ -333,6 +333,7 @@ static exit_code listener_loop(listener_context *context, listener_socket *liste
 		connection_limit = listener_connection_limit(0);
 	}
 	listener_metrics_limits_set(&context->metrics, connection_limit, LISTENER_WORKER_LIMIT);
+	listener_workers_session_init(context);
 	listener_bind_success_msg(context);
 	struct timespec route_now;
 	listener_route_runtime route_runtime;
@@ -386,7 +387,7 @@ static exit_code listener_loop(listener_context *context, listener_socket *liste
 			}
 #endif
 		}
-		if (requests.child_ready && listener_workers_reap(context) == -1) {
+		if (requests.child_ready && listener_workers_reap(context, requests.stop || shutting_down) == -1) {
 			LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot reap a worker process: %s", strerror(errno));
 			exitcode = EXITCODE_INTERNAL;
 			break;
@@ -558,11 +559,7 @@ static exit_code listener_loop(listener_context *context, listener_socket *liste
 		listener_connection_destroy(&connections, connections, &events, &context->metrics, LISTENER_METRICS_OUTCOME_INTERNAL_ERROR, NULL, cleanup_now_ptr);
 	}
 release_resources:
-	for (size_t i = 0; i < 2; i++) {
-		if (context->workers.result_fds[i] >= 0) {
-			close(context->workers.result_fds[i]);
-		}
-	}
+	listener_workers_destroy(context);
 	listener_resolver_destroy(context);
 	listener_events_destroy(&events);
 	listener_socket_close(listener);

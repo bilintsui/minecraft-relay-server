@@ -14,21 +14,36 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <time.h>
 
 /* section: headers (project) */
 #include "../connection/observation.h"
+#include "../connection/setup_long.h"
 #include "metrics.h"
 
 /* section: types */
 typedef struct {
+	connection_result observation;
+	time_t disconnected_at;
+	int relay_errno;
+	uint32_t setup;
+} listener_worker_result;
+typedef struct {
 	pid_t pid;
 	uint64_t id;
+	net_addrbundle client;
+	connection_proxy_provenance proxy;
+	char *log_filename;
+	uint8_t log_level;
+	listener_worker_result result;
 	bool received;
+	bool terminal_logged;
 	bool exited;
+	int wait_status;
 } listener_worker_slot;
 
 /* section: functions (exported) */
 void listener_worker_results_collect(int fd, listener_worker_slot *slots, size_t count, listener_metrics_state *metrics);
-void listener_worker_results_send(int fd, uint64_t id, const connection_result *result);
+void listener_worker_results_send(int fd, uint64_t id, const listener_worker_result *result);
 
 #endif

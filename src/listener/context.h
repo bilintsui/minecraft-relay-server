@@ -45,6 +45,7 @@
 /* section: types */
 typedef struct {
 	size_t count;
+	char session_instance[sizeof("00000000-0000-0000-0000-000000000000")];
 	bool refusal_logged;
 	struct timespec refusal_logged_at;
 	int result_fds[2];

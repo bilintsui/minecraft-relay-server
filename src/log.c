@@ -47,8 +47,10 @@ static bool runtime_logging;
 static log_stderr_sink stderr_sink;
 
 /* section: functions (local) */
-static void gettime(char *target, size_t target_size) {
-	time_t timestamp = time(NULL);
+static void gettime(char *target, size_t target_size, time_t timestamp) {
+	if (timestamp == (time_t)-1) {
+		timestamp = time(NULL);
+	}
 	struct tm tm_local;
 	target[0] = '\0';
 	if (localtime_r(&timestamp, &tm_local) == NULL) {
@@ -149,9 +151,9 @@ static int log_fd_select(const char *filename) {
 	return log_fd_open_listener(false);
 }
 
-static size_t log_prefix(char *prefix, size_t size, const char *level) {
+static size_t log_prefix(char *prefix, size_t size, const char *level, time_t at) {
 	char timestamp[32];
-	gettime(timestamp, sizeof(timestamp));
+	gettime(timestamp, sizeof(timestamp), at);
 	return (size_t)snprintf(prefix, size, "[%s] [%s] ", timestamp, level);
 }
 
@@ -204,7 +206,7 @@ static bool log_terminal_write(bool noprefix, const char *level, mksys_level msg
 	return fprintf(stdout, line_end == MKSYS_PARAGRAPH_END ? "%s\n\n" : "%s\n", message) >= 0 && !failed;
 }
 
-static int log_write(bool noprefix, const char *logfile, uint8_t maxlevel, mksys_level msglevel, mksys_line_end line_end, const char *message) {
+static int log_write(bool noprefix, const char *logfile, uint8_t maxlevel, mksys_level msglevel, mksys_line_end line_end, time_t at, const char *message) {
 	if (message == NULL) {
 		message = "";
 	}
@@ -220,7 +222,7 @@ static int log_write(bool noprefix, const char *logfile, uint8_t maxlevel, mksys
 		} else {
 			char prefix[48];
 			struct iovec parts[] = {
-				{ prefix, noprefix ? 0 : log_prefix(prefix, sizeof(prefix), level_str) },
+				{ prefix, noprefix ? 0 : log_prefix(prefix, sizeof(prefix), level_str, at) },
 				{ (void *)message, strlen(message) },
 				{ (void *)"\n", 1 }
 			};
@@ -234,6 +236,31 @@ static int log_write(bool noprefix, const char *logfile, uint8_t maxlevel, mksys
 		}
 	}
 	return !log_terminal_write(noprefix, level_str, msglevel, line_end, message) || failed;
+}
+
+static int log_write_message(bool noprefix, const char *logfile, uint8_t maxlevel, mksys_level msglevel, mksys_line_end line_end, time_t at, const char *format, va_list args) {
+	char format_line[LOG_MESSAGE_SIZE];
+	char rendered[LOG_MESSAGE_SIZE];
+	char escaped[(LOG_MESSAGE_SIZE - 1) * 4 + 1];
+	size_t format_length = 0;
+	if (format == NULL) {
+		format = "";
+	}
+	/* A newline in a format never reaches the output; the line end comes from line_end instead. */
+	while (format_length + 1 < sizeof(format_line) && format[format_length] != '\0' && format[format_length] != '\n') {
+		format_line[format_length] = format[format_length];
+		format_length++;
+	}
+	format_line[format_length] = '\0';
+	int rendered_length = vsnprintf(rendered, sizeof(rendered), format_line, args);
+	if (rendered_length < 0) {
+		rendered_length = 0;
+	}
+	size_t rendered_size = (size_t)rendered_length;
+	if (rendered_size >= sizeof(rendered)) {
+		rendered_size = sizeof(rendered) - 1;
+	}
+	return log_write(noprefix, logfile, maxlevel, msglevel, line_end, at, escape_default(escaped, sizeof(escaped), rendered, rendered_size));
 }
 
 /* section: functions (exported) */
@@ -278,7 +305,7 @@ int log_batch_info(log_batch *batch, const char *message, size_t length) {
 		return 1;
 	}
 	char prefix[48];
-	size_t prefix_size = log_prefix(prefix, sizeof(prefix), "INFO");
+	size_t prefix_size = log_prefix(prefix, sizeof(prefix), "INFO", (time_t)-1);
 	size_t body_size = strlen(escaped);
 	size_t row_size = prefix_size + body_size + 1;
 	if (row_size > SIZE_MAX - batch->length) {
@@ -351,29 +378,17 @@ void log_stderr_prepare(void) {
 }
 
 int mksysmsg(bool noprefix, const char *logfile, uint8_t maxlevel, mksys_level msglevel, mksys_line_end line_end, const char *format, ...) {
-	char format_line[LOG_MESSAGE_SIZE];
-	char rendered[LOG_MESSAGE_SIZE];
-	char escaped[(LOG_MESSAGE_SIZE - 1) * 4 + 1];
-	va_list varlist;
-	size_t format_length = 0;
-	if (format == NULL) {
-		format = "";
-	}
-	/* A newline in a format never reaches the output; the line end comes from line_end instead. */
-	while (format_length + 1 < sizeof(format_line) && format[format_length] != '\0' && format[format_length] != '\n') {
-		format_line[format_length] = format[format_length];
-		format_length++;
-	}
-	format_line[format_length] = '\0';
-	va_start(varlist, format);
-	int rendered_length = vsnprintf(rendered, sizeof(rendered), format_line, varlist);
-	va_end(varlist);
-	if (rendered_length < 0) {
-		rendered_length = 0;
-	}
-	size_t rendered_size = (size_t)rendered_length;
-	if (rendered_size >= sizeof(rendered)) {
-		rendered_size = sizeof(rendered) - 1;
-	}
-	return log_write(noprefix, logfile, maxlevel, msglevel, line_end, escape_default(escaped, sizeof(escaped), rendered, rendered_size));
+	va_list args;
+	va_start(args, format);
+	int result = log_write_message(noprefix, logfile, maxlevel, msglevel, line_end, (time_t)-1, format, args);
+	va_end(args);
+	return result;
+}
+
+int mksysmsg_at(const char *logfile, uint8_t maxlevel, mksys_level msglevel, time_t at, const char *format, ...) {
+	va_list args;
+	va_start(args, format);
+	int result = log_write_message(MKSYS_PREFIX_ON, logfile, maxlevel, msglevel, MKSYS_LINE_END, at, format, args);
+	va_end(args);
+	return result;
 }

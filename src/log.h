@@ -13,6 +13,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 
 /* section: defines */
 /* Formatted access and diagnostic text, including its terminating NUL. */
@@ -69,5 +70,7 @@ int log_file_validate(const char *filename);
 void log_stderr_prepare(void);
 /* Every logged message is escaped through escape_default, so the output contains only visible ASCII characters; the line end is appended by the logger, not by the format string. */
 int mksysmsg(bool noprefix, const char *logfile, uint8_t maxlevel, mksys_level msglevel, mksys_line_end line_end, const char *format, ...);
+/* Append a prefixed record using the supplied event time, or the current time when at is -1. */
+int mksysmsg_at(const char *logfile, uint8_t maxlevel, mksys_level msglevel, time_t at, const char *format, ...) __attribute__((format(printf, 5, 6)));
 
 #endif

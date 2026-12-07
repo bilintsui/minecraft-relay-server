@@ -7,13 +7,17 @@
 
 /* section: headers (library) */
 #include <errno.h>
+#include <inttypes.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/prctl.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <systemd/sd-id128.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -42,6 +46,7 @@
 #ifndef LISTENER_WORKER_LOG_INTERVAL_SEC
 #define LISTENER_WORKER_LOG_INTERVAL_SEC	10
 #endif
+#define LISTENER_WORKER_LOG_FIELDS_SIZE	128U
 
 #define LISTENER_WORKER_PROCESS_NAME	"worker"
 
@@ -53,6 +58,66 @@ typedef enum {
 } listener_worker_parent_status;
 
 /* section: functions (local) */
+static void listener_worker_log_fields(const listener_workers *workers, pid_t pid, uint64_t id, char fields[LISTENER_WORKER_LOG_FIELDS_SIZE]) {
+	if (workers->session_instance[0] == '\0' || id == 0) {
+		snprintf(fields, LISTENER_WORKER_LOG_FIELDS_SIZE, "worker_pid: %jd, ", (intmax_t)pid);
+	} else {
+		snprintf(fields, LISTENER_WORKER_LOG_FIELDS_SIZE, "worker_pid: %jd, session: %s/%" PRIu64 ", ", (intmax_t)pid, workers->session_instance, id);
+	}
+}
+
+static const char *listener_worker_log_filename(const listener_worker_slot *slot) {
+	return slot->log_filename == NULL ? MKSYS_NOLOGFILE : slot->log_filename;
+}
+
+static void listener_worker_log_disconnect(const listener_context *context, const listener_worker_slot *slot) {
+	const listener_worker_result *result = &slot->result;
+	bool error = result->observation.relay == CONNECTION_RELAY_ERROR;
+	const char *reason = error ? "error" : (result->observation.relay == CONNECTION_RELAY_IDLE ? "idle" : "closed");
+	char error_field[48] = "";
+	if (result->relay_errno > 0) {
+		const char *name = strerrorname_np(result->relay_errno);
+		if (name == NULL) {
+			snprintf(error_field, sizeof(error_field), ", errno: %d", result->relay_errno);
+		} else {
+			snprintf(error_field, sizeof(error_field), ", errno: %s", name);
+		}
+	}
+	char fields[LISTENER_WORKER_LOG_FIELDS_SIZE];
+	listener_worker_log_fields(&context->workers, slot->pid, slot->id, fields);
+	char details[256];
+	snprintf(details, sizeof(details), "type: %s, %sstatus: disconnect, reason: %s%s",
+		result->setup == CONNECTION_SETUP_LONG_TRANSFER ? "transfer" : "game", fields, reason, error_field
+	);
+	connection_setup_log_record_at(listener_worker_log_filename(slot), slot->log_level, error ? MKSYS_LEVEL_WARNING : MKSYS_LEVEL_INFORMATION,
+		&slot->proxy, &slot->client, result->disconnected_at, details
+	);
+}
+
+static void listener_worker_log_exit(const listener_context *context, const listener_worker_slot *slot, time_t reaped_at, bool stopping) {
+	char fields[LISTENER_WORKER_LOG_FIELDS_SIZE];
+	listener_worker_log_fields(&context->workers, slot->pid, slot->id, fields);
+	char details[256];
+	mksys_level level = MKSYS_LEVEL_WARNING;
+	if (slot->wait_status < 0) {
+		snprintf(details, sizeof(details), "%sstatus: worker_exit, reason: unknown", fields);
+	} else if (WIFSIGNALED(slot->wait_status)) {
+		int signum = WTERMSIG(slot->wait_status);
+		const char *name = sigabbrev_np(signum);
+		level = stopping && (signum == SIGTERM || signum == SIGINT) ? MKSYS_LEVEL_INFORMATION : MKSYS_LEVEL_WARNING;
+		if (name == NULL) {
+			snprintf(details, sizeof(details), "%sstatus: worker_exit, signal: %d", fields, signum);
+		} else {
+			snprintf(details, sizeof(details), "%sstatus: worker_exit, signal: SIG%s", fields, name);
+		}
+	} else {
+		int code = WEXITSTATUS(slot->wait_status);
+		level = code == EXITCODE_OK ? MKSYS_LEVEL_INFORMATION : MKSYS_LEVEL_WARNING;
+		snprintf(details, sizeof(details), "%sstatus: worker_exit, exit_code: %d", fields, code);
+	}
+	connection_setup_log_record_at(listener_worker_log_filename(slot), slot->log_level, level, &slot->proxy, &slot->client, reaped_at, details);
+}
+
 static listener_worker_parent_status listener_worker_parent_attach(pid_t listener_pid, const sigset_t *signal_mask, const connection_setup_snapshot *snapshot) {
 	if (prctl(PR_SET_PDEATHSIG, SIGTERM) == -1) {
 		CONNECTION_SETUP_LOG(snapshot, MKSYS_LEVEL_WARNING, "Cannot configure worker parent-death signal: %s", strerror(errno));
@@ -106,18 +171,38 @@ static exit_code listener_worker_run(int client_fd, net_addrbundle client, const
 	uint8_t seed[CONNECTION_SETUP_LONG_PENDING_MAX];
 	size_t seed_size;
 	int socket_outbound;
-	connection_setup_status setup_status = connection_setup_long_prepared(client_fd, &socket_outbound, snapshot, client, inbound, inbound_size, seed, &seed_size, &observation);
-	if (setup_status == CONNECTION_SETUP_OK) {
+	char fields[LISTENER_WORKER_LOG_FIELDS_SIZE];
+	listener_worker_log_fields(&context->workers, getpid(), id, fields);
+	connection_setup_long_request request = { .snapshot = snapshot, .source = &client, .log_fields = fields };
+	connection_setup_long_status setup_status = connection_setup_long_prepared(client_fd, &socket_outbound, &request, inbound, inbound_size, seed, &seed_size, &observation);
+	listener_worker_result result = { .setup = setup_status };
+	if (setup_status == CONNECTION_SETUP_LONG_GAME || setup_status == CONNECTION_SETUP_LONG_TRANSFER) {
 		connection_observation_relay_begin(&observation);
 		net_relay_status status = net_relay(client_fd, socket_outbound, seed, seed_size, &observation.result.bytes);
+		result.relay_errno = status == NET_RELAY_ERROR ? errno : 0;
+		time_t disconnected_at = time(NULL);
+		result.disconnected_at = disconnected_at < 0 ? (time_t)-1 : disconnected_at;
 		connection_relay_outcome outcome = status == NET_RELAY_CLOSED ? CONNECTION_RELAY_CLOSED : (status == NET_RELAY_IDLE ? CONNECTION_RELAY_IDLE : CONNECTION_RELAY_ERROR);
 		connection_observation_relay_end(&observation, outcome);
 	}
-	listener_worker_results_send(context->workers.result_fds[1], id, &observation.result);
+	result.observation = observation.result;
+	listener_worker_results_send(context->workers.result_fds[1], id, &result);
 	return EXITCODE_OK;
 }
 
 /* section: functions (exported) */
+void listener_workers_destroy(listener_context *context) {
+	listener_workers *workers = &context->workers;
+	for (size_t i = 0; i < workers->count; i++) {
+		free(workers->slots[i].log_filename);
+	}
+	for (size_t i = 0; i < 2; i++) {
+		if (workers->result_fds[i] >= 0) {
+			close(workers->result_fds[i]);
+		}
+	}
+}
+
 listener_connection_progress listener_workers_dispatch(listener_connection *connections, listener_connection *connection, listener_socket *listener, listener_events *events,
 	pid_t listener_pid, listener_context *context, const struct timespec *now) {
 	if (context->workers.count >= LISTENER_WORKER_LIMIT) {
@@ -134,10 +219,27 @@ listener_connection_progress listener_workers_dispatch(listener_connection *conn
 	if (!listener_connection_route_release(connection, &context->metrics, context->resolver, now)) {
 		return LISTENER_CONNECTION_FATAL;
 	}
+	char *log_filename = NULL;
+	if (snapshot.log_filename[0] != '\0') {
+		log_filename = strdup(snapshot.log_filename);
+		if (log_filename == NULL) {
+			LISTENER_LOG(context, MKSYS_LEVEL_WARNING, "Cannot retain the worker log pathname: %s", strerror(errno));
+			connection->closing = true;
+			return LISTENER_CONNECTION_PENDING;
+		}
+	}
 	uint64_t id = context->workers.last_id == UINT64_MAX ? 0 : ++context->workers.last_id;
+	net_addrbundle client = listener_connection_client(connection);
 	pid_t worker_pid = fork();
 	if (worker_pid > 0) {
-		context->workers.slots[context->workers.count] = (listener_worker_slot){ .pid = worker_pid, .id = id };
+		context->workers.slots[context->workers.count] = (listener_worker_slot){
+			.pid = worker_pid,
+			.id = id,
+			.client = client,
+			.proxy = snapshot.proxy,
+			.log_filename = log_filename,
+			.log_level = snapshot.log_level
+		};
 		context->workers.count++;
 		listener_metrics_worker_add(&context->metrics);
 		connection->closing = true;
@@ -145,44 +247,67 @@ listener_connection_progress listener_workers_dispatch(listener_connection *conn
 	}
 	if (worker_pid < 0) {
 		int saved_errno = errno;
+		free(log_filename);
 		listener_metrics_worker_fork_failure_record(&context->metrics);
 		connection->closing = true;
 		LISTENER_LOG(context, MKSYS_LEVEL_WARNING, "Cannot create worker process: %s", strerror(saved_errno));
 		listener_backoff();
 		return LISTENER_CONNECTION_PENDING;
 	}
+	free(log_filename);
 	log_file_follow(NULL);
 	listener_connections_close_except(connections, connection);
-	net_addrbundle client = listener_connection_client(connection);
 	_exit(listener_worker_run(connection->socket_fd, client, connection->inbound, connection->inbound_size, &snapshot, listener, events, listener_pid, context, id));
 }
 
-int listener_workers_reap(listener_context *context) {
+int listener_workers_reap(listener_context *context, bool stopping) {
 	listener_workers *workers = &context->workers;
 	int error = 0;
 	/* Mark exited children before draining: every result they could send is now queued. */
 	for (size_t index = 0; index < workers->count; index++) {
 		listener_worker_slot *slot = &workers->slots[index];
 		pid_t result;
+		int status;
 		do {
-			result = waitpid(slot->pid, NULL, WNOHANG);
+			result = waitpid(slot->pid, &status, WNOHANG);
 		} while (result == -1 && errno == EINTR);
-		if (result == -1 && errno != ECHILD) {
-			error = errno;
-			break;
+		if (result == -1) {
+			if (errno != ECHILD) {
+				error = errno;
+				break;
+			}
+			slot->exited = true;
+			slot->wait_status = -1;
+		} else if (result == slot->pid && (WIFEXITED(status) || WIFSIGNALED(status))) {
+			slot->exited = true;
+			slot->wait_status = status;
 		}
-		slot->exited = result != 0;
 	}
+	time_t reaped_at = time(NULL);
 	listener_worker_results_collect(workers->result_fds[0], workers->slots, workers->count, &context->metrics);
 	for (size_t index = 0; index < workers->count;) {
-		if (!workers->slots[index].exited) {
+		listener_worker_slot *slot = &workers->slots[index];
+		if (slot->received && !slot->terminal_logged && slot->result.observation.relay != CONNECTION_RELAY_NONE) {
+			listener_worker_log_disconnect(context, slot);
+			slot->terminal_logged = true;
+		}
+		if (!slot->exited) {
 			index++;
 			continue;
 		}
-		if (!workers->slots[index].received) {
+		bool exited_cleanly = slot->wait_status >= 0 && WIFEXITED(slot->wait_status) && WEXITSTATUS(slot->wait_status) == EXITCODE_OK;
+		bool setup_concluded = slot->received && (slot->result.setup == CONNECTION_SETUP_LONG_REJECTED || (slot->result.setup == CONNECTION_SETUP_LONG_ABORTED && exited_cleanly));
+		if (!slot->terminal_logged && !setup_concluded) {
+			listener_worker_log_exit(context, slot, reaped_at, stopping);
+		}
+		if (!slot->received) {
 			listener_metrics_worker_report_record(&context->metrics, LISTENER_WORKER_REPORT_MISSING);
 		}
-		workers->slots[index] = workers->slots[--workers->count];
+		free(slot->log_filename);
+		workers->count--;
+		if (index != workers->count) {
+			*slot = workers->slots[workers->count];
+		}
 		listener_metrics_worker_remove(&context->metrics);
 	}
 	if (error != 0) {
@@ -190,4 +315,14 @@ int listener_workers_reap(listener_context *context) {
 		return -1;
 	}
 	return 0;
+}
+
+void listener_workers_session_init(listener_context *context) {
+	sd_id128_t instance;
+	int result = sd_id128_randomize(&instance);
+	if (result < 0) {
+		LISTENER_LOG(context, MKSYS_LEVEL_WARNING, "Cannot assign a listener session UUID: %s", strerror(-result));
+		return;
+	}
+	snprintf(context->workers.session_instance, sizeof(context->workers.session_instance), SD_ID128_UUID_FORMAT_STR, SD_ID128_FORMAT_VAL(instance));
 }

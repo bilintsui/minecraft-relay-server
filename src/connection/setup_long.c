@@ -229,52 +229,55 @@ static bool connection_setup_long_send_client(int socket_fd, const void *data, s
 	return true;
 }
 
-static connection_setup_status connection_setup_long_handle_legacy_login(int socket_in, int *socket_out, net_addrbundle addrinfo_in, const uint8_t *inbound,
-	size_t inbound_size, const connection_setup_snapshot *snapshot, uint8_t *seed, size_t *seed_size, connection_observation *observation) {
+static connection_setup_long_status connection_setup_long_handle_legacy_login(int socket_in, int *socket_out, const connection_setup_long_request *request,
+	const uint8_t *inbound, size_t inbound_size, uint8_t *seed, size_t *seed_size, connection_observation *observation) {
+	const connection_setup_snapshot *snapshot = request->snapshot;
 	uint8_t rewrited[BUFSIZ];
 	size_t packlen_rewrited = 0;
 	memset(rewrited, 0, sizeof(rewrited));
 	protocol_version login_version = protocol_identify(inbound, inbound_size, NULL);
 	if (login_version == PVER_LEGACYL1) {
-		connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, &addrinfo_in,
-			"type: game, status: reject_gamerelay_oldclient"
+		connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, request->source,
+			"type: game, %sstatus: reject_gamerelay_oldclient",
+			request->log_fields
 		);
 		packlen_rewrited = make_kickreason_legacy(rewrited, sizeof(rewrited), "Proxy: Unsupported client, use 12w04a or later!");
 		connection_setup_long_send_client(socket_in, rewrited, packlen_rewrited);
 		close(socket_in);
-		return CONNECTION_SETUP_EOLDCLIENT;
+		return CONNECTION_SETUP_LONG_REJECTED;
 	}
 	if (login_version == PVER_LEGACYL3) {
-		connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, &addrinfo_in,
-			"type: game, status: reject_gamerelay_12w17a"
+		connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, request->source,
+			"type: game, %sstatus: reject_gamerelay_12w17a",
+			request->log_fields
 		);
 		packlen_rewrited = make_kickreason_legacy(rewrited, sizeof(rewrited), "Proxy: Unsupported client, use 12w18a or later!");
 		connection_setup_long_send_client(socket_in, rewrited, packlen_rewrited);
 		close(socket_in);
-		return CONNECTION_SETUP_EOLDCLIENT;
+		return CONNECTION_SETUP_LONG_REJECTED;
 	}
 	if (login_version != PVER_LEGACYL2 && login_version != PVER_LEGACYL4) {
 		close(socket_in);
-		return CONNECTION_SETUP_EABORT;
+		return CONNECTION_SETUP_LONG_ABORTED;
 	}
 	p_login_legacy inbound_info = packet_read_legacy_login(inbound, inbound_size, login_version);
 	connection_setup_long_proxy proxyinfo = connection_setup_long_proxyinfo_prepare(snapshot);
 	if (!proxyinfo.valid) {
-		connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, &addrinfo_in,
-			"type: game, vhost: %s, status: reject_vhostinvalid, username: %s",
-			inbound_info.address, inbound_info.username
+		connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, request->source,
+			"type: game, vhost: %s, %sstatus: reject_vhostinvalid, username: %s",
+			inbound_info.address, request->log_fields, inbound_info.username
 		);
 		packlen_rewrited = make_kickreason_legacy(rewrited, sizeof(rewrited), "Proxy: Please use a legit name to connect!");
 		connection_setup_long_send_client(socket_in, rewrited, packlen_rewrited);
 		close(socket_in);
-		return CONNECTION_SETUP_ENOVHOST;
+		return CONNECTION_SETUP_LONG_REJECTED;
 	}
 	net_error connect_status = connection_setup_long_connect_outbound(socket_out, snapshot, observation);
 	mksys_level outmsg_level = connect_status == NET_OK ? MKSYS_LEVEL_INFORMATION : MKSYS_LEVEL_WARNING;
 	if (connect_status == NET_OK) {
-		connection_setup_log_access(snapshot, outmsg_level, &addrinfo_in,
-			"type: game, vhost: %s, dst: %s:%d, status: accept, username: %s",
-			inbound_info.address, proxyinfo.address, proxyinfo.port, inbound_info.username
+		connection_setup_log_access(snapshot, outmsg_level, request->source,
+			"type: game, vhost: %s, dst: %s:%d, %sstatus: accept, username: %s",
+			inbound_info.address, proxyinfo.address, proxyinfo.port, request->log_fields, inbound_info.username
 		);
 		bool seed_done = snapshot->endpoint.pheader_version == PROXY_PREFIX_OTHER || connection_setup_long_seed_proxy_header(seed, seed_size, snapshot);
 		if (seed_done && proxyinfo.rewrite) {
@@ -291,37 +294,38 @@ static connection_setup_status connection_setup_long_handle_legacy_login(int soc
 			seed_done = connection_setup_long_seed_append(seed, seed_size, inbound, inbound_size);
 		}
 		if (!seed_done) {
-			connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, &addrinfo_in,
-				"type: game, vhost: %s, dst: %s:%d, status: reject_seedoverflow, username: %s",
-				inbound_info.address, proxyinfo.address, proxyinfo.port, inbound_info.username
+			connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, request->source,
+				"type: game, vhost: %s, dst: %s:%d, %sstatus: reject_seedoverflow, username: %s",
+				inbound_info.address, proxyinfo.address, proxyinfo.port, request->log_fields, inbound_info.username
 			);
 			close(*socket_out);
 			*socket_out = -1;
 			close(socket_in);
-			return CONNECTION_SETUP_EABORT;
+			return CONNECTION_SETUP_LONG_REJECTED;
 		}
-		return CONNECTION_SETUP_OK;
+		return CONNECTION_SETUP_LONG_GAME;
 	}
 	if (connect_status == NET_ENORECORD) {
-		connection_setup_log_access(snapshot, outmsg_level, &addrinfo_in,
-			"type: game, vhost: %s, dst: %s:%d, status: reject_dstnoresolve, username: %s",
-			inbound_info.address, proxyinfo.address, proxyinfo.port, inbound_info.username
+		connection_setup_log_access(snapshot, outmsg_level, request->source,
+			"type: game, vhost: %s, dst: %s:%d, %sstatus: reject_dstnoresolve, username: %s",
+			inbound_info.address, proxyinfo.address, proxyinfo.port, request->log_fields, inbound_info.username
 		);
 		packlen_rewrited = make_kickreason_legacy(rewrited, sizeof(rewrited), "Proxy(Internal): Temporarily failed to resolve the address for the target server, please try again later.");
 	} else {
-		connection_setup_log_access(snapshot, outmsg_level, &addrinfo_in,
-			"type: game, vhost: %s, dst: %s:%d, status: reject_dstnoconnect, username: %s",
-			inbound_info.address, proxyinfo.address, proxyinfo.port, inbound_info.username
+		connection_setup_log_access(snapshot, outmsg_level, request->source,
+			"type: game, vhost: %s, dst: %s:%d, %sstatus: reject_dstnoconnect, username: %s",
+			inbound_info.address, proxyinfo.address, proxyinfo.port, request->log_fields, inbound_info.username
 		);
 		packlen_rewrited = make_kickreason_legacy(rewrited, sizeof(rewrited), "Proxy(Internal): Failed to connect to the target server, please try again later.");
 	}
 	connection_setup_long_send_client(socket_in, rewrited, packlen_rewrited);
 	close(socket_in);
-	return connect_status == NET_ENORECORD ? CONNECTION_SETUP_ENORECORD : CONNECTION_SETUP_ENOCONNECT;
+	return CONNECTION_SETUP_LONG_REJECTED;
 }
 
-static connection_setup_status connection_setup_long_handle_modern_handshake(int socket_in, int *socket_out, net_addrbundle addrinfo_in, const uint8_t *inbound,
-	size_t inbound_size, const connection_setup_snapshot *snapshot, uint8_t *seed, size_t *seed_size, connection_observation *observation) {
+static connection_setup_long_status connection_setup_long_handle_modern_handshake(int socket_in, int *socket_out, const connection_setup_long_request *request,
+	const uint8_t *inbound, size_t inbound_size, uint8_t *seed, size_t *seed_size, connection_observation *observation) {
+	const connection_setup_snapshot *snapshot = request->snapshot;
 	uint8_t rewrited[CONNECTION_SETUP_LONG_REWRITE_BUFFER_SIZE];
 	size_t packlen_rewrited = 0;
 	memset(rewrited, 0, sizeof(rewrited));
@@ -329,32 +333,33 @@ static connection_setup_status connection_setup_long_handle_modern_handshake(int
 	if (inbound_info.address == NULL) {
 		packet_destroy(inbound_info);
 		close(socket_in);
-		return CONNECTION_SETUP_EABORT;
+		return CONNECTION_SETUP_LONG_ABORTED;
 	}
 	if ((inbound_info.nextstate != CLIENT_INTENT_LOGIN && inbound_info.nextstate != CLIENT_INTENT_TRANSFER) || inbound_info.username == NULL) {
 		packet_destroy(inbound_info);
 		close(socket_in);
-		return CONNECTION_SETUP_EABORT;
+		return CONNECTION_SETUP_LONG_ABORTED;
 	}
-	const char *typestr = inbound_info.nextstate == CLIENT_INTENT_TRANSFER ? "transfer" : "game";
+	bool transfer = inbound_info.nextstate == CLIENT_INTENT_TRANSFER;
+	const char *typestr = transfer ? "transfer" : "game";
 	connection_setup_long_proxy proxyinfo = connection_setup_long_proxyinfo_prepare(snapshot);
 	if (!proxyinfo.valid) {
-		connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, &addrinfo_in,
-			"type: %s, vhost: %s, status: reject_vhostinvalid, username: %s",
-			typestr, (const char *)inbound_info.address, (const char *)inbound_info.username
+		connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, request->source,
+			"type: %s, vhost: %s, %sstatus: reject_vhostinvalid, username: %s",
+			typestr, (const char *)inbound_info.address, request->log_fields, (const char *)inbound_info.username
 		);
 		packlen_rewrited = make_kickreason(rewrited, sizeof(rewrited), "Proxy: Please use a legit name to connect!");
 		connection_setup_long_send_client(socket_in, rewrited, packlen_rewrited);
 		packet_destroy(inbound_info);
 		close(socket_in);
-		return CONNECTION_SETUP_ENOVHOST;
+		return CONNECTION_SETUP_LONG_REJECTED;
 	}
 	net_error connect_status = connection_setup_long_connect_outbound(socket_out, snapshot, observation);
 	mksys_level outmsg_level = connect_status == NET_OK ? MKSYS_LEVEL_INFORMATION : MKSYS_LEVEL_WARNING;
 	if (connect_status == NET_OK) {
-		connection_setup_log_access(snapshot, outmsg_level, &addrinfo_in,
-			"type: %s, vhost: %s, dst: %s:%d, status: accept, username: %s",
-			typestr, (const char *)inbound_info.address, proxyinfo.address, proxyinfo.port, (const char *)inbound_info.username
+		connection_setup_log_access(snapshot, outmsg_level, request->source,
+			"type: %s, vhost: %s, dst: %s:%d, %sstatus: accept, username: %s",
+			typestr, (const char *)inbound_info.address, proxyinfo.address, proxyinfo.port, request->log_fields, (const char *)inbound_info.username
 		);
 		bool seed_done = snapshot->endpoint.pheader_version == PROXY_PREFIX_OTHER || connection_setup_long_seed_proxy_header(seed, seed_size, snapshot);
 		bool rewrite_failed = false;
@@ -381,53 +386,53 @@ static connection_setup_status connection_setup_long_handle_modern_handshake(int
 		}
 		if (!seed_done) {
 			if (rewrite_failed) {
-				connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, &addrinfo_in,
-					"type: %s, dst: %s:%d, status: reject_rewritefailed, username: %s",
-					typestr, proxyinfo.address, proxyinfo.port, (const char *)inbound_info.username
+				connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, request->source,
+					"type: %s, dst: %s:%d, %sstatus: reject_rewritefailed, username: %s",
+					typestr, proxyinfo.address, proxyinfo.port, request->log_fields, (const char *)inbound_info.username
 				);
 			} else {
-				connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, &addrinfo_in,
-					"type: %s, vhost: %s, dst: %s:%d, status: reject_seedoverflow, username: %s",
-					typestr, (const char *)inbound_info.address, proxyinfo.address, proxyinfo.port, (const char *)inbound_info.username
+				connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, request->source,
+					"type: %s, vhost: %s, dst: %s:%d, %sstatus: reject_seedoverflow, username: %s",
+					typestr, (const char *)inbound_info.address, proxyinfo.address, proxyinfo.port, request->log_fields, (const char *)inbound_info.username
 				);
 			}
 			close(*socket_out);
 			*socket_out = -1;
 			close(socket_in);
 			packet_destroy(inbound_info);
-			return CONNECTION_SETUP_EABORT;
+			return CONNECTION_SETUP_LONG_REJECTED;
 		}
 		packet_destroy(inbound_info);
-		return CONNECTION_SETUP_OK;
+		return transfer ? CONNECTION_SETUP_LONG_TRANSFER : CONNECTION_SETUP_LONG_GAME;
 	}
 	if (connect_status == NET_ENORECORD) {
-		connection_setup_log_access(snapshot, outmsg_level, &addrinfo_in,
-			"type: %s, vhost: %s, dst: %s:%d, status: reject_dstnoresolve, username: %s",
-			typestr, (const char *)inbound_info.address, proxyinfo.address, proxyinfo.port, (const char *)inbound_info.username
+		connection_setup_log_access(snapshot, outmsg_level, request->source,
+			"type: %s, vhost: %s, dst: %s:%d, %sstatus: reject_dstnoresolve, username: %s",
+			typestr, (const char *)inbound_info.address, proxyinfo.address, proxyinfo.port, request->log_fields, (const char *)inbound_info.username
 		);
 		packlen_rewrited = make_kickreason(rewrited, sizeof(rewrited), "Proxy(Internal): Temporarily failed to resolve the address for the target server, please try again later.");
 	} else {
-		connection_setup_log_access(snapshot, outmsg_level, &addrinfo_in,
-			"type: %s, vhost: %s, dst: %s:%d, status: reject_dstnoconnect, username: %s",
-			typestr, (const char *)inbound_info.address, proxyinfo.address, proxyinfo.port, (const char *)inbound_info.username
+		connection_setup_log_access(snapshot, outmsg_level, request->source,
+			"type: %s, vhost: %s, dst: %s:%d, %sstatus: reject_dstnoconnect, username: %s",
+			typestr, (const char *)inbound_info.address, proxyinfo.address, proxyinfo.port, request->log_fields, (const char *)inbound_info.username
 		);
 		packlen_rewrited = make_kickreason(rewrited, sizeof(rewrited), "Proxy(Internal): Failed to connect to the target server, please try again later.");
 	}
 	connection_setup_long_send_client(socket_in, rewrited, packlen_rewrited);
 	close(socket_in);
 	packet_destroy(inbound_info);
-	return connect_status == NET_ENORECORD ? CONNECTION_SETUP_ENORECORD : CONNECTION_SETUP_ENOCONNECT;
+	return CONNECTION_SETUP_LONG_REJECTED;
 }
 
-static connection_setup_status connection_setup_long_reject_modern1(int socket_in, net_addrbundle addrinfo_in, const connection_setup_snapshot *snapshot) {
+static connection_setup_long_status connection_setup_long_reject_modern1(int socket_in, const connection_setup_long_request *request) {
 	uint8_t rewrited[BUFSIZ];
 	size_t packlen_rewrited = 0;
 	memset(rewrited, 0, sizeof(rewrited));
-	connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, &addrinfo_in, "type: game, status: reject_gamerelay_13w41*");
+	connection_setup_log_access(request->snapshot, MKSYS_LEVEL_WARNING, request->source, "type: game, %sstatus: reject_gamerelay_13w41*", request->log_fields);
 	packlen_rewrited = make_kickreason(rewrited, sizeof(rewrited), "Proxy: Unsupported client, use 13w42a or later!");
 	connection_setup_long_send_client(socket_in, rewrited, packlen_rewrited);
 	close(socket_in);
-	return CONNECTION_SETUP_EOLDCLIENT;
+	return CONNECTION_SETUP_LONG_REJECTED;
 }
 
 static bool connection_setup_long_set_nonblocking(int socket_fd) {
@@ -438,54 +443,51 @@ static bool connection_setup_long_set_nonblocking(int socket_fd) {
 	return fcntl(socket_fd, F_SETFL, flags | O_NONBLOCK) != -1;
 }
 
-static connection_setup_status connection_setup_long_prepared_run(int socket_in, int *socket_out, net_addrbundle addrinfo_in, const uint8_t *inbound,
-	size_t inbound_size, const connection_setup_snapshot *snapshot, uint8_t *seed, size_t *seed_size, connection_observation *observation) {
+static connection_setup_long_status connection_setup_long_prepared_run(int socket_in, int *socket_out, const connection_setup_long_request *request,
+	const uint8_t *inbound, size_t inbound_size, uint8_t *seed, size_t *seed_size, connection_observation *observation) {
 	if (socket_out == NULL || seed == NULL || seed_size == NULL || inbound == NULL || inbound_size == 0 || inbound_size > BUFSIZ) {
 		close(socket_in);
-		return CONNECTION_SETUP_EABORT;
+		return CONNECTION_SETUP_LONG_ABORTED;
 	}
 	*socket_out = -1;
 	*seed_size = 0;
 	if (!connection_setup_long_set_nonblocking(socket_in)) {
 		close(socket_in);
-		return CONNECTION_SETUP_EABORT;
+		return CONNECTION_SETUP_LONG_ABORTED;
 	}
 	intent_t intent;
 	protocol_version protocol = protocol_identify(inbound, inbound_size, &intent);
 	if (protocol == PVER_UNIDENT) {
-		connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, &addrinfo_in, "status: reject_unidentproto");
+		connection_setup_log_access(request->snapshot, MKSYS_LEVEL_WARNING, request->source, "%sstatus: reject_unidentproto", request->log_fields);
 		close(socket_in);
-		return CONNECTION_SETUP_EUNIDENT;
+		return CONNECTION_SETUP_LONG_REJECTED;
 	}
 	switch (protocol) {
 		case PVER_LEGACYL1:
 		case PVER_LEGACYL2:
 		case PVER_LEGACYL3:
 		case PVER_LEGACYL4:
-			return connection_setup_long_handle_legacy_login(socket_in, socket_out, addrinfo_in, inbound, inbound_size, snapshot, seed, seed_size, observation);
+			return connection_setup_long_handle_legacy_login(socket_in, socket_out, request, inbound, inbound_size, seed, seed_size, observation);
 		case PVER_MODERN1:
 			/* The 13w41a handshake frames its port as a varint, so it is identified and rejected without ever being parsed. */
 			if (intent == CLIENT_INTENT_LOGIN || intent == CLIENT_INTENT_TRANSFER) {
-				return connection_setup_long_reject_modern1(socket_in, addrinfo_in, snapshot);
+				return connection_setup_long_reject_modern1(socket_in, request);
 			}
 			break;
 		case PVER_MODERN2:
 			if (intent == CLIENT_INTENT_LOGIN || intent == CLIENT_INTENT_TRANSFER) {
-				return connection_setup_long_handle_modern_handshake(socket_in, socket_out, addrinfo_in, inbound, inbound_size, snapshot, seed, seed_size, observation);
+				return connection_setup_long_handle_modern_handshake(socket_in, socket_out, request, inbound, inbound_size, seed, seed_size, observation);
 			}
 			break;
-		case PVER_ORIGPRO:
-			close(socket_in);
-			return CONNECTION_SETUP_EOLDCLIENT;
 		default:
 			break;
 	}
 	close(socket_in);
-	return CONNECTION_SETUP_EABORT;
+	return CONNECTION_SETUP_LONG_ABORTED;
 }
 
 /* section: functions (exported) */
-connection_setup_status connection_setup_long_prepared(int socket_in, int *socket_out, const connection_setup_snapshot *snapshot, net_addrbundle addrinfo_in,
+connection_setup_long_status connection_setup_long_prepared(int socket_in, int *socket_out, const connection_setup_long_request *request,
 	const uint8_t *inbound, size_t inbound_size, uint8_t *seed, size_t *seed_size, connection_observation *observation) {
 	if (socket_out != NULL) {
 		*socket_out = -1;
@@ -493,9 +495,9 @@ connection_setup_status connection_setup_long_prepared(int socket_in, int *socke
 	if (seed_size != NULL) {
 		*seed_size = 0;
 	}
-	if (!connection_setup_snapshot_valid(snapshot) || seed == NULL || seed_size == NULL || observation == NULL) {
+	if (request == NULL || !connection_setup_snapshot_valid(request->snapshot) || seed == NULL || seed_size == NULL || observation == NULL) {
 		close(socket_in);
-		return CONNECTION_SETUP_EABORT;
+		return CONNECTION_SETUP_LONG_ABORTED;
 	}
-	return connection_setup_long_prepared_run(socket_in, socket_out, addrinfo_in, inbound, inbound_size, snapshot, seed, seed_size, observation);
+	return connection_setup_long_prepared_run(socket_in, socket_out, request, inbound, inbound_size, seed, seed_size, observation);
 }

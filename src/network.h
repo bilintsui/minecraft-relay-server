@@ -92,7 +92,7 @@ bool net_addr_unmap(net_addr *address);
 net_connect_status net_connect_nonblocking(const net_addr *address, in_port_t port, int *socket_fd);
 net_connect_status net_connect_nonblocking_complete(int socket_fd);
 net_addrp net_ntop(sa_family_t family, const void *src, bool v6addition);
-/* Takes ownership of both socket descriptors and closes them on every return path. */
+/* Takes ownership of both sockets. NET_RELAY_ERROR leaves the error in errno after closing them. */
 net_relay_status net_relay(int socket_in, int socket_out, const void *pending_out, size_t pending_size, net_relay_bytes *bytes);
 void net_relay_bytes_add(uint64_t *total, size_t sent);
 int net_socket(net_socket_action action, sa_family_t family, const void *address, in_port_t port, bool reuseaddr);

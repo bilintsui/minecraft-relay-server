@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Check paired long-session records through the production daemon."""
+
+from contextlib import contextmanager
+from datetime import datetime
+from pathlib import Path
+import os
+import re
+import signal
+import socket
+import struct
+import sys
+import time
+from uuid import UUID
+
+from connection_metrics import workers
+from inbound_proxy import backend_socket, game_request, read_exact, relay, require_close, wait_for
+
+
+ACCEPT = re.compile(r"(worker_pid: ([1-9][0-9]*), session: ([0-9a-f-]+)/([1-9][0-9]*)), status: accept, username: U$")
+
+
+@contextmanager
+def game_session(server, backend, intent=2, proxy=b""):
+    with server.connect() as client:
+        peer = f"127.0.0.1:{client.getsockname()[1]}"
+        request = game_request(intent)
+        client.sendall(proxy + request)
+        with backend.accept()[0] as upstream:
+            upstream.settimeout(4)
+            assert read_exact(upstream, len(request)) == request
+            record = wait_for(lambda: next((line for line in server.lines() if f"{peer}," in line and ACCEPT.search(line)), None), "session accept")
+            identity, pid, instance, sequence = ACCEPT.search(record).groups()
+            assert str(UUID(instance)) == instance and UUID(instance).version == 4, record
+            assert int(pid) in workers(server), record
+            yield client, upstream, record, identity, int(pid), instance, int(sequence)
+
+
+def process_state(pid):
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1][0]
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+
+
+def terminal(lines, identity, status):
+    def find():
+        return [line for line in lines() if identity + ", status: " in line and "status: accept," not in line]
+
+    record, = wait_for(find, status)
+    assert record.endswith(identity + ", status: " + status), record
+    return record
+
+
+def closed_after_reload(binary):
+    listen = {"allow_proxy": True}
+    header = b"PROXY TCP4 192.0.2.10 192.0.2.20 51234 25565\r\n"
+    with backend_socket() as backend, relay(binary, listen, backend.getsockname()[1], pheader=False) as server:
+        with game_session(server, backend, intent=3, proxy=header) as (client, upstream, accept, identity, pid, instance, sequence):
+            prefix = f"peer: 127.0.0.1:{client.getsockname()[1]}, proxy: accepted_trusted, src: 192.0.2.10:51234, type: transfer, "
+            assert prefix in accept and sequence == 1, accept
+            previous = server.log
+            destination = previous.with_name("reloaded.log")
+            server.settings["log"]["filename"] = str(destination)
+            server.reload({"allow_proxy": False})
+            archive = previous.with_suffix(".log.1")
+            previous.rename(archive)
+            previous.touch()
+
+            # Delay the listener's reap past the worker's wall-clock second.
+            server.process.send_signal(signal.SIGSTOP)
+            try:
+                wait_for(lambda: process_state(server.process.pid) == "T", "listener paused before worker exit")
+                earliest = int(time.time())
+                client.shutdown(socket.SHUT_WR)
+                assert upstream.recv(1) == b""
+                upstream.shutdown(socket.SHUT_WR)
+                assert client.recv(1) == b""
+                wait_for(lambda: process_state(pid) == "Z", "worker exited while listener paused")
+                latest = int(time.time())
+                wait_for(lambda: int(time.time()) > latest, "later log-delivery second")
+                assert not previous.read_bytes()
+            finally:
+                server.process.send_signal(signal.SIGCONT)
+
+            record = terminal(server.lines, identity, "disconnect, reason: closed")
+            assert f"[INFO] {prefix}" in record, record
+            observed = datetime.strptime(record.split("]", 1)[0][1:], "%Y-%m-%d %H:%M:%S UTC%z")
+            assert earliest <= observed.timestamp() <= latest, record
+            assert accept in archive.read_text().splitlines() and identity not in destination.read_text()
+
+        server.log = destination
+        with game_session(server, backend) as (client, upstream, _, next_identity, _, next_instance, next_sequence):
+            assert next_instance == instance and next_sequence == sequence + 1
+            upstream.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            upstream.close()
+            require_close(client)
+            record = terminal(server.lines, next_identity, "disconnect, reason: error, errno: ECONNRESET")
+            assert "[WARN] src: 127.0.0.1:" in record and ", type: game, " in record, record
+        assert not any("] metrics schema=" in line for line in server.lines())
+    return instance
+
+
+def signal_exits(binary, previous_instance):
+    header = b"PROXY TCP4 192.0.2.10 192.0.2.20 51234 25565\r\n"
+    with backend_socket() as backend, relay(binary, {}, backend.getsockname()[1], pheader=False) as server:
+        with game_session(server, backend) as (client, _, _, identity, pid, instance, seq):
+            assert instance != previous_instance and seq == 1
+            direct = f"[WARN] src: 127.0.0.1:{client.getsockname()[1]}, "
+            server.reload({"allow_proxy": True})
+            with game_session(server, backend, proxy=header) as (second, upstream, _, second_identity, second_pid, second_instance, second_seq):
+                assert second_instance == instance and second_seq == 2
+                proxied = f"[WARN] peer: 127.0.0.1:{second.getsockname()[1]}, proxy: accepted_trusted, src: 192.0.2.10:51234, "
+                os.kill(pid, signal.SIGTERM)
+                require_close(client)
+                assert direct + identity in terminal(server.lines, identity, "worker_exit, signal: SIGTERM")
+                second.sendall(b"still connected")
+                assert read_exact(upstream, 15) == b"still connected"
+                os.kill(second_pid, signal.SIGKILL)
+                require_close(second)
+                assert proxied + second_identity in terminal(server.lines, second_identity, "worker_exit, signal: SIGKILL")
+        assert not any("] metrics schema=" in line for line in server.lines())
+
+
+if __name__ == "__main__":
+    signal_exits(sys.argv[1], closed_after_reload(sys.argv[1]))

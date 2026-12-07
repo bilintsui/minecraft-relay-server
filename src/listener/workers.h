@@ -10,6 +10,7 @@
 #define _MRS_LISTENER_WORKERS_H_INCLUDED_
 
 /* section: headers (library) */
+#include <stdbool.h>
 #include <sys/types.h>
 #include <time.h>
 
@@ -22,8 +23,10 @@
 struct listener_context;
 
 /* section: functions (exported) */
+void listener_workers_destroy(struct listener_context *context);
 listener_connection_progress listener_workers_dispatch(listener_connection *connections, listener_connection *connection, listener_socket *listener, listener_events *events,
 	pid_t listener_pid, struct listener_context *context, const struct timespec *now);
-int listener_workers_reap(struct listener_context *context);
+int listener_workers_reap(struct listener_context *context, bool stopping);
+void listener_workers_session_init(struct listener_context *context);
 
 #endif

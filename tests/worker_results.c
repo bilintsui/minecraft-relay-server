@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 /* section: headers (project) */
@@ -27,7 +28,11 @@ static int test_listener_only_results(int fds[2]) {
 		{ .family = AF_INET, .connect = CONNECTION_CONNECT_OK, .relay = CONNECTION_RELAY_INTERRUPTED, .relay_us = 13 }
 	};
 	for (size_t i = 0; i < sizeof(listener_only) / sizeof(listener_only[0]); i++) {
-		listener_worker_results_send(fds[1], slot.id, &listener_only[i]);
+		listener_worker_result result = {
+			.observation = listener_only[i],
+			.setup = listener_only[i].relay == CONNECTION_RELAY_NONE ? CONNECTION_SETUP_LONG_ABORTED : CONNECTION_SETUP_LONG_GAME
+		};
+		listener_worker_results_send(fds[1], slot.id, &result);
 		listener_worker_results_collect(fds[0], &slot, 1, &metrics);
 		CHECK(!slot.received && metrics.worker_reports[LISTENER_WORKER_REPORT_INVALID] == i + 1);
 		CHECK(listener_metrics_connection_result_record(&metrics, LISTENER_METRICS_REQUEST_SHORT, &listener_only[i]));
@@ -39,16 +44,47 @@ static int test_listener_only_results(int fds[2]) {
 	return 0;
 }
 
+static int test_result_timestamps(int fds[2]) {
+	listener_metrics_state metrics = { 0 };
+	listener_worker_slot slot = { .id = 1 };
+	listener_worker_result result = { .disconnected_at = 1, .setup = CONNECTION_SETUP_LONG_ABORTED };
+	listener_worker_results_send(fds[1], slot.id, &result);
+	listener_worker_results_collect(fds[0], &slot, 1, &metrics);
+	CHECK(!slot.received && metrics.worker_reports[LISTENER_WORKER_REPORT_INVALID] == 1);
+
+	result = (listener_worker_result){
+		.observation = { .family = AF_INET, .connect = CONNECTION_CONNECT_OK, .relay = CONNECTION_RELAY_CLOSED },
+		.disconnected_at = (time_t)-2,
+		.setup = CONNECTION_SETUP_LONG_GAME
+	};
+	listener_worker_results_send(fds[1], slot.id, &result);
+	listener_worker_results_collect(fds[0], &slot, 1, &metrics);
+	CHECK(!slot.received && metrics.worker_reports[LISTENER_WORKER_REPORT_INVALID] == 2);
+	CHECK(metrics.route[LISTENER_METRICS_REQUEST_WORKER].session.relay[CONNECTION_RELAY_CLOSED] == 0);
+
+	result.disconnected_at = (time_t)-1;
+	listener_worker_results_send(fds[1], slot.id, &result);
+	listener_worker_results_collect(fds[0], &slot, 1, &metrics);
+	CHECK(slot.received && slot.result.disconnected_at == (time_t)-1 && metrics.worker_reports[LISTENER_WORKER_REPORT_RECEIVED] == 1);
+	return 0;
+}
+
 /* section: functions (entry point) */
 int main(void) {
 	int fds[2];
 	CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds) == 0);
 	CHECK(test_listener_only_results(fds) == 0);
+	CHECK(test_result_timestamps(fds) == 0);
 	listener_metrics_state metrics = { 0 };
 	listener_worker_slot slots[] = { { .id = 1 }, { .id = 2 }, { .id = 3 }, { .id = 4 } };
-	connection_result result = {
-		.family = AF_INET6, .connect = CONNECTION_CONNECT_OK, .relay = CONNECTION_RELAY_CLOSED,
-		.connect_us = 71, .relay_us = 82, .bytes = { .to_client = 13, .to_upstream = 17 }
+	listener_worker_result result = {
+		.observation = {
+			.family = AF_INET6, .connect = CONNECTION_CONNECT_OK, .relay = CONNECTION_RELAY_ERROR,
+			.connect_us = 71, .relay_us = 82, .bytes = { .to_client = 13, .to_upstream = 17 }
+		},
+		.disconnected_at = 1800000000,
+		.relay_errno = ECONNRESET,
+		.setup = CONNECTION_SETUP_LONG_TRANSFER
 	};
 	errno = EDOM;
 	listener_worker_results_send(fds[1], 1, &result);
@@ -57,26 +93,39 @@ int main(void) {
 	CHECK(send(fds[1], "x", 1, 0) == 1);
 	listener_worker_results_collect(fds[0], slots, 4, &metrics);
 	CHECK(errno == EDOM && slots[0].received && !slots[1].received);
+	CHECK(slots[0].result.setup == CONNECTION_SETUP_LONG_TRANSFER && slots[0].result.disconnected_at == 1800000000 && slots[0].result.relay_errno == ECONNRESET);
 	CHECK(metrics.worker_reports[LISTENER_WORKER_REPORT_RECEIVED] == 1 && metrics.worker_reports[LISTENER_WORKER_REPORT_INVALID] == 3);
 	const listener_metrics_session *session = &metrics.route[LISTENER_METRICS_REQUEST_WORKER].session;
 	CHECK(session->connect[1].outcomes[CONNECTION_CONNECT_OK] == 1 && session->connect[1].sum_us == 71 && session->connect[1].samples == 1);
-	CHECK(session->relay[CONNECTION_RELAY_CLOSED] == 1 && session->relay_sum_us == 82 && session->bytes.to_upstream == 17 && session->bytes.to_client == 13);
+	CHECK(session->relay[CONNECTION_RELAY_ERROR] == 1 && session->relay_sum_us == 82 && session->bytes.to_upstream == 17 && session->bytes.to_client == 13);
 	CHECK(metrics.route[LISTENER_METRICS_REQUEST_SHORT].session.relay_samples == 0);
 	char oversized[256] = { 0 };
 	CHECK(send(fds[1], oversized, sizeof(oversized), 0) == sizeof(oversized));
-	result.relay = CONNECTION_RELAY_ACTIVE;
+	result.observation.relay = CONNECTION_RELAY_ACTIVE;
+	result.relay_errno = 0;
 	listener_worker_results_send(fds[1], 2, &result);
+	result.observation.relay = CONNECTION_RELAY_CLOSED;
+	result.relay_errno = ECONNRESET;
+	listener_worker_results_send(fds[1], 2, &result);
+	result.relay_errno = 0;
+	result.setup = CONNECTION_SETUP_LONG_REJECTED;
+	listener_worker_results_send(fds[1], 2, &result);
+	listener_worker_results_collect(fds[0], slots, 4, &metrics);
+	CHECK(!slots[1].received && metrics.worker_reports[LISTENER_WORKER_REPORT_INVALID] == 7);
 	CHECK(session->connect[1].within[0] == 1 && session->connect[1].within[3] == 1);
-	result = (connection_result){ .family = AF_INET, .connect = CONNECTION_CONNECT_REFUSED, .connect_us = UINT64_MAX };
+	result = (listener_worker_result){
+		.observation = { .family = AF_INET, .connect = CONNECTION_CONNECT_REFUSED, .connect_us = UINT64_MAX },
+		.setup = CONNECTION_SETUP_LONG_REJECTED
+	};
 	listener_worker_results_send(fds[1], 2, &result);
 	listener_worker_results_collect(fds[0], slots, 4, &metrics);
 	CHECK(slots[1].received && session->connect[0].outcomes[CONNECTION_CONNECT_REFUSED] == 1 && session->connect[0].samples == 0);
-	CHECK(metrics.worker_reports[LISTENER_WORKER_REPORT_INVALID] == 5);
+	CHECK(metrics.worker_reports[LISTENER_WORKER_REPORT_INVALID] == 7);
 	/* Inclusive family buckets use the observed microseconds, including failed attempts. */
-	result.connect_us = 250000;
-	CHECK(listener_metrics_connection_result_record(&metrics, LISTENER_METRICS_REQUEST_WORKER, &result));
-	result.connect_us++;
-	CHECK(listener_metrics_connection_result_record(&metrics, LISTENER_METRICS_REQUEST_WORKER, &result));
+	result.observation.connect_us = 250000;
+	CHECK(listener_metrics_connection_result_record(&metrics, LISTENER_METRICS_REQUEST_WORKER, &result.observation));
+	result.observation.connect_us++;
+	CHECK(listener_metrics_connection_result_record(&metrics, LISTENER_METRICS_REQUEST_WORKER, &result.observation));
 	CHECK(session->connect[0].within[1] == 0 && session->connect[0].within[2] == 1 && session->connect[0].within[3] == 2);
 	/* Fill the queue with real-sized reports without relying on a particular kernel queue capacity. */
 	listener_worker_results_send(fds[1], 4, &result);

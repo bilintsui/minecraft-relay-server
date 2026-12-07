@@ -14,6 +14,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 
 /* section: headers (project) */
 #include "../config.h"
@@ -55,10 +56,8 @@ typedef struct {
 typedef enum {
 	CONNECTION_SETUP_OK,
 	CONNECTION_SETUP_EABORT,
-	CONNECTION_SETUP_EUNIDENT,
 	CONNECTION_SETUP_ENOVHOST,
 	CONNECTION_SETUP_ENORECORD,
-	CONNECTION_SETUP_ENOCONNECT,
 	CONNECTION_SETUP_EOLDCLIENT
 } connection_setup_status;
 
@@ -69,6 +68,8 @@ bool connection_setup_bundle_valid(const net_addrbundle *address);
 const char *connection_setup_destination(const route_endpoint_snapshot *endpoint);
 void connection_setup_log_access(const connection_setup_snapshot *snapshot, mksys_level level, const net_addrbundle *source, const char *format, ...) __attribute__((format(printf, 4, 5)));
 void connection_setup_log_record(const char *filename, uint8_t maxlevel, mksys_level level, const connection_proxy_provenance *proxy, const net_addrbundle *source, const char *details);
+void connection_setup_log_record_at(const char *filename, uint8_t maxlevel, mksys_level level, const connection_proxy_provenance *proxy, const net_addrbundle *source,
+	time_t at, const char *details);
 bool connection_setup_snapshot_valid(const connection_setup_snapshot *snapshot);
 
 #endif

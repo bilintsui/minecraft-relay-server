@@ -10,7 +10,7 @@ import socket
 import subprocess
 import sys
 
-from inbound_proxy import backend_socket, game_request, read_exact, relay, wait_for
+from inbound_proxy import backend_socket, game_request, read_exact, relay, require_close, wait_for
 
 
 def enable(server):
@@ -41,7 +41,7 @@ def workers(server):
         try:
             if Path(f"/proc/{child}/comm").read_text().strip() == "worker":
                 result.add(int(child))
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
             pass
     return result
 
@@ -93,6 +93,11 @@ def descriptor_budget(binary):
                 wait_for(lambda: not workers(server), "worker without a reporting channel")
                 row = finish(server)["listener", None]
                 assert row["connection_limit"] == 1 and row["worker_reports_missing_total"] == 1, row
+                accepted, = (line for line in server.lines() if "status: accept, username: U" in line)
+                identity = accepted.split("worker_pid: ", 1)[1].split(", status:", 1)[0]
+                assert ", session: " in identity
+                exits = [line for line in server.lines() if "worker_pid: " + identity in line and "status: worker_exit" in line]
+                assert len(exits) == 1 and exits[0].endswith(", status: worker_exit, exit_code: 0"), exits
         finally:
             resource.setrlimit(resource.RLIMIT_NOFILE, original)
 
@@ -113,11 +118,27 @@ def failed_connect(binary, timeout):
                 assert client.recv(2048)
             wait_for(lambda: not workers(server), "failed worker reap")
             rows = finish(server)
+            rejected, = (line for line in server.lines() if "status: reject_dstnoconnect, username: U" in line)
+            assert ", worker_pid: " in rejected and ", session: " in rejected
+            assert not any("status: worker_exit" in line or "status: disconnect" in line for line in server.lines())
             for mode in ("short", "worker"):
                 row = rows["route", mode]
                 assert row["connect_ipv4_timeout" if timeout else "connect_ipv4_refused"] == row["connect_ipv4_samples"] == 1, row
                 assert row["connect_ipv4_ok"] == row["relay_samples"] == row["relay_to_client_bytes"] == 0, row
             assert rows["route", "short"]["outcome_no_route"] == 1 and rows["route", "short"]["local_replies_sent"] == 2
+
+
+def silent_setup_abort(binary):
+    request = (Path(__file__).resolve().parent / "rawpackets/login/login_1-a1.0.15.bin").read_bytes()
+    with relay(binary, {}, level=2) as server:
+        enable(server)
+        with server.connect() as client:
+            client.sendall(request)
+            require_close(client)
+        wait_for(lambda: not workers(server), "setup abort worker reap")
+        listener = finish(server)["listener", None]
+        assert listener["worker_spawn_total"] == listener["worker_reports_received_total"] == 1, listener
+        assert not any("worker_pid: " in line for line in server.lines())
 
 
 def interrupted(binary):
@@ -130,6 +151,7 @@ def interrupted(binary):
                 os.kill(worker, signal.SIGKILL)
                 wait_for(lambda: not workers(server), "killed worker reap")
         with server.connect() as client, server.connect() as short:
+            active_source = f"src: 127.0.0.1:{client.getsockname()[1]},"
             client.sendall(game_request(2))
             with backend.accept()[0] as long_backend:
                 assert read_exact(long_backend, len(game_request(2))) == game_request(2)
@@ -140,6 +162,8 @@ def interrupted(binary):
         row = rows["listener", None]
         assert row["worker_reports_missing_total"] == row["worker_reports_unfinished_total"] == 1 and row["worker_reports_received_total"] == 0, row
         assert rows["route", "worker"]["connect_ipv4_ok"] == 0 and rows["route", "short"]["relay_interrupted"] == 1
+        active_records = [line for line in server.lines() if active_source in line]
+        assert len(active_records) == 1 and "status: accept" in active_records[0], active_records
 
 
 def service_stop(binary):
@@ -160,6 +184,9 @@ def service_stop(binary):
         assert listener["worker_reports_received_total"] == listener["worker_reports_invalid_total"] == 0, listener
         worker = rows["route", "worker"]
         assert worker["connect_ipv4_cancelled"] == worker["relay_interrupted"] == worker["relay_samples"] == 0, worker
+        exits = [line for line in server.lines() if "status: worker_exit" in line]
+        assert len(exits) == listener["worker_reports_missing_total"] and all("[INFO]" in line and line.endswith("signal: SIGTERM") for line in exits), exits
+        assert not any("status: disconnect" in line for line in server.lines())
 
 
 if __name__ == "__main__":
@@ -169,5 +196,6 @@ if __name__ == "__main__":
         completed(sys.argv[1])
         descriptor_budget(sys.argv[1])
         failed_connect(sys.argv[1], False)
+        silent_setup_abort(sys.argv[1])
         interrupted(sys.argv[1])
         service_stop(sys.argv[1])

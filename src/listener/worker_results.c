@@ -17,8 +17,16 @@
 /* Both ends belong to the same forked executable. The monotonically assigned ID outlives PID reuse. */
 typedef struct {
 	uint64_t id;
-	connection_result result;
+	listener_worker_result result;
 } listener_worker_message;
+
+/* section: functions (local) */
+static bool listener_worker_result_valid(const listener_worker_result *result) {
+	bool relayed = result->observation.relay != CONNECTION_RELAY_NONE;
+	return result->setup <= CONNECTION_SETUP_LONG_TRANSFER && relayed == (result->setup >= CONNECTION_SETUP_LONG_GAME)
+		&& (relayed ? result->disconnected_at >= (time_t)-1 : result->disconnected_at == 0)
+		&& result->relay_errno >= 0 && (result->relay_errno == 0 || result->observation.relay == CONNECTION_RELAY_ERROR);
+}
 
 /* section: functions (exported) */
 void listener_worker_results_collect(int fd, listener_worker_slot *slots, size_t count, listener_metrics_state *metrics) {
@@ -45,7 +53,9 @@ void listener_worker_results_collect(int fd, listener_worker_slot *slots, size_t
 				}
 			}
 		}
-		if (owner != NULL && !owner->received && listener_metrics_connection_result_record(metrics, LISTENER_METRICS_REQUEST_WORKER, &message.result)) {
+		if (owner != NULL && !owner->received && listener_worker_result_valid(&message.result)
+			&& listener_metrics_connection_result_record(metrics, LISTENER_METRICS_REQUEST_WORKER, &message.result.observation)) {
+			owner->result = message.result;
 			owner->received = true;
 			listener_metrics_worker_report_record(metrics, LISTENER_WORKER_REPORT_RECEIVED);
 		} else {
@@ -55,7 +65,7 @@ void listener_worker_results_collect(int fd, listener_worker_slot *slots, size_t
 	errno = saved_errno;
 }
 
-void listener_worker_results_send(int fd, uint64_t id, const connection_result *result) {
+void listener_worker_results_send(int fd, uint64_t id, const listener_worker_result *result) {
 	if (fd >= 0 && id != 0) {
 		int saved_errno = errno;
 		listener_worker_message message = { .id = id, .result = *result };
