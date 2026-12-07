@@ -129,7 +129,7 @@ install -D -m 0644 "$PKG_DIR/systemd/mcrelay@.service" "$STAGING/usr/lib/systemd
 install -D -m 0644 "$PKG_DIR/mcrelay.bash-completion" "$STAGING/usr/share/bash-completion/completions/mcrelay"
 install -D -m 0644 "$ROOT/README.md" "$STAGING/usr/share/doc/mcrelay/README.md"
 install -D -m 0644 "$PKG_DIR/copyright" "$STAGING/usr/share/doc/mcrelay/copyright"
-install -D -m 0644 "$ROOT/doc/information/loglevel.info" "$STAGING/usr/share/doc/mcrelay/loglevel.info"
+install -D -m 0644 "$ROOT/doc/information/logging.md" "$STAGING/usr/share/doc/mcrelay/logging.md"
 install -D -m 0644 "$ROOT/doc/information/metrics.md" "$STAGING/usr/share/doc/mcrelay/metrics.md"
 install -D -m 0644 "$ROOT/doc/information/metrics-report.md" "$STAGING/usr/share/doc/mcrelay/metrics-report.md"
 install -D -m 0644 "$ROOT/tools/metrics-report.py" "$STAGING/usr/share/doc/mcrelay/examples/metrics-report.py"

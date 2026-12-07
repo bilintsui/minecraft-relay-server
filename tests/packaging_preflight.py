@@ -20,7 +20,7 @@ class PackagingPermissions(unittest.TestCase):
         package = root / "packaging/deb"
         shutil.copytree(ROOT / "packaging/deb", package, ignore=shutil.ignore_patterns("out"))
         for name in ("README.md", "doc/configuration/mcrelay/config.json", "doc/configuration/mcrelay/config.jsonc",
-                     "doc/information/loglevel.info", "doc/information/metrics.md", "doc/information/metrics-report.md", "tools/metrics-report.py"):
+                     "doc/information/logging.md", "doc/information/metrics.md", "doc/information/metrics-report.md", "tools/metrics-report.py"):
             destination = root / name
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / name, destination)
@@ -57,7 +57,8 @@ class PackagingPermissions(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(package.stat().st_mode), 0o644)
                 for option, executable, required in (
                     ("--ctrl-tarfile", {"postinst", "postrm", "prerm"}, {"control", "conffiles", "md5sums", "postinst", "postrm", "prerm"}),
-                    ("--fsys-tarfile", {"usr/bin/mcrelay"}, {"usr/bin/mcrelay", "etc/mcrelay/config.json", "usr/share/doc/mcrelay/changelog.Debian.gz"}),
+                    ("--fsys-tarfile", {"usr/bin/mcrelay"},
+                     {"usr/bin/mcrelay", "etc/mcrelay/config.json", "usr/share/doc/mcrelay/changelog.Debian.gz", "usr/share/doc/mcrelay/logging.md"}),
                 ):
                     data = subprocess.check_output(["dpkg-deb", option, str(package)])
                     with tarfile.open(fileobj=io.BytesIO(data), mode="r:*") as archive:

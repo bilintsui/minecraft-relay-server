@@ -27,7 +27,7 @@ Minecraft versions before 12w04a are **NOT SUPPORTED**!
 * <code>CMakeLists.txt</code> CMake configuration for compiling.
 * <code>doc</code> Folder of documents.
 * <code>doc/information</code> Informational documents.
-* <code>doc/information/loglevel.info</code> Definitions of log levels.
+* <code>doc/information/logging.md</code> Log levels, access records and rotation.
 * <code>doc/information/metrics.md</code> Operational metrics configuration, schema and consumer guidance.
 * <code>doc/information/versions.json</code> Version manifest.
 * <code>doc/configuration</code> Configuration examples.

@@ -10,7 +10,7 @@ The project requires Linux, a C99 compiler, CMake (minimum declared version: 3.1
 sudo apt install build-essential cmake libcjson-dev libsystemd-dev
 ```
 
-Git is optional for compilation; it provides live build-version metadata and enables the version-generation test. Archives made with `git archive` from a commit/tag carry version metadata that can be used without Git installed. Ubuntu 22.04 is the release ABI baseline; compiling on a newer distribution does not guarantee that the resulting binary runs on Ubuntu 22.04.
+Git is optional for compilation; it provides live build-version metadata and enables the version-generation test. Archives made with `git archive` from a commit/tag carry version metadata that can be used without Git installed. Ubuntu 22.04 is the release ABI baseline; compiling on a newer distribution does not guarantee that the resulting binary runs on Ubuntu 22.04. Worker session logging uses `strerrorname_np()` and `sigabbrev_np()` from glibc 2.32 or later.
 
 Examples below use a single-configuration generator such as Unix Makefiles or Ninja. They assume CMake/CTest with `-S`, `-B` and `--test-dir` support, as available on Ubuntu 22.04; with older tools, configure from the build directory and run CTest there. Use separate build directories for different compilers, generators and sanitizer configurations. Cached options persist when an existing build directory is reconfigured.
 

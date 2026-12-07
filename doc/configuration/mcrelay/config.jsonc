@@ -10,6 +10,8 @@
      * The path itself must not be a symbolic link: mcrelay refuses to open
      * one (parent directories may still contain them). Use logrotate to
      * rotate the file instead of replacing it with a link.
+     *
+     * See doc/information/logging.md for the access-log format and level rules.
      */
     "filename": "/var/log/mcrelay/access.log",
 
