@@ -113,8 +113,11 @@ DECIMAL = re.compile(r"^[0-9]{1,20}$")
 INSTANCE = re.compile(r"^([0-9]{1,20})-([0-9]{1,20})-([0-9]{1,20})$")
 STARTUP = re.compile(r"^Starting mcrelay (v[!-~]+) on PID ([0-9]+)\.\.\.$")
 REASONS = {"startup", "periodic", "reconfigure", "disable", "shutdown"}
-ACCESS_ENDPOINT = rb"(?:[0-9.]+|\[[0-9a-fA-F:.]+\]):[0-9]{1,5}"
-ACCESS_SOURCE = re.compile(rb"(?:peer: " + ACCESS_ENDPOINT + rb", proxy: (?:accepted_trusted|accepted_untrusted|ignored_untrusted|unknown), )?src: " + ACCESS_ENDPOINT + rb"(?=, )")
+# Endpoint text is omitted from reports and can be redacted. Stop at the next comma-space field separator.
+ACCESS_ENDPOINT = rb"[^,]*(?:,(?! )[^,]*)*"
+ACCESS_SOURCE = re.compile(
+    rb"(?:peer: " + ACCESS_ENDPOINT + rb", proxy: (?:accepted_trusted|accepted_untrusted|ignored_untrusted|unknown), )?"
+    rb"src: " + ACCESS_ENDPOINT + rb"(?=, )")
 WORKER_ACCESS_PREFIX = (b", type: game, ", b", type: transfer, ", b", worker_pid: ")
 WORKER_BOUNDARY = re.compile(r", worker_pid: ([^,]*(?:, session: [^,]*)?), status: ([^, ]+)(?=, |$)")
 WORKER_IDENTITY = re.compile(r"([0-9]{1,10})(?:, session: (" + r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/([1-9][0-9]{0,19})))?")

@@ -651,6 +651,25 @@ class MetricsReportTests(unittest.TestCase):
         for private in ("192.0.2.10", "192.0.2.11", "192.0.2.20", "Alex"):
             self.assertNotIn(private, json.dumps(report))
 
+    def test_session_pairs_redacted_source_addresses(self):
+        sources = (
+            "src: [REDACTED]:51024",
+            "src: 192.0.2.x:xxxxx",
+            "src: hidden client",
+            "src: client,masked",
+            "src: ",
+            "peer: private proxy, proxy: accepted_trusted, src: hidden client",
+        )
+        for source in sources:
+            with self.subTest(source=source):
+                accept = worker_record("accept", GAME_ROUTE, LOGIN_NAME, source=source)
+                end = worker_record("disconnect", ", type: game", ", reason: closed", source=source)
+                report = self.run_tool(accept + end, extra=("--sessions",))
+                self.assertEqual(report["counts"]["session_lines"], 2)
+                self.assertEqual(report["counts"]["paired"], 1)
+                session, = report["sessions"]
+                self.assertEqual((session["session"], session["end_reason"]), (SESSION, "closed"))
+
     def test_session_worker_exit_fallback_and_setup_rejection(self):
         accept = worker_record("accept", GAME_ROUTE, LOGIN_NAME, source=PROXIED_SRC)
         rejected = worker_record("reject_rewritefailed", ", type: game, dst: 192.0.2.20:25565", LOGIN_NAME, source=PROXIED_SRC, level="WARN")

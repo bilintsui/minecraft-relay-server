@@ -26,7 +26,7 @@ The default text report summarizes delivery health, log volume, periodic spacing
 Debian packages also include the optional script at `/usr/share/doc/mcrelay/examples/metrics-report.py`; use that path with `python3` when running the packaged copy.
 
 ## Long-session reports
-Use `--sessions` to read the LOGIN and TRANSFER access records. It accepts the same files, directories, gzip streams and rotation order as the Metrics report. It also works on logs collected with Metrics disabled. [Access log format](logging.md#long-session-endings)
+Use `--sessions` to read the LOGIN and TRANSFER access records. It accepts the same files, directories, gzip streams and rotation order as the Metrics report. It also works on logs collected with Metrics disabled. To redact `src` or `peer`, keep the field label and the comma-space separator. The value, including its port, can be cleared or replaced with printable ASCII text that contains no comma-space separator. [Access log format](logging.md#long-session-endings)
 
 ```sh
 python3 tools/metrics-report.py --sessions /var/log/mcrelay
