@@ -123,6 +123,17 @@ A received setup rejection concludes the attempt with its `reject_*` record. A w
 
 During service stop, the listener takes a final nonblocking pass over workers after resolver shutdown. An exit from `SIGTERM` or `SIGINT` observed during stop is INFO. The listener completes shutdown after that pass even if long sessions remain active. A worker with neither a terminal result nor an observed exit at the cutoff produces no terminal access record. Abrupt termination can also leave an accept without an end record.
 
+## Redact accepted connections
+From a source checkout, use `tools/redact-accept-log.py` to convert a saved plain or gzip access log to a redacted plain log. Pass `-` to read from stdin.
+
+```sh
+python3 tools/redact-accept-log.py access.log.gz > access.redacted.log
+```
+
+The script masks the addresses in `src`, `peer` and `dst` and any `vhost` and `username` values on `accept`, `reject_seedoverflow` and `reject_rewritefailed` records. It masks the `src` and `peer` addresses on `disconnect`, `worker_exit` and `abort_short`, including aborts logged before a short connection reaches the backend. Each record can be redacted on its own, so a missing or rotated `accept` does not affect its ending. Ports, timestamps, log levels, request types, PROXY results, worker identities and ending details are preserved.
+
+Other records, including pre-connect rejects and `abort_init`, are copied byte for byte and may contain original addresses or names. When an access line contains a status selected for redaction, the script checks the record structure and log level before writing it. It stops before a line it cannot safely classify.
+
 ## Runtime records
 Startup and runtime diagnostics share the configured file with access records. `Starting mcrelay <full-version> on PID <pid>...` identifies the running build. `Binding on ...` and `Bind Successful.` track socket binding. The listener logs an INFO record when initial route warm-up completes and it begins accepting clients. When the warm-up deadline expires first, it accepts clients with a WARN and continues prewarming. A pause caused by local resolver capacity or memory pressure is WARN, and resumption is INFO.
 

@@ -72,6 +72,7 @@ if(BUILD_TESTING)
 		add_test(NAME packaging_purge COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/packaging_purge.py")
 		add_test(NAME version_log COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/version_log.py" $<TARGET_FILE:mcrelay${EXEC_SUFFIX}>)
 		add_test(NAME metrics_report COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/metrics_report.py")
+		add_test(NAME redact_accept_log COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/redact_accept_log.py")
 		add_test(NAME version_log_report COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/version_log.py"
 			$<TARGET_FILE:mcrelay${EXEC_SUFFIX}> "${CMAKE_CURRENT_SOURCE_DIR}/tools/metrics-report.py")
 	endif()

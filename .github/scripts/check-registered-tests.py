@@ -21,6 +21,7 @@ REQUIRED_TESTS = {
     "proxy_short_abort",
     "proxy_socket_errors",
     "proxy_v2",
+    "redact_accept_log",
     "session_logging",
     "version",
     "version_log",
