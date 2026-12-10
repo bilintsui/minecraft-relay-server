@@ -97,6 +97,52 @@ class RedactAcceptLogTests(unittest.TestCase):
         data = b"".join(records)
         self.assertEqual(self.run_tool(data).stdout, data)
 
+    def test_masks_accepted_source_in_earlier_and_later_records(self):
+        peer = b"peer: 198.51.100.88:41200, proxy: accepted_trusted, "
+        redacted_peer = b"peer: [REDACTED]:41200, proxy: accepted_trusted, "
+        abort = WARN + b"src: 192.0.2.14:51111, status: abort_init\n"
+        before = abort + WARN + b"src: 192.0.2.140:51111, status: abort_init\n"
+        before += WARN + b"peer: 192.0.2.14:50200, proxy: accepted_trusted, src: 198.51.100.88:49999, status: abort_init\n"
+        accept = INFO + peer + ROUTE + WORKER + ACCEPT
+        after = INFO + b"Connections from 192.0.2.14:57200 and 198.51.100.88 to 192.0.2.14.\n"
+        expected_before = before.replace(b"192.0.2.14:", b"[REDACTED]:")
+        expected_after = INFO + b"Connections from [REDACTED]:57200 and 198.51.100.88 to [REDACTED].\n"
+        data = gzip.compress(before) + gzip.compress(accept + after)
+        result = self.run_tool(data).stdout
+        self.assertEqual(result, expected_before + INFO + redacted_peer + REDACTED_ROUTE + WORKER + REDACTED_ACCEPT + expected_after)
+        self.assertEqual(self.run_tool(result).stdout, result)
+
+    def test_masks_ipv4_after_label_colon(self):
+        diagnostic = INFO + b"address:192.0.2.14, client-ip:192.0.2.14:51101, source:192.0.2.14: ready, other:192.0.2.140.\n"
+        expected = INFO + b"address:[REDACTED], client-ip:[REDACTED]:51101, source:[REDACTED]: ready, other:192.0.2.140.\n"
+        self.assertEqual(self.run_tool(diagnostic + INFO + ROUTE + ACCEPT).stdout, expected + INFO + REDACTED_ROUTE + REDACTED_ACCEPT)
+
+    def test_keeps_ipv6_tails_and_masks_complete_mapped_addresses(self):
+        preserved = INFO + b"2001:db8::192.0.2.14, abcd::192.0.2.14, address:2001:db8::192.0.2.14.\n"
+        mapped = INFO + b"::ffff:192.0.2.14, address:::ffff:192.0.2.14.\n"
+        expected = INFO + b"[REDACTED], address:[REDACTED].\n"
+        self.assertEqual(self.run_tool(preserved + mapped + INFO + ROUTE + ACCEPT).stdout, preserved + expected + INFO + REDACTED_ROUTE + REDACTED_ACCEPT)
+
+    def test_session_endings_alone_do_not_seed_address_redaction(self):
+        abort = WARN + b"src: 192.0.2.14:51111, status: abort_init\n"
+        ending = WARN + b"src: 192.0.2.14:51024, type: game" + WORKER + b", status: disconnect, reason: error\n"
+        expected = ending.replace(b"192.0.2.14", b"[REDACTED]")
+        self.assertEqual(self.run_tool(abort + ending).stdout, abort + expected)
+
+    def test_matches_mapped_ipv4_and_equivalent_ipv6_literals(self):
+        mapped = ROUTE.replace(b"192.0.2.14:51024", b"[::ffff:c000:20e]:51024")
+        ipv6 = ROUTE.replace(b"192.0.2.14:51024", b"[2001:0DB8:0:0:0:0:0:14]:51024").replace(b"type: game", b"type: motd")
+        warning = WARN + b"src: 192.0.2.14:51025, status: abort_init\n"
+        warning += WARN + b"src: [2001:db8::14]:51026, type: motd, vhost: play.example, dst: 2001:db8::14:443, status: reject_dstnoconnect\n"
+        distinct = b"Distinct 2001:db8::140, 2001:db8::14:443 and abcd:2001:db8::14 remain.\n"
+        diagnostic = INFO + b"Addresses ::FFFF:192.0.2.14 and 2001:db8::14. " + distinct
+        expected_warning = WARN + b"src: [REDACTED]:51025, status: abort_init\n"
+        expected_warning += WARN + b"src: [REDACTED]:51026, type: motd, vhost: play.example, dst: [REDACTED]:443, status: reject_dstnoconnect\n"
+        expected_diagnostic = INFO + b"Addresses [REDACTED] and [REDACTED]. " + distinct
+        accepted = INFO + mapped + ACCEPT + INFO + ipv6 + b", status: accept\n"
+        expected_accepts = INFO + REDACTED_ROUTE + REDACTED_ACCEPT + INFO + REDACTED_ROUTE.replace(b"type: game", b"type: motd") + b", status: accept\n"
+        self.assertEqual(self.run_tool(warning + diagnostic + accepted).stdout, expected_warning + expected_diagnostic + expected_accepts)
+
     def test_valid_warn_rejection_has_precedence_over_info_status_text(self):
         vhost, _, destination = ROUTE.partition(b", dst: ")
         status_text = b", dst: " + destination + ACCEPT
@@ -152,6 +198,13 @@ class RedactAcceptLogTests(unittest.TestCase):
                 result = self.run_tool(raw, expected=1)
                 self.assertEqual(result.stdout, b"")
                 self.assertIn(b"line 1:", result.stderr)
+
+    def test_later_parse_error_does_not_output_earlier_records(self):
+        earlier = WARN + b"src: 192.0.2.14:51024, status: abort_init\n"
+        ending = WARN + b"src: 192.0.2.14:51024, status: worker_exit, signal: SIGKILL\n"
+        result = self.run_tool(earlier + INFO + ROUTE + WORKER + ACCEPT + ending, expected=1)
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"line 3:", result.stderr)
 
     def test_refuses_accept_at_warn_level(self):
         result = self.run_tool(WARN + ROUTE + WORKER + ACCEPT, expected=1)

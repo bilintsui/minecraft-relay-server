@@ -5,8 +5,10 @@ import argparse
 from contextlib import ExitStack
 import gzip
 import io
+import ipaddress
 import re
 import sys
+import tempfile
 import zlib
 
 
@@ -40,6 +42,13 @@ REDACTED_SETUPS = {b"accept", b"reject_seedoverflow", b"reject_rewritefailed"}
 PORT = rb":[0-9]{1,5}"
 DESTINATION_PORT = re.compile(PORT + rb"$")
 SOURCE_ENDPOINT = re.compile(rb"(?:[^:\[\]]*|\[[^\]]*\])(" + PORT + rb")")
+# A logged dst endpoint can contain an unbracketed IPv6 address followed by a port.
+ADDRESS_TOKEN = re.compile(
+    rb"(?P<dst_field>, dst: )(?P<dst_address>\[[0-9a-fA-F:.]+\]|[0-9a-fA-F:.]+)(?P<dst_port>" + PORT + rb")(?=, )"
+    rb"|\[[0-9a-fA-F:.]+\]"
+    rb"|(?<![A-Za-z0-9_.:])(?:(?<!-)(?P<label>[A-Za-z_][A-Za-z0-9_.-]*:))?"
+    rb"(?:(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![A-Za-z0-9_]|\.[A-Za-z0-9_])"
+    rb"|(?=[0-9a-fA-F.]*:)[0-9a-fA-F:.]+(?![A-Za-z0-9_:]|\.[A-Za-z0-9_]))")
 MASK = b"[REDACTED]"
 
 
@@ -80,6 +89,43 @@ def redact_source(endpoint):
     return MASK + (match[1] if match else b"")
 
 
+def parse_address(text):
+    if text.startswith(b"[") and text.endswith(b"]"):
+        text = text[1:-1]
+    try:
+        address = ipaddress.ip_address(text.decode("ascii"))
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address):
+        return address.ipv4_mapped or address
+    return address
+
+
+def source_address(endpoint):
+    match = SOURCE_ENDPOINT.fullmatch(endpoint)
+    return parse_address(endpoint[:match.start(1)] if match else endpoint)
+
+
+def redact_accepted_addresses(line, accepted_addresses):
+    def replace_address(match):
+        original = match[0]
+        if match["dst_field"] is not None:
+            if parse_address(match["dst_address"]) in accepted_addresses:
+                return match["dst_field"] + MASK + match["dst_port"]
+            return original
+        text = original.rstrip(b".")
+        address = parse_address(text)
+        if address in accepted_addresses:
+            return MASK + original[len(text):]
+        label = match["label"]
+        # An apparent label can be the first hextet of a complete IPv6 address.
+        if address is None and label is not None and parse_address(text[len(label):]) in accepted_addresses:
+            return label + MASK + original[len(text):]
+        return original
+
+    return ADDRESS_TOKEN.sub(replace_address, line)
+
+
 def redact_status_setup(details, level):
     setup, separator, status = details.rpartition(b", status: ")
     if separator:
@@ -115,10 +161,10 @@ def redact_details(details, level):
         if (has_type != (status == b"disconnect") or re.fullmatch(WORKER_IDENTITY, terminal["identity"]) is None
                 or fields is None or not valid_ending_level(level, status, fields)):
             raise ValueError("unrecognized session ending")
-        return details
+        return status, details
     if level == b"WARN":
         if details == b", status: abort_short":
-            return details
+            return b"abort_short", details
         if LISTENER_REJECTION.fullmatch(details) or WORKER_REJECTION.fullmatch(details):
             return None
     kind = REQUEST_TYPE.match(details)
@@ -127,7 +173,7 @@ def redact_details(details, level):
     setup = details[kind.end():]
     if kind[1] == b"motd":
         redacted = redact_status_setup(setup, level)
-        return kind[0] + redacted if redacted is not None else None
+        return (b"accept", kind[0] + redacted) if redacted is not None else None
     if kind[1] == b"game" and level == b"WARN" and LOGIN_REJECTION.fullmatch(setup):
         return None
     fields = login_setup_fields(setup, level)
@@ -135,10 +181,10 @@ def redact_details(details, level):
         return None
     status, identity, port = fields
     vhost = b"" if status == b"reject_rewritefailed" else b", vhost: " + MASK
-    return kind[0] + vhost + b", dst: " + MASK + port + identity + b", status: " + status + b", username: " + MASK
+    return status, kind[0] + vhost + b", dst: " + MASK + port + identity + b", status: " + status + b", username: " + MASK
 
 
-def redact_record(raw):
+def redact_record(raw, accepted_addresses):
     line = raw.rstrip(b"\r\n")
     if REDACTED_STATUS.search(line) is None:
         return raw
@@ -155,9 +201,14 @@ def redact_record(raw):
         if level == b"WARN" and PROXY_REJECTION.fullmatch(line, prefix.end()):
             return raw
         raise ValueError("unrecognized access record")
-    details = redact_details(line[header.end():], level)
-    if details is None:
+    redacted = redact_details(line[header.end():], level)
+    if redacted is None:
         return raw
+    status, details = redacted
+    if status == b"accept":
+        address = source_address(header["src"])
+        if address is not None:
+            accepted_addresses.add(address)
     proxy = b"peer: " + redact_source(header["peer"]) + b", proxy: " + header["proxy"] + b", " if header["proxy"] else b""
     return prefix[0] + proxy + b"src: " + redact_source(header["src"]) + details + raw[len(line):]
 
@@ -193,8 +244,16 @@ def main(argv=None):
             source = inputs.enter_context(io.BufferedReader(PrefixReader(raw, prefix)))
             if prefix == b"\x1f\x8b":
                 source = inputs.enter_context(gzip.GzipFile(fileobj=source))
+            # Stage one copy so later accepts can also redact earlier records from files and stdin.
+            staged = inputs.enter_context(tempfile.TemporaryFile())
+            accepted_addresses = set()
             for number, raw in enumerate(source, 1):
-                sys.stdout.buffer.write(redact_record(raw))
+                staged.write(redact_record(raw, accepted_addresses))
+            staged.seek(0)
+            for number, line in enumerate(staged, 1):
+                if accepted_addresses:
+                    line = redact_accepted_addresses(line, accepted_addresses)
+                sys.stdout.buffer.write(line)
             sys.stdout.buffer.flush()
     except (OSError, EOFError, ValueError, zlib.error) as error:
         location = " at line {}".format(number) if number else ""
