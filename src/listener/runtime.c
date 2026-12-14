@@ -607,8 +607,8 @@ exit_code listener_run(conf *config, conf_cache *config_cache, const char *confi
 		exitcode = EXITCODE_INTERNAL;
 		goto cleanup;
 	}
-	net_addrp bindaddrp = net_ntop(listener.endpoint.address.family, &(listener.endpoint.address.addr), true);
-	LISTENER_LOG(&context, MKSYS_LEVEL_INFORMATION, "Binding on %s:%d...", (char *)&bindaddrp, listener.endpoint.port);
+	net_addrp bind_address = net_ntop(listener.endpoint.address.family, &listener.endpoint.address.addr);
+	LISTENER_LOG(&context, MKSYS_LEVEL_INFORMATION, "Binding on %s port %u", bind_address.text, listener.endpoint.port);
 	if (listener_socket_bind(&listener) == -1) {
 		LISTENER_LOG(&context, MKSYS_LEVEL_CRITICAL, "Bind Failed!");
 		exitcode = EXITCODE_BINDFAIL;

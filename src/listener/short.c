@@ -227,7 +227,6 @@ static listener_connection_progress listener_short_drive(listener_connection *co
 static void listener_short_log(const listener_connection *connection, bool connected) {
 	const connection_setup_short_plan *plan = &connection->short_plan;
 	const route_endpoint_snapshot *endpoint = &plan->snapshot.endpoint;
-	const char *destination = endpoint->target_name[0] == '\0' ? endpoint->configured_address : endpoint->target_name;
 	if (plan->result == CONNECTION_SETUP_EOLDCLIENT) {
 		connection_setup_log_access(&plan->snapshot, MKSYS_LEVEL_WARNING, &plan->inbound_address,
 			"type: motd, status: %s",
@@ -244,9 +243,11 @@ static void listener_short_log(const listener_connection *connection, bool conne
 			endpoint->vhost
 		);
 	} else if (plan->result == CONNECTION_SETUP_OK) {
+		char destination[CONNECTION_SETUP_DESTINATION_FIELDS_SIZE];
+		connection_setup_destination_fields(endpoint, destination);
 		connection_setup_log_access(&plan->snapshot, connected ? MKSYS_LEVEL_INFORMATION + 1 : MKSYS_LEVEL_WARNING, &plan->inbound_address,
-			"type: motd, vhost: %s, dst: %s:%d, status: %s",
-			endpoint->vhost, destination, endpoint->port, connected ? "accept" : "reject_dstnoconnect"
+			"type: motd, vhost: %s%s, status: %s",
+			endpoint->vhost, destination, connected ? "accept" : "reject_dstnoconnect"
 		);
 	}
 }

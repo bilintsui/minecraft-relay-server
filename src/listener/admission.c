@@ -71,19 +71,19 @@ static const char *listener_protocol_label(proxy_prefix prefix) {
 }
 
 static listener_connection_progress listener_protocol_mismatch(const char *log_filename, uint8_t log_level, const listener_connection *connection, const char *received, proxy_prefix expected) {
-	net_addrp peer = net_ntop(connection->peer_address.family, &connection->peer_address.addr, true);
+	net_addrp peer = net_ntop(connection->peer_address.family, &connection->peer_address.addr);
 	MKSYS_LOG(log_filename, log_level, MKSYS_LEVEL_WARNING,
-		"src: %s:%u, status: reject_invalid_protocol, received: %s, expected: %s",
-		peer.v6, connection->peer_port, received, listener_protocol_label(expected)
+		"src: %s, src_port: %u, src_family: %s, status: reject_invalid_protocol, received: %s, expected: %s",
+		peer.text, connection->peer_port, net_family_name(connection->peer_address.family), received, listener_protocol_label(expected)
 	);
 	return LISTENER_CONNECTION_CLOSED;
 }
 
 static listener_connection_progress listener_proxy_exception(const char *log_filename, uint8_t log_level, const net_addr *address, in_port_t port, const char *exception, int error) {
-	net_addrp peer = net_ntop(address->family, &address->addr, true);
+	net_addrp peer = net_ntop(address->family, &address->addr);
 	MKSYS_LOG(log_filename, log_level, MKSYS_LEVEL_WARNING,
-		"peer: %s:%u, status: reject_proxy_exception, exception: %s%s%s",
-		peer.v6, port, exception, error ? ", error: " : "", error ? strerror(error) : ""
+		"peer: %s, peer_port: %u, peer_family: %s, status: reject_proxy_exception, exception: %s%s%s",
+		peer.text, port, net_family_name(address->family), exception, error ? ", error: " : "", error ? strerror(error) : ""
 	);
 	return LISTENER_CONNECTION_CLOSED;
 }

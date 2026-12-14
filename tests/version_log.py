@@ -12,21 +12,23 @@ import tempfile
 import time
 
 
-def check(binary, interval, report_tool=None):
+def check(binary, interval, report_tool=None, *, address="127.0.0.1"):
     version = subprocess.check_output([binary, "version"], text=True, timeout=5).strip()
     with tempfile.TemporaryDirectory(prefix="mcrelay-version-log-") as directory:
         root = Path(directory)
         log = root / "access.log"
-        with socket.socket() as reservation:
-            reservation.bind(("127.0.0.1", 0))
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        with socket.socket(family) as reservation:
+            reservation.bind((address, 0))
             port = reservation.getsockname()[1]
         config = root / "config.json"
-        config.write_text(json.dumps({
+        settings = {
             "log": {"filename": str(log), "level": 2},
             "metrics": {"interval": interval},
-            "listen": {"address": "127.0.0.1", "port": port},
+            "listen": {"address": address, "port": port},
             "proxy": [{"vhost": "version.example", "address": "127.0.0.1", "port": 9}],
-        }))
+        }
+        config.write_text(json.dumps(settings))
         environment = dict(os.environ)
         environment.pop("NOTIFY_SOCKET", None)
         terminal = root / "stdout.log"
@@ -50,18 +52,35 @@ def check(binary, interval, report_tool=None):
                 if process.poll() is not None or time.monotonic() >= deadline:
                     raise AssertionError("unchanged-config reload did not finish")
                 time.sleep(0.01)
-            with socket.create_connection(("127.0.0.1", port), timeout=1):
+            with socket.create_connection((address, port), timeout=1):
                 pass
+            if not interval:
+                with socket.socket(family) as reservation:
+                    reservation.bind((address, 0))
+                    next_port = reservation.getsockname()[1]
+                settings["listen"]["port"] = next_port
+                config.write_text(json.dumps(settings))
+                process.send_signal(signal.SIGUSR1)
+                changed = "[INFO] Listening endpoint changed to {} port {}.".format(address, next_port)
+                deadline = time.monotonic() + 5
+                while not any(line.endswith(changed) for line in log.read_text().splitlines()):
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        raise AssertionError("listening endpoint change not logged")
+                    time.sleep(0.01)
+                with socket.create_connection((address, next_port), timeout=1):
+                    pass
             process.send_signal(signal.SIGTERM)
             assert process.wait(timeout=5) == 0
             lines = log.read_text().splitlines()
             banner = "[INFO] Starting mcrelay {} on PID {}...".format(version, process.pid)
+            bind_message = "[INFO] Binding on {} port {}".format(address, port)
             assert sum(line.endswith(banner) for line in lines) == 1, lines[:5]
             terminal_lines = terminal.read_text().splitlines()
             assert terminal_lines.count(banner) == 1, terminal_lines
-            assert terminal_lines.index(banner) < next(index for index, line in enumerate(terminal_lines) if line.startswith("[INFO] Binding on "))
+            assert terminal_lines.count(bind_message) == 1, terminal_lines
+            assert terminal_lines.index(banner) < terminal_lines.index(bind_message)
             startup = next(index for index, line in enumerate(lines) if line.endswith(banner))
-            binding = next(index for index, line in enumerate(lines) if "[INFO] Binding on " in line)
+            binding = next(index for index, line in enumerate(lines) if line.endswith(bind_message))
             bound = next(index for index, line in enumerate(lines) if line.endswith("[INFO] Bind Successful."))
             ready = next(index for index, line in enumerate(lines) if line.endswith("[INFO] Initial proxy route warm-up finished; accepting connections."))
             assert startup < binding < bound < ready
@@ -138,8 +157,11 @@ def check_silent_start(binary, report_tool):
 
 
 if __name__ == "__main__":
+    binary = str(Path(sys.argv[1]).resolve())
     tool = str(Path(sys.argv[2]).resolve()) if len(sys.argv) == 3 else None
     for metrics_interval in ((900,) if tool else (0, 900)):
-        check(str(Path(sys.argv[1]).resolve()), metrics_interval, tool)
+        check(binary, metrics_interval, tool)
     if tool:
-        check_silent_start(str(Path(sys.argv[1]).resolve()), tool)
+        check_silent_start(binary, tool)
+    else:
+        check(binary, 0, address="::1")

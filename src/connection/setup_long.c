@@ -273,11 +273,13 @@ static connection_setup_long_status connection_setup_long_handle_legacy_login(in
 		return CONNECTION_SETUP_LONG_REJECTED;
 	}
 	net_error connect_status = connection_setup_long_connect_outbound(socket_out, snapshot, observation);
+	char destination[CONNECTION_SETUP_DESTINATION_FIELDS_SIZE];
+	connection_setup_destination_fields(&snapshot->endpoint, destination);
 	mksys_level outmsg_level = connect_status == NET_OK ? MKSYS_LEVEL_INFORMATION : MKSYS_LEVEL_WARNING;
 	if (connect_status == NET_OK) {
 		connection_setup_log_access(snapshot, outmsg_level, request->source,
-			"type: game, vhost: %s, dst: %s:%d, %sstatus: accept, username: %s",
-			inbound_info.address, proxyinfo.address, proxyinfo.port, request->log_fields, inbound_info.username
+			"type: game, vhost: %s%s, %sstatus: accept, username: %s",
+			inbound_info.address, destination, request->log_fields, inbound_info.username
 		);
 		bool seed_done = snapshot->endpoint.pheader_version == PROXY_PREFIX_OTHER || connection_setup_long_seed_proxy_header(seed, seed_size, snapshot);
 		if (seed_done && proxyinfo.rewrite) {
@@ -295,8 +297,8 @@ static connection_setup_long_status connection_setup_long_handle_legacy_login(in
 		}
 		if (!seed_done) {
 			connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, request->source,
-				"type: game, vhost: %s, dst: %s:%d, %sstatus: reject_seedoverflow, username: %s",
-				inbound_info.address, proxyinfo.address, proxyinfo.port, request->log_fields, inbound_info.username
+				"type: game, vhost: %s%s, %sstatus: reject_seedoverflow, username: %s",
+				inbound_info.address, destination, request->log_fields, inbound_info.username
 			);
 			close(*socket_out);
 			*socket_out = -1;
@@ -307,14 +309,14 @@ static connection_setup_long_status connection_setup_long_handle_legacy_login(in
 	}
 	if (connect_status == NET_ENORECORD) {
 		connection_setup_log_access(snapshot, outmsg_level, request->source,
-			"type: game, vhost: %s, dst: %s:%d, %sstatus: reject_dstnoresolve, username: %s",
-			inbound_info.address, proxyinfo.address, proxyinfo.port, request->log_fields, inbound_info.username
+			"type: game, vhost: %s%s, %sstatus: reject_dstnoresolve, username: %s",
+			inbound_info.address, destination, request->log_fields, inbound_info.username
 		);
 		packlen_rewrited = make_kickreason_legacy(rewrited, sizeof(rewrited), "Proxy(Internal): Temporarily failed to resolve the address for the target server, please try again later.");
 	} else {
 		connection_setup_log_access(snapshot, outmsg_level, request->source,
-			"type: game, vhost: %s, dst: %s:%d, %sstatus: reject_dstnoconnect, username: %s",
-			inbound_info.address, proxyinfo.address, proxyinfo.port, request->log_fields, inbound_info.username
+			"type: game, vhost: %s%s, %sstatus: reject_dstnoconnect, username: %s",
+			inbound_info.address, destination, request->log_fields, inbound_info.username
 		);
 		packlen_rewrited = make_kickreason_legacy(rewrited, sizeof(rewrited), "Proxy(Internal): Failed to connect to the target server, please try again later.");
 	}
@@ -355,11 +357,13 @@ static connection_setup_long_status connection_setup_long_handle_modern_handshak
 		return CONNECTION_SETUP_LONG_REJECTED;
 	}
 	net_error connect_status = connection_setup_long_connect_outbound(socket_out, snapshot, observation);
+	char destination[CONNECTION_SETUP_DESTINATION_FIELDS_SIZE];
+	connection_setup_destination_fields(&snapshot->endpoint, destination);
 	mksys_level outmsg_level = connect_status == NET_OK ? MKSYS_LEVEL_INFORMATION : MKSYS_LEVEL_WARNING;
 	if (connect_status == NET_OK) {
 		connection_setup_log_access(snapshot, outmsg_level, request->source,
-			"type: %s, vhost: %s, dst: %s:%d, %sstatus: accept, username: %s",
-			typestr, (const char *)inbound_info.address, proxyinfo.address, proxyinfo.port, request->log_fields, (const char *)inbound_info.username
+			"type: %s, vhost: %s%s, %sstatus: accept, username: %s",
+			typestr, (const char *)inbound_info.address, destination, request->log_fields, (const char *)inbound_info.username
 		);
 		bool seed_done = snapshot->endpoint.pheader_version == PROXY_PREFIX_OTHER || connection_setup_long_seed_proxy_header(seed, seed_size, snapshot);
 		bool rewrite_failed = false;
@@ -387,13 +391,13 @@ static connection_setup_long_status connection_setup_long_handle_modern_handshak
 		if (!seed_done) {
 			if (rewrite_failed) {
 				connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, request->source,
-					"type: %s, dst: %s:%d, %sstatus: reject_rewritefailed, username: %s",
-					typestr, proxyinfo.address, proxyinfo.port, request->log_fields, (const char *)inbound_info.username
+					"type: %s%s, %sstatus: reject_rewritefailed, username: %s",
+					typestr, destination, request->log_fields, (const char *)inbound_info.username
 				);
 			} else {
 				connection_setup_log_access(snapshot, MKSYS_LEVEL_WARNING, request->source,
-					"type: %s, vhost: %s, dst: %s:%d, %sstatus: reject_seedoverflow, username: %s",
-					typestr, (const char *)inbound_info.address, proxyinfo.address, proxyinfo.port, request->log_fields, (const char *)inbound_info.username
+					"type: %s, vhost: %s%s, %sstatus: reject_seedoverflow, username: %s",
+					typestr, (const char *)inbound_info.address, destination, request->log_fields, (const char *)inbound_info.username
 				);
 			}
 			close(*socket_out);
@@ -407,14 +411,14 @@ static connection_setup_long_status connection_setup_long_handle_modern_handshak
 	}
 	if (connect_status == NET_ENORECORD) {
 		connection_setup_log_access(snapshot, outmsg_level, request->source,
-			"type: %s, vhost: %s, dst: %s:%d, %sstatus: reject_dstnoresolve, username: %s",
-			typestr, (const char *)inbound_info.address, proxyinfo.address, proxyinfo.port, request->log_fields, (const char *)inbound_info.username
+			"type: %s, vhost: %s%s, %sstatus: reject_dstnoresolve, username: %s",
+			typestr, (const char *)inbound_info.address, destination, request->log_fields, (const char *)inbound_info.username
 		);
 		packlen_rewrited = make_kickreason(rewrited, sizeof(rewrited), "Proxy(Internal): Temporarily failed to resolve the address for the target server, please try again later.");
 	} else {
 		connection_setup_log_access(snapshot, outmsg_level, request->source,
-			"type: %s, vhost: %s, dst: %s:%d, %sstatus: reject_dstnoconnect, username: %s",
-			typestr, (const char *)inbound_info.address, proxyinfo.address, proxyinfo.port, request->log_fields, (const char *)inbound_info.username
+			"type: %s, vhost: %s%s, %sstatus: reject_dstnoconnect, username: %s",
+			typestr, (const char *)inbound_info.address, destination, request->log_fields, (const char *)inbound_info.username
 		);
 		packlen_rewrited = make_kickreason(rewrited, sizeof(rewrited), "Proxy(Internal): Failed to connect to the target server, please try again later.");
 	}

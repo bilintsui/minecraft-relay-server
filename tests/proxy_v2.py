@@ -6,12 +6,12 @@ import socket
 import struct
 import sys
 
-from inbound_proxy import backend_socket, exchange, game_request, reject, relay, require_close, wait_for
+from inbound_proxy import backend_socket, endpoint_fields, exchange, game_request, reject, relay, require_close, wait_for
 
 
 SIGNATURE = b"\r\n\r\n\0\r\nQUIT\n"
 LISTEN = {"allow_proxy": True, "proxy_settings": {"version": 2}}
-EXCEPTION = "[WARN] peer: 127.0.0.1:{port}, status: reject_proxy_exception, exception: "
+EXCEPTION = "[WARN] " + endpoint_fields("peer", "127.0.0.1", "{port}") + ", status: reject_proxy_exception, exception: "
 
 
 def header(command, family, payload=b""):
@@ -28,7 +28,7 @@ def tcp(source, destination, sport, dport, tail=b""):
 def admission(binary):
     with relay(binary, LISTEN) as server:
         for data, received in [(b"\xfe", "minecraft"), (b"PROXY ", "proxy_v1"), (b"X", "unknown")]:
-            reject(server, [data], "[WARN] src: 127.0.0.1:{port}, status: reject_invalid_protocol, received: " + received + ", expected: proxy_v2")
+            reject(server, [data], "[WARN] " + endpoint_fields("src", "127.0.0.1", "{port}") + ", status: reject_invalid_protocol, received: " + received + ", expected: proxy_v2")
         for data in [header(0x11, 0), header(0x22, 0), header(0x21, 0x41), header(0x21, 0x11, bytes(11)), header(0x21, 0x21, bytes(35))]:
             reject(server, [data], EXCEPTION + "malformed_header")
         for data in [SIGNATURE[:6], header(0x20, 0xff, b"opaque")[:-1], tcp("192.0.2.1", "198.51.100.2", 1, 2)[:-1]]:
@@ -59,9 +59,10 @@ def forwarding(binary):
                         use_header = supplied and policy != "ignore"
                         exchange(client, backend, data, v1 if use_header else actual, 1)
                         outcome = {"trusted": "accepted_trusted" if supplied else "unknown", "ignore": "ignored_untrusted", "accept": "accepted_untrusted"}[policy]
-                        source = "198.51.100.23:0" if use_header else f"127.0.0.1:{port}"
-                        entries = [line for line in server.lines() if f"peer: 127.0.0.1:{port}," in line]
-                        assert len(entries) == 1 and f"proxy: {outcome}, src: {source}," in entries[0] and "status: accept" in entries[0], entries
+                        source = endpoint_fields("src", "198.51.100.23", 0) if use_header else endpoint_fields("src", "127.0.0.1", port)
+                        peer = endpoint_fields("peer", "127.0.0.1", port)
+                        entries = [line for line in server.lines() if f"{peer}," in line]
+                        assert len(entries) == 1 and f"proxy: {outcome}, {source}," in entries[0] and "status: accept" in entries[0], entries
 
 
 def header_timeout(binary):
@@ -70,7 +71,7 @@ def header_timeout(binary):
         partial.settimeout(20)
         partial.sendall(tcp("192.0.2.1", "198.51.100.2", 1, 2, b"\xe1\x00\x01Z")[:-1])
         require_close(partial)
-        entries = [line for line in server.lines() if f"127.0.0.1:{port}," in line]
+        entries = [line for line in server.lines() if f"{endpoint_fields('peer', '127.0.0.1', port)}," in line]
         assert len(entries) == 1 and entries[0].endswith(EXCEPTION.format(port=port) + "header_timeout"), entries
 
 

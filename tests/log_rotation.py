@@ -14,7 +14,7 @@ import subprocess
 import sys
 import tempfile
 
-from inbound_proxy import Relay, backend_socket, game_request, read_exact, relay, require_close, unused_port, wait_for
+from inbound_proxy import Relay, backend_socket, endpoint_fields, game_request, read_exact, relay, require_close, unused_port, wait_for
 
 
 def children(pid):
@@ -38,7 +38,7 @@ def access(server):
         port = sock.getsockname()[1]
         sock.sendall(b"PROXY ")
         require_close(sock)
-    return f"src: 127.0.0.1:{port}, status: reject_invalid_protocol, received: proxy_v1, expected: minecraft\n".encode()
+    return (endpoint_fields("src", "127.0.0.1", port) + ", status: reject_invalid_protocol, received: proxy_v1, expected: minecraft\n").encode()
 
 
 def reload_log(server, destination, confirmation):

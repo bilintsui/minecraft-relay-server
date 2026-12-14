@@ -129,6 +129,57 @@ class RedactAcceptLogTests(unittest.TestCase):
         expected = ending.replace(b"192.0.2.14", b"[REDACTED]")
         self.assertEqual(self.run_tool(abort + ending).stdout, abort + expected)
 
+    def test_masks_split_endpoints_and_keeps_ports_and_families(self):
+        proxy = b"peer: 2001:db8::1, peer_port: 41234, peer_family: ipv6, proxy: accepted_trusted, "
+        source = b"src: 192.0.2.14, src_port: 51024, src_family: ipv4, type: game"
+        target = b", dst: backend.example, dst_port: 64104, dst_ip: 2001:db8::20, dst_family: ipv6"
+        accepted = INFO + proxy + source + b", vhost: play.example" + target + WORKER + ACCEPT
+        details = b", status: disconnect, reason: error, errno: 1234\n"
+        ending = WARN + proxy + source + WORKER + details
+        before = WARN + b"src: 192.0.2.14:51025, status: abort_init\n"
+        expected_proxy = proxy.replace(b"2001:db8::1", b"[REDACTED]")
+        expected_source = source.replace(b"192.0.2.14", b"[REDACTED]")
+        expected_target = target.replace(b"backend.example", b"[REDACTED]").replace(b"2001:db8::20", b"[REDACTED]")
+        expected = (before.replace(b"192.0.2.14", b"[REDACTED]")
+                    + INFO + expected_proxy + expected_source + b", vhost: [REDACTED]" + expected_target + WORKER + REDACTED_ACCEPT
+                    + WARN + expected_proxy + expected_source + WORKER + details)
+        result = self.run_tool(gzip.compress(before + accepted) + gzip.compress(ending)).stdout
+        self.assertEqual(result, expected)
+        self.assertEqual(self.run_tool(result).stdout, expected)
+
+    def test_masks_dialed_ip_on_rejection_without_hiding_host_or_source(self):
+        setup = WARN + b"src: 192.0.2.30, src_port: 51024, src_family: ipv4, type: motd, vhost: play.example"
+        failure = b", status: reject_dstnoconnect\n"
+        hostname = b", dst: backend.example, dst_port: 64104, dst_ip: 2001:db8::20, dst_family: ipv6"
+        numeric = b", dst: 2001:db8::20, dst_port: 25565, dst_family: ipv6"
+        login = setup.replace(b"type: motd", b"type: game") + numeric + WORKER + failure.rstrip(b"\n") + b", username: Player\n"
+        raw = setup + hostname + failure + setup + numeric + failure + login
+        self.assertEqual(self.run_tool(raw).stdout, raw.replace(b"2001:db8::20", b"[REDACTED]"))
+
+    def test_split_destination_does_not_treat_ipv6_tail_as_port(self):
+        route = (INFO + b"src: 2001:db8::20, src_port: 51024, src_family: ipv6, type: motd, vhost: play.example, "
+                 b"dst: backend.example, dst_port: 25565, dst_ip: 2001:db8::30, dst_family: ipv6, status: accept\n")
+        reject = (WARN + b"src: 192.0.2.30, src_port: 51024, src_family: ipv4, type: game, vhost: play.example, "
+                  b"dst: 2001:db8::20:443, dst_port: 25565, status: reject_dstnoresolve, username: Player\n")
+        no_port = reject.replace(b", dst_port: 25565", b"")
+        self.assertTrue(self.run_tool(route + reject + no_port).stdout.endswith(reject + no_port))
+
+    def test_keeps_unresolved_records_with_unknown_destination_fields(self):
+        split = b"src: 192.0.2.30, src_port: 51024, src_family: ipv4"
+        for source, destination in ((b"src: 192.0.2.30:51024", b", dst: :0"), (split, b", dst: "), (split, b"")):
+            with self.subTest(source=source, destination=destination):
+                raw = WARN + source + b", type: game, vhost: play.example" + destination + WORKER
+                raw += b", status: reject_dstnoresolve, username: User, status: accept\n"
+                self.assertEqual(self.run_tool(raw).stdout, raw)
+
+    def test_requires_address_family_for_split_dialed_endpoints(self):
+        for status in (b"accept", b"reject_dstnoconnect", b"reject_seedoverflow", b"reject_rewritefailed"):
+            with self.subTest(status=status):
+                vhost = b"" if status == b"reject_rewritefailed" else b", vhost: play.example"
+                setup = b"src: 192.0.2.30, src_port: 51024, src_family: ipv4, type: game" + vhost
+                record = setup + b", dst: 192.0.2.20, dst_port: 25565" + WORKER + b", status: " + status + b", username: User\n"
+                self.assertEqual(self.run_tool((INFO if status == b"accept" else WARN) + record, expected=1).stdout, b"")
+
     def test_matches_mapped_ipv4_and_equivalent_ipv6_literals(self):
         mapped = ROUTE.replace(b"192.0.2.14:51024", b"[::ffff:c000:20e]:51024")
         ipv6 = ROUTE.replace(b"192.0.2.14:51024", b"[2001:0DB8:0:0:0:0:0:14]:51024").replace(b"type: game", b"type: motd")

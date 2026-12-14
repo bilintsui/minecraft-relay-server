@@ -16,7 +16,7 @@ import time
 from uuid import UUID
 
 from connection_metrics import workers
-from inbound_proxy import backend_socket, game_request, read_exact, relay, require_close, wait_for
+from inbound_proxy import backend_socket, endpoint_fields, game_request, read_exact, relay, require_close, wait_for
 
 
 ACCEPT = re.compile(r"(worker_pid: ([1-9][0-9]*), session: ([0-9a-f-]+)/([1-9][0-9]*)), status: accept, username: U$")
@@ -26,13 +26,13 @@ REPORT_TOOL = Path(__file__).resolve().parents[1] / "tools" / "metrics-report.py
 @contextmanager
 def game_session(server, backend, intent=2, proxy=b""):
     with server.connect() as client:
-        peer = f"127.0.0.1:{client.getsockname()[1]}"
+        endpoint = endpoint_fields("peer" if proxy else "src", "127.0.0.1", client.getsockname()[1])
         request = game_request(intent)
         client.sendall(proxy + request)
         with backend.accept()[0] as upstream:
             upstream.settimeout(4)
             assert read_exact(upstream, len(request)) == request
-            record = wait_for(lambda: next((line for line in server.lines() if f"{peer}," in line and ACCEPT.search(line)), None), "session accept")
+            record = wait_for(lambda: next((line for line in server.lines() if f"{endpoint}," in line and ACCEPT.search(line)), None), "session accept")
             identity, pid, instance, sequence = ACCEPT.search(record).groups()
             assert str(UUID(instance)) == instance and UUID(instance).version == 4, record
             assert int(pid) in workers(server), record
@@ -60,11 +60,15 @@ def closed_after_reload(binary):
     header = b"PROXY TCP4 192.0.2.10 192.0.2.20 51234 25565\r\n"
     with backend_socket() as backend, relay(binary, listen, backend.getsockname()[1], pheader=False) as server:
         with game_session(server, backend, intent=3, proxy=header) as (client, upstream, accept, identity, pid, instance, sequence):
-            prefix = f"peer: 127.0.0.1:{client.getsockname()[1]}, proxy: accepted_trusted, src: 192.0.2.10:51234, type: transfer, "
+            peer = endpoint_fields("peer", "127.0.0.1", client.getsockname()[1])
+            source = endpoint_fields("src", "192.0.2.10", 51234)
+            prefix = f"{peer}, proxy: accepted_trusted, {source}, type: transfer, "
+            assert f"dst: 127.0.0.1, dst_port: {backend.getsockname()[1]}, dst_family: ipv4, " in accept, accept
             assert prefix in accept and sequence == 1, accept
             previous = server.log
             destination = previous.with_name("reloaded.log")
             server.settings["log"]["filename"] = str(destination)
+            server.settings["proxy"][0]["address"] = "localhost"
             server.reload({"allow_proxy": False})
             archive = previous.with_suffix(".log.1")
             previous.rename(archive)
@@ -98,8 +102,9 @@ def closed_after_reload(binary):
             upstream.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             upstream.close()
             require_close(client)
-            record = terminal(server.lines, next_identity, "disconnect, reason: error, errno: ECONNRESET")
-            assert "[WARN] src: 127.0.0.1:" in record and ", type: game, " in record, record
+            ending = "disconnect, reason: error, errno: ECONNRESET"
+            record = terminal(server.lines, next_identity, ending)
+            assert "[WARN] src: 127.0.0.1," in record and ", type: game, " in record, record
         assert not any("] metrics schema=" in line for line in server.lines())
         analysis = subprocess.run([sys.executable, str(REPORT_TOOL), "--sessions", "--format", "json", str(archive), str(previous), str(destination)],
                                   capture_output=True, text=True, timeout=5)
@@ -110,6 +115,10 @@ def closed_after_reload(binary):
         observed = {row["session"]: (row["worker_pid"], row["type"], row["end_status"], row["end_reason"], row["errno"]) for row in report["sessions"]}
         assert observed == {f"{instance}/{sequence}": (pid, "transfer", "disconnect", "closed", None),
                             f"{next_instance}/{next_sequence}": (next_pid, "game", "disconnect", "error", "ECONNRESET")}, observed
+        paired = {row["session"]: row for row in report["sessions"]}
+        numeric, named = paired[f"{instance}/{sequence}"], paired[f"{next_instance}/{next_sequence}"]
+        assert (numeric["dst"], numeric["dst_ip"], numeric["dst_family"]) == ("127.0.0.1", "127.0.0.1", "ipv4"), numeric
+        assert (named["dst"], named["dst_ip"], named["dst_port"], named["dst_family"]) == ("localhost", "127.0.0.1", backend.getsockname()[1], "ipv4"), named
     return instance
 
 
@@ -118,11 +127,13 @@ def signal_exits(binary, previous_instance):
     with backend_socket() as backend, relay(binary, {}, backend.getsockname()[1], pheader=False) as server:
         with game_session(server, backend) as (client, _, _, identity, pid, instance, seq):
             assert instance != previous_instance and seq == 1
-            direct = f"[WARN] src: 127.0.0.1:{client.getsockname()[1]}, "
+            direct = "[WARN] " + endpoint_fields("src", "127.0.0.1", client.getsockname()[1]) + ", "
             server.reload({"allow_proxy": True})
             with game_session(server, backend, proxy=header) as (second, upstream, _, second_identity, second_pid, second_instance, second_seq):
                 assert second_instance == instance and second_seq == 2
-                proxied = f"[WARN] peer: 127.0.0.1:{second.getsockname()[1]}, proxy: accepted_trusted, src: 192.0.2.10:51234, "
+                peer = endpoint_fields("peer", "127.0.0.1", second.getsockname()[1])
+                source = endpoint_fields("src", "192.0.2.10", 51234)
+                proxied = f"[WARN] {peer}, proxy: accepted_trusted, {source}, "
                 os.kill(pid, signal.SIGTERM)
                 require_close(client)
                 assert direct + identity in terminal(server.lines, identity, "worker_exit, signal: SIGTERM")
@@ -134,5 +145,27 @@ def signal_exits(binary, previous_instance):
         assert not any("] metrics schema=" in line for line in server.lines())
 
 
+def unresolved_destinations(binary):
+    with relay(binary, {}, 25570, pheader=False) as server:
+        server.settings["proxy"][0]["address"] = "unavailable.example.."
+        server.settings["proxy"].extend((
+            {"vhost": "noip.example", "address": "service.example.."},
+            {"vhost": "null.example", "address": "", "port": 25570},
+        ))
+        server.reload({})
+        for host in ("game.example", "noip.example", "null.example"):
+            with server.connect() as client:
+                client.sendall(game_request(2).replace(b"game.example", host.encode("ascii")))
+                assert client.recv(1024), "missing resolution failure response"
+        report = json.loads(subprocess.check_output([sys.executable, str(REPORT_TOOL), "--sessions", "--format", "json", str(server.log)], timeout=5))
+        assert report["end_statuses"] == {"reject_dstnoresolve": 3}, report
+        observed = {row["vhost"]: (row["dst"], row["dst_port"], row["dst_ip"], row["dst_family"]) for row in report["sessions"]}
+        assert observed == {"game.example": ("unavailable.example..", 25570, None, None),
+                            "noip.example": ("service.example..", None, None, None),
+                            "null.example": (None, None, None, None)}, observed
+        assert all(", dst: , " not in line for line in server.lines())
+
+
 if __name__ == "__main__":
     signal_exits(sys.argv[1], closed_after_reload(sys.argv[1]))
+    unresolved_destinations(sys.argv[1])

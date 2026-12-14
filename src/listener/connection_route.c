@@ -177,6 +177,7 @@ listener_connection_progress listener_connection_route_progress(listener_connect
 		case ROUTE_WAITER_TIMEOUT:
 		case ROUTE_WAITER_UNAVAILABLE:
 		default:
+			(void)route_waiter_snapshot_take(connection->waiter, &connection->endpoint);
 			(void)listener_metrics_route_settle(metrics, &connection->route_metrics, listener_connection_route_metrics_outcome(connection->waiter_status),
 				LISTENER_METRICS_SELECTED_FAMILY_NONE, now
 			);

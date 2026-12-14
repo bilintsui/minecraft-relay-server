@@ -80,6 +80,7 @@ typedef struct {
 /* section: functions (exported) */
 /* Evaluation reports the cache-entry chain that determined a pending result. Overlays are event-scoped waiter-owned results and never modify the shared cache. */
 /* Returned snapshots own all data and contain no generation or cache pointers. */
+/* An unresolved route can still supply its destination name and port. */
 route_endpoint_select_status route_endpoint_evaluate(route_generation *generation, const char *vhost, const struct timespec *now, const p_proxy *inbound_proxy,
 	const route_endpoint_overlay *overlays, route_endpoint_requirements *requirements, route_endpoint_snapshot *result);
 

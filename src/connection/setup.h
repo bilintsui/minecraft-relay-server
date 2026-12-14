@@ -23,6 +23,8 @@
 #include "../route/endpoint.h"
 
 /* section: defines */
+#define CONNECTION_SETUP_DESTINATION_FIELDS_SIZE	(ROUTE_ENDPOINT_TEXT_SIZE + INET6_ADDRSTRLEN + 64U)
+
 /* logging macro */
 #define CONNECTION_SETUP_LOG(snapshot, lvl, ...)	MKSYS_LOG((snapshot)->log_filename, (snapshot)->log_level, lvl, __VA_ARGS__)
 
@@ -37,6 +39,7 @@ typedef enum {
 typedef struct {
 	connection_proxy_origin origin;
 	net_addrp peer;
+	sa_family_t peer_family;
 	in_port_t peer_port;
 } connection_proxy_provenance;
 typedef enum {
@@ -66,6 +69,8 @@ typedef enum {
 bool connection_setup_address_valid(const net_addr *address);
 bool connection_setup_bundle_valid(const net_addrbundle *address);
 const char *connection_setup_destination(const route_endpoint_snapshot *endpoint);
+/* Includes the leading field separator when a destination is available. */
+void connection_setup_destination_fields(const route_endpoint_snapshot *endpoint, char fields[CONNECTION_SETUP_DESTINATION_FIELDS_SIZE]);
 void connection_setup_log_access(const connection_setup_snapshot *snapshot, mksys_level level, const net_addrbundle *source, const char *format, ...) __attribute__((format(printf, 4, 5)));
 void connection_setup_log_record(const char *filename, uint8_t maxlevel, mksys_level level, const connection_proxy_provenance *proxy, const net_addrbundle *source, const char *details);
 void connection_setup_log_record_at(const char *filename, uint8_t maxlevel, mksys_level level, const connection_proxy_provenance *proxy, const net_addrbundle *source,

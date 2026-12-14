@@ -63,7 +63,7 @@ static bool log_escape_test_control_characters(void) {
 }
 
 static bool log_escape_test_long_access(void) {
-	static const char source[] = "src: 127.0.0.1:1234, ";
+	static const char source[] = "src: 127.0.0.1, src_port: 1234, src_family: ipv4, ";
 	char details[8192 - (sizeof(source) - 1)];
 	memset(details, 'a', sizeof(details) - 2);
 	details[sizeof(details) - 2] = '\n';
@@ -72,7 +72,7 @@ static bool log_escape_test_long_access(void) {
 	strcpy(snapshot.log_filename, "/tmp/mcrelay-long-access-XXXXXX");
 	int fd = mkstemp(snapshot.log_filename);
 	CHECK(fd >= 0 && close(fd) == 0, "cannot create access log");
-	net_addrbundle client = { .family = AF_INET, .address.v4 = "127.0.0.1", .port = 1234 };
+	net_addrbundle client = { .family = AF_INET, .address.text = "127.0.0.1", .port = 1234 };
 	connection_setup_log_access(&snapshot, MKSYS_LEVEL_INFORMATION, &client, "%s", details);
 	FILE *file = fopen(snapshot.log_filename, "r");
 	unlink(snapshot.log_filename);
@@ -98,7 +98,7 @@ static bool log_escape_test_message_line(void) {
 		return false;
 	}
 	close(fd);
-	mksysmsg(MKSYS_PREFIX_ON, filename, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, MKSYS_LINE_END, "Binding on %s:%d...", "127.0.0.1", 25565);
+	mksysmsg(MKSYS_PREFIX_ON, filename, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, MKSYS_LINE_END, "Binding on %s port %d", "127.0.0.1", 25565);
 	mksysmsg(MKSYS_PREFIX_ON, filename, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, MKSYS_LINE_END, "Bind Successful.");
 	mksysmsg(MKSYS_PREFIX_ON, filename, MKSYS_LEVEL_ALL, MKSYS_LEVEL_WARNING, MKSYS_LINE_END, "vhost: %s, status: reject", "evil\n[CRIT]");
 	mksysmsg(MKSYS_PREFIX_ON, filename, MKSYS_LEVEL_ALL, MKSYS_LEVEL_INFORMATION, MKSYS_PARAGRAPH_END, "For more information, see log file: %s", "/var/log");
@@ -114,7 +114,7 @@ static bool log_escape_test_message_line(void) {
 	for (size_t index = 0; index < content_size; index++) {
 		newline_count += content[index] == '\n' ? 1 : 0;
 	}
-	CHECK(strstr(content, "Binding on 127.0.0.1:25565...\n") != NULL, "format line terminator was not a single real newline");
+	CHECK(strstr(content, "Binding on 127.0.0.1 port 25565\n") != NULL, "format line terminator was not a single real newline");
 	CHECK(strstr(content, "Bind Successful.\n") != NULL && strstr(content, "Bind Successful.\n\n") == NULL, "message output produced a blank line in the log file");
 	CHECK(strstr(content, "vhost: evil\\n[CRIT], status: reject\n") != NULL, "untrusted newline was not escaped in message output");
 	CHECK(strstr(content, "For more information, see log file: /var/log\n") != NULL, "paragraph end did not produce a single file newline");

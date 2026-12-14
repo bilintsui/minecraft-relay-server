@@ -91,13 +91,13 @@ static bool protocol_proxy_field_space(const char **cursor, const char *end) {
 
 /* inet_ntop can use a dotted tail for IPv6. The v1 wire representation uses hexadecimal groups. */
 static net_addrp protocol_proxy_format_address(const net_addr *address) {
-	net_addrp text = net_ntop(address->family, &address->addr, false);
-	if (address->family == AF_INET6 && strchr(text.v6, '.') != NULL) {
+	net_addrp formatted = net_ntop(address->family, &address->addr);
+	if (address->family == AF_INET6 && strchr(formatted.text, '.') != NULL) {
 		const uint8_t *bytes = address->addr.v6;
 		const char *prefix = net_addr_is_v4mapped(address) ? "::ffff:" : "::";
-		snprintf(text.v6, sizeof(text.v6), "%s%x:%x", prefix, (bytes[12] << 8) | bytes[13], (bytes[14] << 8) | bytes[15]);
+		snprintf(formatted.text, sizeof(formatted.text), "%s%x:%x", prefix, (bytes[12] << 8) | bytes[13], (bytes[14] << 8) | bytes[15]);
 	}
-	return text;
+	return formatted;
 }
 
 static void protocol_proxy_normalize(p_proxy *pair) {
@@ -297,16 +297,7 @@ size_t protocol_proxy_write(void *dst, p_proxy src, proxy_prefix version) {
 	}
 	net_addrp srcaddrp = protocol_proxy_format_address(&src.srcaddr);
 	net_addrp dstaddrp = protocol_proxy_format_address(&src.dstaddr);
-	int result;
-	switch (src.family) {
-		case AF_INET:
-			result = snprintf(dst, PROTOPROXY_PACKETMAXLEN + 1, "PROXY TCP4 %s %s %hu %hu\r\n", (char *)&srcaddrp, (char *)&dstaddrp, src.srcport, src.dstport);
-			break;
-		case AF_INET6:
-			result = snprintf(dst, PROTOPROXY_PACKETMAXLEN + 1, "PROXY TCP6 %s %s %hu %hu\r\n", (char *)&srcaddrp, (char *)&dstaddrp, src.srcport, src.dstport);
-			break;
-		default:
-			return 0;
-	}
+	const char *transport = src.family == AF_INET ? "TCP4" : "TCP6";
+	int result = snprintf(dst, PROTOPROXY_PACKETMAXLEN + 1, "PROXY %s %s %s %hu %hu\r\n", transport, srcaddrp.text, dstaddrp.text, src.srcport, src.dstport);
 	return result > 0 ? (size_t)result : 0;
 }

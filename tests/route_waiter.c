@@ -700,7 +700,7 @@ cleanup:
 	return test_result;
 }
 
-static bool waiter_test_srv(const hosts_table *hosts) {
+static bool waiter_test_srv(const hosts_table *hosts, bool target_available) {
 	bool test_result = false;
 	waiter_fixture fixture;
 	const struct timespec accepted_at = { .tv_sec = 100 };
@@ -734,14 +734,16 @@ static bool waiter_test_srv(const hosts_table *hosts) {
 		&& waiter_completion_observe(&fixture, waiter, &ipv6_completion, &target_at), "transient target IPv6 negative completion was not observed");
 	dns_address_record ipv4_record;
 	resolver_supervisor_completion ipv4_completion;
-	CHECK(waiter_completion_address(target.ipv4_entry, RESOLVER_CACHE_PUBLISH_TRANSIENT, RESOLVER_IPC_LOOKUP_OK, &target_at, "192.0.2.72", &ipv4_record, &ipv4_completion)
+	resolver_ipc_lookup_status ipv4_status = target_available ? RESOLVER_IPC_LOOKUP_OK : RESOLVER_IPC_LOOKUP_NODATA;
+	CHECK(waiter_completion_address(target.ipv4_entry, RESOLVER_CACHE_PUBLISH_TRANSIENT, ipv4_status, &target_at, target_available ? "192.0.2.72" : NULL, &ipv4_record, &ipv4_completion)
 		&& waiter_completion_observe(&fixture, waiter, &ipv4_completion, &target_at)
-		&& route_waiter_progress(waiter, supervisor, &target_at) == ROUTE_WAITER_READY,
+		&& route_waiter_progress(waiter, supervisor, &target_at) == (target_available ? ROUTE_WAITER_READY : ROUTE_WAITER_UNAVAILABLE),
 		"transient SRV target address completions did not finish the waiter");
 	memset(&ipv4_record, 0, sizeof(ipv4_record));
 	route_endpoint_snapshot snapshot;
-	CHECK(route_waiter_snapshot_take(waiter, &snapshot) && waiter_address_equal(&snapshot.address, AF_INET, "192.0.2.72") && snapshot.port == 25572
-		&& strcmp(snapshot.target_name, "target.example") == 0, "SRV waiter snapshot lost its event-scoped owner or target payload");
+	CHECK(route_waiter_snapshot_take(waiter, &snapshot) && snapshot.port == 25572 && strcmp(snapshot.target_name, "target.example") == 0,
+		"SRV waiter snapshot lost its target or port");
+	CHECK(target_available ? waiter_address_equal(&snapshot.address, AF_INET, "192.0.2.72") : snapshot.address.family == AF_UNSPEC, "SRV waiter snapshot has the wrong dial address");
 	resolver_cache_view view;
 	CHECK(resolver_cache_entry_view(binding.srv_entry, &target_at, &view) && view.status == RESOLVER_CACHE_VIEW_EMPTY
 		&& resolver_cache_entry_view(target.ipv4_entry, &target_at, &view) && view.status == RESOLVER_CACHE_VIEW_EMPTY,
@@ -846,7 +848,7 @@ int main(void) {
 	CHECK(waiter_test_processing_delay(hosts), "route-waiter processing-delay tests failed");
 	CHECK(waiter_test_release_statuses(hosts), "route-waiter release-status tests failed");
 	CHECK(waiter_test_release_progress(hosts), "route-waiter release-progress tests failed");
-	CHECK(waiter_test_srv(hosts), "route-waiter SRV tests failed");
+	CHECK(waiter_test_srv(hosts, true) && waiter_test_srv(hosts, false), "route-waiter SRV tests failed");
 	test_result = EXIT_SUCCESS;
 
 cleanup:

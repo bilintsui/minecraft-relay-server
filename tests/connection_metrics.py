@@ -10,7 +10,7 @@ import socket
 import subprocess
 import sys
 
-from inbound_proxy import backend_socket, game_request, read_exact, relay, require_close, wait_for
+from inbound_proxy import backend_socket, endpoint_fields, game_request, read_exact, relay, require_close, wait_for
 
 
 def enable(server):
@@ -118,6 +118,9 @@ def failed_connect(binary, timeout):
                 assert client.recv(2048)
             wait_for(lambda: not workers(server), "failed worker reap")
             rows = finish(server)
+            destination = f"dst: 127.0.0.1, dst_port: {reserved.getsockname()[1]}, dst_family: ipv4"
+            failures = [line for line in server.lines() if "status: reject_dstnoconnect" in line]
+            assert len(failures) == 2 and all(destination in line and "dst_ip:" not in line for line in failures), failures
             rejected, = (line for line in server.lines() if "status: reject_dstnoconnect, username: U" in line)
             assert ", worker_pid: " in rejected and ", session: " in rejected
             assert not any("status: worker_exit" in line or "status: disconnect" in line for line in server.lines())
@@ -151,7 +154,7 @@ def interrupted(binary):
                 os.kill(worker, signal.SIGKILL)
                 wait_for(lambda: not workers(server), "killed worker reap")
         with server.connect() as client, server.connect() as short:
-            active_source = f"src: 127.0.0.1:{client.getsockname()[1]},"
+            active_source = endpoint_fields("src", "127.0.0.1", client.getsockname()[1]) + ","
             client.sendall(game_request(2))
             with backend.accept()[0] as long_backend:
                 assert read_exact(long_backend, len(game_request(2))) == game_request(2)

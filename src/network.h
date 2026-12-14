@@ -54,13 +54,12 @@ typedef struct {
 		uint8_t v6[16];
 	} addr;
 } net_addr;
-typedef union {
-	char v4[INET_ADDRSTRLEN];
-	char v6[INET6_ADDRSTRLEN + 2];
+typedef struct {
+	char text[INET6_ADDRSTRLEN];
 } net_addrp;
 typedef struct {
 	sa_family_t family;
-	net_addrp address, address_clean;
+	net_addrp address;
 	in_port_t port;
 } net_addrbundle;
 typedef enum {
@@ -91,7 +90,8 @@ net_addr net_addr_parse(const char *address);
 bool net_addr_unmap(net_addr *address);
 net_connect_status net_connect_nonblocking(const net_addr *address, in_port_t port, int *socket_fd);
 net_connect_status net_connect_nonblocking_complete(int socket_fd);
-net_addrp net_ntop(sa_family_t family, const void *src, bool v6addition);
+const char *net_family_name(sa_family_t family);
+net_addrp net_ntop(sa_family_t family, const void *src);
 /* Takes ownership of both sockets. NET_RELAY_ERROR leaves the error in errno after closing them. */
 net_relay_status net_relay(int socket_in, int socket_out, const void *pending_out, size_t pending_size, net_relay_bytes *bytes);
 void net_relay_bytes_add(uint64_t *total, size_t sent);

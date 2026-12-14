@@ -97,6 +97,11 @@ def require_close(sock):
         pass
 
 
+def endpoint_fields(name, address, port):
+    family = "ipv6" if ":" in address else "ipv4"
+    return f"{name}: {address}, {name}_port: {port}, {name}_family: {family}"
+
+
 def reject(server, chunks, expected, finish=False):
     with server.connect() as sock:
         port = sock.getsockname()[1]
@@ -105,18 +110,19 @@ def reject(server, chunks, expected, finish=False):
         if finish:
             sock.shutdown(socket.SHUT_WR)
         require_close(sock)
-    entries = [s for s in server.lines() if f"127.0.0.1:{port}," in s]
+    entries = [s for s in server.lines() if f"src_port: {port}," in s or f"peer_port: {port}," in s]
     assert len(entries) == 1 and entries[0].endswith(expected.format(port=port)), (expected, entries)
 
 
 def admission(binary):
     v2 = b"\r\n\r\n\0\r\nQUIT\n"
+    mismatch = "[WARN] " + endpoint_fields("src", "127.0.0.1", "{port}") + ", status: reject_invalid_protocol, received: "
     with relay(binary, {}) as direct:
         for payload, protocol in [(b"PROXY ", "proxy_v1"), (v2, "proxy_v2"), (b"\0", "unknown")]:
-            reject(direct, [payload], "[WARN] src: 127.0.0.1:{port}, status: reject_invalid_protocol, received: " + protocol + ", expected: minecraft")
+            reject(direct, [payload], mismatch + protocol + ", expected: minecraft")
     with relay(binary, {"allow_proxy": True}) as incoming:
         for payload, protocol in [(b"\xfe", "minecraft"), (v2, "proxy_v2"), (b"X", "unknown")]:
-            reject(incoming, [payload], "[WARN] src: 127.0.0.1:{port}, status: reject_invalid_protocol, received: " + protocol + ", expected: proxy_v1")
+            reject(incoming, [payload], mismatch + protocol + ", expected: proxy_v1")
 
         def fragmented_v2():
             yield v2[:4]
@@ -126,8 +132,8 @@ def admission(binary):
                 assert ping.recv(1) == b"\xff"
             yield v2[4:]
 
-        reject(incoming, fragmented_v2(), "[WARN] src: 127.0.0.1:{port}, status: reject_invalid_protocol, received: proxy_v2, expected: proxy_v1")
-        reason = "[WARN] peer: 127.0.0.1:{port}, status: reject_proxy_exception, exception: "
+        reject(incoming, fragmented_v2(), mismatch + "proxy_v2, expected: proxy_v1")
+        reason = "[WARN] " + endpoint_fields("peer", "127.0.0.1", "{port}") + ", status: reject_proxy_exception, exception: "
         reject(incoming, [b"PROXY TCP5\r\n"], reason + "malformed_header")
         reject(incoming, [b"PROXY UNKNOWN " + b"x" * 93], reason + "header_too_long")
         reject(incoming, [b"PROXY UNKNOWN\r"], reason + "header_eof", finish=True)
@@ -193,12 +199,14 @@ def forwarding(binary):
                         with server.connect() as client:
                             actual = f"PROXY TCP4 127.0.0.1 127.0.0.1 {client.getsockname()[1]} {server.port}\r\n".encode()
                             exchange(client, backend, received, expected or actual, intent, b"extra stream bytes")
-                            peer = f"127.0.0.1:{client.getsockname()[1]}"
-                            source = peer if expected is None else "[::ffff:198.51.100.23]:0" if received == mixed else "198.51.100.23:0"
+                            port = client.getsockname()[1]
+                            peer = endpoint_fields("peer", "127.0.0.1", port)
+                            source = endpoint_fields("src", "127.0.0.1", port) if expected is None else endpoint_fields(
+                                "src", "::ffff:198.51.100.23" if received == mixed else "198.51.100.23", 0)
                             result = "unknown" if not settings and received == unknown else outcome
                             kind = {1: "motd", 2: "game", 3: "transfer"}[intent]
-                            entries = [s for s in server.lines() if f"peer: {peer}," in s]
-                            prefix = f"[INFO] peer: {peer}, proxy: {result}, src: {source}, type: {kind},"
+                            entries = [s for s in server.lines() if f"{peer}," in s and "status: accept" in s]
+                            prefix = f"[INFO] {peer}, proxy: {result}, {source}, type: {kind},"
                             assert len(entries) == 1 and prefix in entries[0] and "status: accept" in entries[0], entries
 
 
@@ -208,30 +216,33 @@ def access_levels(binary):
         with incoming.connect() as client:
             port = client.getsockname()[1]
             exchange(client, backend, header, header, 1)
-            assert all(f"peer: 127.0.0.1:{port}," not in s for s in incoming.lines())
+            assert all(f"peer_port: {port}," not in s for s in incoming.lines())
         for intent in (1, 2):
             with incoming.connect() as client:
                 port = client.getsockname()[1]
                 client.sendall(header + game_request(intent).replace(b"game.example", b"none.example"))
                 assert client.recv(1)
-                records = [s for s in incoming.lines() if f"peer: 127.0.0.1:{port}," in s]
-                prefix = f"[WARN] peer: 127.0.0.1:{port}, proxy: accepted_trusted, src: 192.0.2.7:123, "
+                peer, source = endpoint_fields("peer", "127.0.0.1", port), endpoint_fields("src", "192.0.2.7", 123)
+                records = [s for s in incoming.lines() if f"{peer}," in s]
+                prefix = f"[WARN] {peer}, proxy: accepted_trusted, {source}, "
                 assert len(records) == 1 and prefix in records[0] and "reject_vhostinvalid" in records[0], records
 
 
 def access_aborts(binary):
     header = b"PROXY TCP6 2001:db8::7 2001:db8::8 123 456\r\n"
-    peer = "127.0.0.1:{port}"
+    peer = endpoint_fields("peer", "127.0.0.1", "{port}")
+    actual = endpoint_fields("src", "127.0.0.1", "{port}")
+    declared = endpoint_fields("src", "2001:db8::7", 123)
     with relay(binary, {}) as direct:
-        reject(direct, [], f"[WARN] src: {peer}, status: abort_init", finish=True)
+        reject(direct, [], f"[WARN] {actual}, status: abort_init", finish=True)
     for settings, cases in [
-        ({}, [(header, "accepted_trusted", "[2001:db8::7]:123"), (b"PROXY UNKNOWN\r\n", "unknown", peer)]),
-        ({"trusted_sources": [], "untrusted_policy": "accept"}, [(header, "accepted_untrusted", "[2001:db8::7]:123")]),
-        ({"trusted_sources": [], "untrusted_policy": "ignore"}, [(header, "ignored_untrusted", peer)]),
+        ({}, [(header, "accepted_trusted", declared), (b"PROXY UNKNOWN\r\n", "unknown", actual)]),
+        ({"trusted_sources": [], "untrusted_policy": "accept"}, [(header, "accepted_untrusted", declared)]),
+        ({"trusted_sources": [], "untrusted_policy": "ignore"}, [(header, "ignored_untrusted", actual)]),
     ]:
         with relay(binary, {"allow_proxy": True, "proxy_settings": settings}) as server:
             for wire, outcome, source in cases:
-                reject(server, [wire], f"[WARN] peer: {peer}, proxy: {outcome}, src: {source}, status: abort_init", finish=True)
+                reject(server, [wire], f"[WARN] {peer}, proxy: {outcome}, {source}, status: abort_init", finish=True)
 
 
 def forwarding_without_header(binary):
@@ -256,10 +267,11 @@ def reload_and_errors(binary):
             held.sendall(b"PRO")
             wait_for(lambda: len(list(fd_dir.iterdir())) >= baseline + 2, "old connection acceptance")
             server.reload({"allow_proxy": False, "proxy_settings": {"trusted_sources": []}})
-            reject(server, [b"PROXY "], "[WARN] src: 127.0.0.1:{port}, status: reject_invalid_protocol, received: proxy_v1, expected: minecraft")
+            reject(server, [b"PROXY "], "[WARN] " + endpoint_fields("src", "127.0.0.1", "{port}")
+                   + ", status: reject_invalid_protocol, received: proxy_v1, expected: minecraft")
             exchange(held, backend, header[3:], header, 2)
         server.reload({"allow_proxy": True})
-        reject(server, [], "[WARN] peer: 127.0.0.1:{port}, status: reject_proxy_exception, exception: untrusted_source")
+        reject(server, [], "[WARN] " + endpoint_fields("peer", "127.0.0.1", "{port}") + ", status: reject_proxy_exception, exception: untrusted_source")
         active_log = server.settings["log"]
         candidate_log = server.log.with_name("candidate.log")
         server.settings["log"] = {"filename": str(candidate_log), "level": 0}
@@ -272,7 +284,7 @@ def reload_and_errors(binary):
             server.reload({"proxy_settings": settings}, error=(f"listen.proxy_settings.{field}", reason))
         assert not candidate_log.exists(), "rejected configuration opened its log"
         server.settings["log"] = active_log
-        reject(server, [], "[WARN] peer: 127.0.0.1:{port}, status: reject_proxy_exception, exception: untrusted_source")
+        reject(server, [], "[WARN] " + endpoint_fields("peer", "127.0.0.1", "{port}") + ", status: reject_proxy_exception, exception: untrusted_source")
         server.reload({"allow_proxy": False, "proxy_settings": {}})
         with server.connect() as direct:
             actual = f"PROXY TCP4 127.0.0.1 127.0.0.1 {direct.getsockname()[1]} {server.port}\r\n".encode()
@@ -288,20 +300,21 @@ def reload_and_errors(binary):
             port = reset.getsockname()[1]
             reset.sendall(b"PROXY ")
             reset.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-        match = f"peer: 127.0.0.1:{port}, status: reject_proxy_exception, exception: read_error, error: "
+        match = endpoint_fields("peer", "127.0.0.1", port) + ", status: reject_proxy_exception, exception: read_error, error: "
         wait_for(lambda: any(match in line for line in server.lines()), "header read error with saved errno")
         with server.connect() as partial:
             port = partial.getsockname()[1]
             partial.sendall(b"PROXY UNKNOWN\r")
             partial.settimeout(20)
             require_close(partial)
-        match = f"peer: 127.0.0.1:{port}, status: reject_proxy_exception, exception: header_timeout"
+        match = endpoint_fields("peer", "127.0.0.1", port) + ", status: reject_proxy_exception, exception: header_timeout"
         assert sum(line.endswith(match) for line in server.lines()) == 1
 
 
 def socket_errors(binary):
     declared = b"PROXY TCP4 192.0.2.10 192.0.2.11 123 456\r\n"
-    reason = "[WARN] peer: 127.0.0.1:{port}, status: reject_proxy_exception, exception: socket_endpoints_unavailable, error: " + os.strerror(errno.ENOTCONN)
+    reason = ("[WARN] " + endpoint_fields("peer", "127.0.0.1", "{port}")
+              + ", status: reject_proxy_exception, exception: socket_endpoints_unavailable, error: " + os.strerror(errno.ENOTCONN))
     with backend_socket() as backend, relay(binary, {"allow_proxy": True}, backend.getsockname()[1]) as server:
         reject(server, [b"PROXY UNKNOWN\r\n"], reason)
         # A declared pair requires no socket lookup.
@@ -313,7 +326,8 @@ def socket_errors(binary):
 
 def short_abort(binary):
     header = b"PROXY TCP4 192.0.2.7 192.0.2.8 123 456\r\n"
-    expected = "[WARN] peer: 127.0.0.1:{port}, proxy: accepted_trusted, src: 192.0.2.7:123, status: abort_short"
+    expected = ("[WARN] " + endpoint_fields("peer", "127.0.0.1", "{port}") + ", proxy: accepted_trusted, "
+                + endpoint_fields("src", "192.0.2.7", 123) + ", status: abort_short")
     with relay(binary, {"allow_proxy": True}) as server:
         reject(server, [header + game_request(1)], expected)
         # Zero-TTL answers from the test resolver make the next route complete asynchronously.
@@ -341,8 +355,7 @@ def trusted_networks(binary):
                         continue
                     port = client.getsockname()[1]
                     require_close(client)
-                address = f"[{peer}]" if ":" in peer else peer
-                expected = f"[WARN] peer: {address}:{port}, status: reject_proxy_exception, exception: untrusted_source"
+                expected = f"[WARN] {endpoint_fields('peer', peer, port)}, status: reject_proxy_exception, exception: untrusted_source"
                 assert any(line.endswith(expected) for line in server.lines()), expected
 
 

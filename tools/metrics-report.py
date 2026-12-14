@@ -9,6 +9,7 @@ from datetime import datetime
 import csv
 import gzip
 import io
+import ipaddress
 import json
 from pathlib import Path
 import re
@@ -113,22 +114,26 @@ DECIMAL = re.compile(r"^[0-9]{1,20}$")
 INSTANCE = re.compile(r"^([0-9]{1,20})-([0-9]{1,20})-([0-9]{1,20})$")
 STARTUP = re.compile(r"^Starting mcrelay (v[!-~]+) on PID ([0-9]+)\.\.\.$")
 REASONS = {"startup", "periodic", "reconfigure", "disable", "shutdown"}
-# Endpoint text is omitted from reports and can be redacted. Stop at the next comma-space field separator.
+# Client endpoint text can be redacted. The report retains its address family.
 ACCESS_ENDPOINT = rb"[^,]*(?:,(?! )[^,]*)*"
 ACCESS_SOURCE = re.compile(
-    rb"(?:peer: " + ACCESS_ENDPOINT + rb", proxy: (?:accepted_trusted|accepted_untrusted|ignored_untrusted|unknown), )?"
-    rb"src: " + ACCESS_ENDPOINT + rb"(?=, )")
+    rb"(?:peer: " + ACCESS_ENDPOINT + rb"(?:, peer_port: [0-9]{1,5}, peer_family: (?P<peer_family>ipv[46]))?, "
+    rb"proxy: (?:accepted_trusted|accepted_untrusted|ignored_untrusted|unknown), )?"
+    rb"src: " + ACCESS_ENDPOINT + rb"(?:, src_port: [0-9]{1,5}, src_family: (?P<src_family>ipv[46]))?(?=, )")
 WORKER_ACCESS_PREFIX = (b", type: game, ", b", type: transfer, ", b", worker_pid: ")
 WORKER_BOUNDARY = re.compile(r", worker_pid: ([^,]*(?:, session: [^,]*)?), status: ([^, ]+)(?=, |$)")
 WORKER_IDENTITY = re.compile(r"([0-9]{1,10})(?:, session: (" + r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/([1-9][0-9]{0,19})))?")
 WORKER_TYPE = r", type: (?P<type>game|transfer)"
 WORKER_VHOST = r", vhost: (?P<vhost>.*)"
-WORKER_DST = r", dst: .*:[0-9]{1,5}"
+WORKER_DST = re.compile(
+    r"(?P<dst>[^,]*(?:,(?! )[^,]*)*)(?:, dst_port: (?P<dst_port>[0-9]{1,5})(?:, dst_ip: (?P<dst_ip>[^,]*(?:,(?! )[^,]*)*))?"
+    r"(?:, dst_family: (?P<dst_family>ipv[46]))?)?")
+LEGACY_DST = re.compile(r"(?P<dst>.*):(?P<dst_port>[0-9]{1,5})")
 WORKER_ROUTE_STATUSES = ("accept", "reject_dstnoresolve", "reject_dstnoconnect", "reject_seedoverflow")
 WORKER_LOG_FIELDS = {
     **{status: (WORKER_TYPE + WORKER_VHOST, r", username: .*") for status in WORKER_ROUTE_STATUSES},
     "reject_vhostinvalid": (WORKER_TYPE + WORKER_VHOST, r", username: .*"),
-    "reject_rewritefailed": (WORKER_TYPE + WORKER_DST, r", username: .*"),
+    "reject_rewritefailed": (WORKER_TYPE, r", username: .*"),
     **{status: (r", type: (?P<type>game)", "") for status in ("reject_gamerelay_oldclient", "reject_gamerelay_12w17a", "reject_gamerelay_13w41*")},
     "reject_unidentproto": ("", ""),
     "disconnect": (WORKER_TYPE, r", reason: (?P<reason>closed|idle|error)(?:, errno: (?P<errno>E[A-Z0-9_]+|[1-9][0-9]{0,9}))?"),
@@ -598,10 +603,45 @@ class Session:
     conflicting: bool = False
 
 
-def session_setup_fields(setup, status):
-    if status in WORKER_ROUTE_STATUSES:
-        setup, has_dst, destination = setup.rpartition(", dst: ")
-        if not has_dst or not re.search(r":[0-9]{1,5}$", destination):
+def session_destination_fields(destination, status, split):
+    unresolved = status == "reject_dstnoresolve"
+    if unresolved and destination == ("" if split else ":0"):
+        return {}
+    match = (WORKER_DST if split else LEGACY_DST).fullmatch(destination)
+    if match is None or not match["dst"]:
+        return None
+    # The older report did not export the historical combined endpoint.
+    if not split:
+        return {}
+    port = match["dst_port"]
+    if ((not unresolved and (port is None or match["dst_family"] is None)) or (port is not None and int(port) > 65535)
+            or (match["dst_ip"] is not None and match["dst_family"] is None)):
+        return None
+    fields = match.groupdict()
+    fields["dst_port"] = int(port) if port is not None else None
+    if not unresolved and fields["dst_ip"] is None:
+        literal = fields["dst"]
+        if literal.startswith("[") and literal.endswith("]"):
+            literal = literal[1:-1]
+        try:
+            ipaddress.ip_address(literal)
+        except ValueError:
+            pass
+        else:
+            fields["dst_ip"] = literal
+    return fields
+
+
+def session_setup_fields(setup, status, split):
+    destination_fields = {}
+    if status in WORKER_ROUTE_STATUSES or status == "reject_rewritefailed":
+        route, has_dst, destination = setup.rpartition(", dst: ")
+        if has_dst:
+            destination_fields = session_destination_fields(destination, status, split)
+            if destination_fields is None:
+                return None
+            setup = route
+        elif not (split and status == "reject_dstnoresolve"):
             return None
     match = re.fullmatch(WORKER_LOG_FIELDS[status][0], setup)
     if match is None:
@@ -610,16 +650,17 @@ def session_setup_fields(setup, status):
     if status in WORKER_ROUTE_STATUSES and ", dst: " in fields["vhost"]:
         # Route values are escaped for display, but commas do not delimit them unambiguously.
         fields["vhost"] = None
+    fields.update(destination_fields)
     return fields
 
 
-def parse_worker_record(setup, identity, status, suffix):
+def parse_worker_record(setup, identity, status, suffix, split):
     match = WORKER_IDENTITY.fullmatch(identity)
     if match is None or not 0 < int(match[1]) < (1 << 31) or (match[3] and int(match[3]) > MAX_U64):
         raise ValueError("invalid_worker_identity")
     if status not in WORKER_LOG_FIELDS:
         raise ValueError("invalid_session_status")
-    fields = session_setup_fields(setup, status)
+    fields = session_setup_fields(setup, status, split)
     end = re.fullmatch(WORKER_LOG_FIELDS[status][1], suffix)
     if fields is None or end is None:
         raise ValueError("invalid_session_fields")
@@ -633,14 +674,14 @@ def parse_worker_record(setup, identity, status, suffix):
     return int(match[1]), match[2], status, fields
 
 
-def parse_session(details):
+def parse_session(details, split):
     record = error = None
     boundary = len(details)
     # Field values can contain the text of a delimiter. Match the adjacent worker
     # and status fields and require the setup and ending fields to fit that status.
     for match in WORKER_BOUNDARY.finditer(details):
         try:
-            candidate = parse_worker_record(details[:match.start()], match[1], match[2], details[match.end():])
+            candidate = parse_worker_record(details[:match.start()], match[1], match[2], details[match.end():], split)
         except ValueError as invalid:
             if error is None:
                 error = str(invalid)
@@ -652,7 +693,7 @@ def parse_session(details):
     # In an earlier log format, the remaining text after the username label is
     # also client data. A candidate within it cannot establish a worker identity.
     for match in LEGACY_LOGIN_BOUNDARY.finditer(details, 0, boundary):
-        if session_setup_fields(details[:match.start()], match[1]) is not None:
+        if session_setup_fields(details[:match.start()], match[1], split) is not None:
             if record is not None:
                 raise ValueError("ambiguous_session_record")
             return None
@@ -689,7 +730,7 @@ class SessionReport(Diagnostics):
             self.issue("invalid_physical_record", location)
             return
         try:
-            record = parse_session(prefix[3][source.end():].decode("ascii"))
+            record = parse_session(prefix[3][source.end():].decode("ascii"), source["src_family"] is not None)
         except ValueError as error:
             ambiguous = str(error) == "ambiguous_session_record"
             if ambiguous:
@@ -705,6 +746,9 @@ class SessionReport(Diagnostics):
             self.issue("invalid_prefix_or_encoding", location)
             return
         pid, session_id, status, fields = record
+        for key, value in source.groupdict().items():
+            if value is not None:
+                fields[key] = value.decode("ascii")
         if not valid_session_level(prefix[2], status, fields):
             self.issue("invalid_session_level", location)
             return
@@ -750,11 +794,15 @@ class SessionReport(Diagnostics):
         if vhost is None and terminal:
             vhost = terminal.fields.get("vhost")
         exit_fields = worker_exit.fields if worker_exit else {}
+        end_fields = terminal.fields if terminal else {}
+        accepted_fields = accepted.fields if accepted else {}
+        connection_fields = {**end_fields, **accepted_fields}
         return {"session": session_id, "worker_pid": session.pid, "type": session.kind, "vhost": vhost, "coverage": coverage,
                 "accept_time": accepted.time if accepted else None, "end_time": terminal.time if terminal else None, "duration_seconds": duration,
                 "end_status": terminal.status if terminal else None, "end_reason": terminal.fields.get("reason") if terminal else None,
                 "errno": terminal.fields.get("errno") if terminal else None, "worker_exit_time": worker_exit.time if worker_exit else None,
-                "worker_signal": exit_fields.get("signal"), "worker_exit_code": exit_fields.get("exit_code"), "worker_exit_reason": exit_fields.get("reason")}
+                "worker_signal": exit_fields.get("signal"), "worker_exit_code": exit_fields.get("exit_code"), "worker_exit_reason": exit_fields.get("reason"),
+                **{key: connection_fields.get(key) for key in ("src_family", "peer_family", "dst", "dst_port", "dst_ip", "dst_family")}}
 
     def result(self):
         rows = [self.session_row(session_id, session) for session_id, session in self.sessions.items() if not session.conflicting]
@@ -879,10 +927,8 @@ def compact_rows(report):
 
 def session_csv_rows(result):
     for row in result["sessions"]:
-        vhost = row["vhost"]
-        if vhost is not None and vhost.lstrip().startswith(("=", "+", "-", "@")):
-            row = dict(row, vhost="'" + vhost)
-        yield row
+        escaped = {key: "'" + row[key] for key in ("vhost", "dst", "dst_ip") if row[key] is not None and row[key].lstrip().startswith(("=", "+", "-", "@"))}
+        yield {**row, **escaped}
 
 
 def print_session_summary(result):

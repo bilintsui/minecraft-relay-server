@@ -72,7 +72,7 @@ route_waiter_destroy_status route_waiter_destroy(route_waiter *waiter, resolver_
 /* Dispose a waiter after its supervisor has gone away, releasing only local ownership. */
 void route_waiter_dispose(route_waiter *waiter);
 route_waiter_status route_waiter_progress(route_waiter *waiter, resolver_supervisor *supervisor, const struct timespec *now);
-/* A successful take transfers a fully self-contained value snapshot and may occur only once. */
+/* A completed waiter can transfer its snapshot once, including known destination fields on resolution failure. */
 bool route_waiter_snapshot_take(route_waiter *waiter, route_endpoint_snapshot *result);
 
 #endif

@@ -76,12 +76,12 @@ static listener_socket_replace_status listener_reload_endpoint_activate(listener
 	if (listener_endpoint_equal(&listener->endpoint, candidate)) {
 		return LISTENER_SOCKET_REPLACE_OK;
 	}
-	net_addrp candidate_address = net_ntop(candidate->address.family, &(candidate->address.addr), true);
+	net_addrp candidate_address = net_ntop(candidate->address.family, &candidate->address.addr);
 	listener_socket_replace_status replace_status = listener_socket_replace(listener, candidate, events);
 	if (replace_status == LISTENER_SOCKET_REPLACE_CANDIDATE_ERROR) {
 		MKSYS_LOG(log_filename, log_level, MKSYS_LEVEL_WARNING,
-			"Cannot activate candidate listening endpoint %s:%d, will keep your old configurations.",
-			(char *)&candidate_address, candidate->port
+			"Cannot activate candidate listening endpoint %s port %u, will keep your old configurations.",
+			candidate_address.text, candidate->port
 		);
 		return replace_status;
 	}
@@ -94,14 +94,14 @@ static listener_socket_replace_status listener_reload_endpoint_activate(listener
 	}
 	if (replace_status == LISTENER_SOCKET_REPLACE_ROLLBACK_ERROR) {
 		MKSYS_LOG(log_filename, log_level, MKSYS_LEVEL_CRITICAL,
-			"Cannot activate candidate listening endpoint %s:%d or restore the active listening socket.",
-			(char *)&candidate_address, candidate->port
+			"Cannot activate candidate listening endpoint %s port %u or restore the active listening socket.",
+			candidate_address.text, candidate->port
 		);
 		return replace_status;
 	}
 	MKSYS_LOG(log_filename, log_level, MKSYS_LEVEL_INFORMATION,
-		"Listening endpoint changed to %s:%d.",
-		(char *)&candidate_address, candidate->port
+		"Listening endpoint changed to %s port %u.",
+		candidate_address.text, candidate->port
 	);
 	return replace_status;
 }

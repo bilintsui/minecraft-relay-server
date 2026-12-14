@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from inbound_proxy import backend_socket, exchange, relay, unused_port, wait_for
+from inbound_proxy import backend_socket, endpoint_fields, exchange, relay, unused_port, wait_for
 from proxy_v2 import tcp
 
 
@@ -60,20 +60,20 @@ def check(port, backend, first, second, proxy_frontend, backend_version):
         listeners = ((first, proxy_frontend, len(first.lines())), (second, True, len(second.lines())))
         with socket.create_connection(("127.0.0.1", port), timeout=4) as client:
             original = client.getsockname()[1]
-            source = f"127.0.0.1:{original}"
+            source = endpoint_fields("src", "127.0.0.1", original)
             if backend_version == 2:
                 expected = tcp("127.0.0.1", "127.0.0.1", original, port)
             else:
                 expected = f"PROXY TCP4 127.0.0.1 127.0.0.1 {original} {port}\r\n".encode()
             exchange(client, backend, b"", expected, intent, bytes(range(256)) * 40)
             for server, proxied, start in listeners:
-                entries = [s for s in server.lines()[start:] if f"src: {source}," in s and "status: accept" in s]
+                entries = [s for s in server.lines()[start:] if f"{source}," in s and "status: accept" in s]
                 assert len(entries) == 1 and "vhost: game.example," in entries[0], entries
                 if proxied:
-                    prefix = entries[0].split("[INFO] ", 1)[1].split(f", proxy: accepted_trusted, src: {source},", 1)
-                    assert len(prefix) == 2 and prefix[0].startswith("peer: 127.0.0.1:") and prefix[0] != f"peer: {source}", entries
+                    prefix = entries[0].split("[INFO] ", 1)[1].split(f", proxy: accepted_trusted, {source},", 1)
+                    assert len(prefix) == 2 and prefix[0].startswith("peer: 127.0.0.1, peer_port:") and prefix[0] != endpoint_fields("peer", "127.0.0.1", original), entries
                 else:
-                    assert f"[INFO] src: {source}," in entries[0], entries
+                    assert f"[INFO] {source}," in entries[0], entries
 
 
 def main():

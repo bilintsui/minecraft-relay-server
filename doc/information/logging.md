@@ -23,7 +23,7 @@ An access record occupies one LF-terminated line. The prefix is `[YYYY-MM-DD HH:
 Ordinary access and diagnostic message bodies are limited to 8191 bytes before escaping. Formatting truncates longer bodies first, then escapes the retained bytes to visible ASCII. Line feed, carriage return, tab, and backslash become `\n`, `\r`, `\t`, and `\\`. Other bytes outside printable ASCII are written as `\xhh`. Formatting keeps escape sequences intact and adds the timestamp, level, and line terminator outside the body limit. Read records by splitting on physical LF bytes before processing escape sequences.
 
 ## Source and session fields
-Direct access records start with `src: <address>:<port>`. After processing an inbound PROXY header, the listener and workers use `peer: <address>:<port>, proxy: <result>, src: <address>:<port>`. `peer` is the TCP peer and `src` is the effective client endpoint. IPv6 addresses in these two fields use brackets before the port.
+Direct access records start with `src`, `src_port` and `src_family`. After processing an inbound PROXY header, `peer`, `peer_port`, `peer_family` and `proxy` precede the source fields. `peer` is the TCP peer and `src` is the effective client endpoint. Each family is `ipv4` or `ipv6` for the corresponding address after normalization. Address fields use bare IPv6 literals.
 
 | `proxy` | Meaning |
 | --- | --- |
@@ -42,7 +42,7 @@ The `type` field usually reflects what the Minecraft client requests on the conn
 
 The listener handles STATUS requests. Workers handle LOGIN and TRANSFER sessions.
 
-`vhost` usually carries the requested virtual host. `dst` can contain a configured address or a selected target name. When present, `username` comes from the client's login packet and appears after `status`.
+`vhost` usually carries the requested virtual host. `dst` holds the configured address or selected SRV target name, followed by `dst_port` when the port is known. Records with a dial target carry `dst_family` and also `dst_ip` when the destination name differs from the numeric address. `dst_ip` is the address passed to the dialer, and `dst_port` applies to both destination fields. In `accept` these fields describe the connected backend. In `reject_dstnoconnect` they describe the attempted endpoint. When present, `username` comes from the client's login packet and appears after `status`.
 
 Worker records put `worker_pid` and `session` immediately before `status`. `session` combines the listener's startup UUID and a per-worker sequence number separated by `/`. Reload keeps the UUID and sequence. A new listener generates a new UUID. If UUID generation fails or the 64-bit sequence is exhausted, `worker_pid` is the sole identity field. Correlate records using the full session ID because the operating system can reuse PIDs.
 
@@ -71,8 +71,8 @@ The `exception` field further identifies a PROXY failure.
 | `socket_endpoints_unavailable` | The listener needed the actual socket endpoints for address fallback and the lookup failed. `error` gives the system error text when available. |
 
 ```text
-[2026-12-07 15:00:00 UTC+08:00] [WARN] src: 192.0.2.10:51024, status: reject_invalid_protocol, received: minecraft, expected: proxy_v2
-[2026-12-07 15:00:01 UTC+08:00] [WARN] peer: 192.0.2.11:51025, status: reject_proxy_exception, exception: untrusted_source
+[2026-12-07 15:00:00 UTC+08:00] [WARN] src: 192.0.2.10, src_port: 51024, src_family: ipv4, status: reject_invalid_protocol, received: minecraft, expected: proxy_v2
+[2026-12-07 15:00:01 UTC+08:00] [WARN] peer: 2001:db8::11, peer_port: 51025, peer_family: ipv6, status: reject_proxy_exception, exception: untrusted_source
 ```
 
 ### Capacity refusals
@@ -81,14 +81,14 @@ If the listener's shared connection capacity is exhausted, it closes the newly a
 If all worker slots are in use, 256 by default, the listener attempts a proxy-full response for supported client framing. It increments `worker_capacity_refusal_total` and records refusals through the global `Worker process limit reached...` WARN at most once every 10 seconds.
 
 ## Setup statuses
-The additional fields below follow the source and type fields where those are present. Worker rows also carry the worker identity before `status`. The `*` in the two `13w41*` status names is a literal character.
+The additional fields below follow the source and type fields where those are present. Destination fields follow the rules above. Worker rows also carry the worker identity before `status`. The `*` in the two `13w41*` status names is a literal character.
 
 | `status` | Connection | Level | Additional fields and trigger |
 | --- | --- | --- | --- |
 | `accept` | LOGIN, TRANSFER | 2 `INFO` | `vhost`, `dst`, `username`. The upstream TCP connection succeeded. A later setup rejection can still follow, and the game server may refuse the login. |
 | `accept` | STATUS | 3 `INFO` | `vhost`, `dst`. The listener connected to the upstream to forward the request. |
 | `reject_vhostinvalid` | STATUS, LOGIN, TRANSFER | 1 `WARN` | `vhost`, plus `username` for a worker. The requested virtual host produced no valid route. |
-| `reject_dstnoresolve` | STATUS, LOGIN, TRANSFER | 1 `WARN` | `vhost`, plus `dst` and `username` for a worker. There was no usable upstream endpoint after route resolution. |
+| `reject_dstnoresolve` | STATUS, LOGIN, TRANSFER | 1 `WARN` | `vhost`, plus `username` for a worker. If known, the worker also records the destination name in `dst` and its port in `dst_port`. There was no usable upstream endpoint after route resolution. |
 | `reject_dstnoconnect` | STATUS, LOGIN, TRANSFER | 1 `WARN` | `vhost`, `dst`, plus `username` for a worker. The upstream TCP connect failed or timed out. |
 | `reject_motdrelay_oldclient` | STATUS | 1 `WARN` | A hostless legacy ping received a local compatibility response asking for a direct connection. |
 | `reject_motdrelay_13w41*` | STATUS | 1 `WARN` | The early modern framing received a local compatibility response asking the client to use 13w42a or later. |
@@ -114,9 +114,9 @@ The listener writes a `disconnect` when it receives the worker's terminal relay 
 | `worker_exit` | `reason: unknown` | 1 `WARN` | The listener determined the worker was gone and could not obtain an exit code or signal. |
 
 ```text
-[2026-12-07 15:00:00 UTC+08:00] [INFO] src: 192.0.2.10:51024, type: game, vhost: play.example, dst: 192.0.2.20:25565, worker_pid: 18432, session: 2a9b84f4-7a50-46e9-bf59-25000a52651a/37, status: accept, username: Alex
-[2026-12-07 15:08:12 UTC+08:00] [INFO] src: 192.0.2.10:51024, type: game, worker_pid: 18432, session: 2a9b84f4-7a50-46e9-bf59-25000a52651a/37, status: disconnect, reason: closed
-[2026-12-07 15:09:25 UTC+08:00] [WARN] peer: 127.0.0.1:41234, proxy: accepted_trusted, src: 192.0.2.11:51025, worker_pid: 18433, session: 2a9b84f4-7a50-46e9-bf59-25000a52651a/38, status: worker_exit, signal: SIGKILL
+[2026-12-07 15:00:00 UTC+08:00] [INFO] src: 192.0.2.10, src_port: 51024, src_family: ipv4, type: game, vhost: play.example, dst: backend.example, dst_port: 25565, dst_ip: 2001:db8::20, dst_family: ipv6, worker_pid: 18432, session: 2a9b84f4-7a50-46e9-bf59-25000a52651a/37, status: accept, username: Alex
+[2026-12-07 15:08:12 UTC+08:00] [WARN] src: 192.0.2.10, src_port: 51024, src_family: ipv4, type: game, worker_pid: 18432, session: 2a9b84f4-7a50-46e9-bf59-25000a52651a/37, status: disconnect, reason: error, errno: EPIPE
+[2026-12-07 15:09:25 UTC+08:00] [WARN] peer: 127.0.0.1, peer_port: 41234, peer_family: ipv4, proxy: accepted_trusted, src: 2001:db8::11, src_port: 51025, src_family: ipv6, worker_pid: 18433, session: 2a9b84f4-7a50-46e9-bf59-25000a52651a/38, status: worker_exit, signal: SIGKILL
 ```
 
 A received setup rejection concludes the attempt with its `reject_*` record. A worker that reports a quiet setup abort and exits successfully produces no session line. If a result is lost, `worker_exit` may be the only record for an attempt or may follow an existing rejection. The listener drains queued results before writing exit records, so a delivered disconnect takes precedence over the operating-system exit status.
@@ -130,7 +130,7 @@ From a source checkout, use `tools/redact-accept-log.py` to convert a saved plai
 python3 tools/redact-accept-log.py access.log.gz > access.redacted.log
 ```
 
-The script masks the addresses in `src`, `peer` and `dst` and any `vhost` and `username` values on `accept`, `reject_seedoverflow` and `reject_rewritefailed` records. It masks the `src` and `peer` addresses on `disconnect`, `worker_exit` and `abort_short`, including aborts logged before a short connection reaches the backend. Each record can be redacted on its own, so a missing or rotated `accept` does not affect its ending. Ports, timestamps, log levels, request types, PROXY results, worker identities and ending details are preserved.
+The script masks `src`, `peer`, `dst`, `dst_ip`, `vhost` and `username` where present on `accept`, `reject_seedoverflow` and `reject_rewritefailed` records. It masks the `src` and `peer` addresses on `disconnect`, `worker_exit` and `abort_short`, including aborts logged before a short connection reaches the backend. On `reject_dstnoconnect` it masks the attempted IP in `dst_ip` or the numeric `dst`. Each record can be redacted on its own, so a missing or rotated `accept` does not affect its ending. The script accepts both separate and combined address and port fields. It preserves ports, address families, timestamps, log levels, request types, PROXY results, worker identities and ending details.
 
 The script also collects the IP addresses in `src` on valid `accept` records and masks those IP literals throughout the input, including in records that precede an `accept`. Equivalent IPv6 spellings and IPv4-mapped IPv6 addresses match the same address. This pass preserves endpoint ports and leaves unrelated addresses and fields intact. Supply the relevant rotations as one input stream to match across files.
 
@@ -143,7 +143,7 @@ gzip -cdf -- access.log.2.gz access.log.1 access.log | python3 tools/redact-acce
 When an access line contains a status selected for redaction, the script checks the record structure and log level first. It reads and checks the input into a temporary file before writing the resulting log to stdout. Other records may still contain original addresses or names that fall outside the redaction rules.
 
 ## Runtime records
-Startup and runtime diagnostics share the configured file with access records. `Starting mcrelay <full-version> on PID <pid>...` identifies the running build. `Binding on ...` and `Bind Successful.` track socket binding. The listener logs an INFO record when initial route warm-up completes and it begins accepting clients. When the warm-up deadline expires first, it accepts clients with a WARN and continues prewarming. A pause caused by local resolver capacity or memory pressure is WARN, and resumption is INFO.
+Startup and runtime diagnostics share the configured file with access records. `Starting mcrelay <full-version> on PID <pid>...` identifies the running build. `Binding on <IP> port <PORT>` and `Bind Successful.` track socket binding. Reload diagnostics also separate the listening address from its port, for example `Listening endpoint changed to ::1 port 25565.` The listener logs an INFO record when initial route warm-up completes and it begins accepting clients. When the warm-up deadline expires first, it accepts clients with a WARN and continues prewarming. A pause caused by local resolver capacity or memory pressure is WARN, and resumption is INFO.
 
 After the timestamp and level prefix, access messages begin with `src:` or `peer:`. The same file can contain `metrics schema=1` records in 48-line INFO batches and `resolver_helper` events. Helper `degraded` events are limited to one eligible log attempt per 10 seconds per helper slot. `event_loss` has its own 10-second limit. `recovered` is written at INFO as each recovery is observed, subject to the log-level filter. [Metrics record recognition](metrics.md#record-recognition-and-batching) · [Helper events](metrics.md#helper-event-grammar)
 

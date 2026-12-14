@@ -651,6 +651,52 @@ class MetricsReportTests(unittest.TestCase):
         for private in ("192.0.2.10", "192.0.2.11", "192.0.2.20", "Alex"):
             self.assertNotIn(private, json.dumps(report))
 
+    def test_sessions_read_split_endpoints_across_rotations(self):
+        source = ("peer: [REDACTED], peer_port: 41234, peer_family: ipv4, proxy: accepted_trusted, "
+                  "src: [REDACTED], src_port: 51024, src_family: ipv6")
+        route = ", type: game, vhost: [REDACTED], dst: [REDACTED], dst_port: 64104, dst_ip: [REDACTED], dst_family: ipv6"
+        ending = ", reason: error, errno: 1234"
+        old = self.root / "access.log.1.gz"
+        active = self.root / "access.log"
+        old.write_bytes(gzip.compress(worker_record("accept", route, LOGIN_NAME, source=source)))
+        active.write_bytes(worker_record("disconnect", ", type: game", ending, source=source, level="WARN")
+                           + worker_record("accept", GAME_ROUTE, LOGIN_NAME, session=NEXT_SESSION))
+        report = self.run_tool(paths=[active, old], extra=("--sessions",))
+        self.assertEqual(report["counts"]["paired"], 1)
+        redacted, legacy = report["sessions"]
+        self.assertEqual((redacted["peer_family"], redacted["src_family"], redacted["dst_family"]), ("ipv4", "ipv6", "ipv6"))
+        self.assertEqual((redacted["dst"], redacted["dst_port"], redacted["dst_ip"]), ("[REDACTED]", 64104, "[REDACTED]"))
+        self.assertEqual(redacted["errno"], "1234")
+        self.assertIsNone(legacy["dst_family"])
+        self.assertIsNone(legacy["dst_ip"])
+
+    def test_session_uses_split_numeric_dst_without_dst_ip(self):
+        source = "src: 2001:db8::10, src_port: 51024, src_family: ipv6"
+        route = ", type: game, vhost: play.example, dst: 2001:db8::20, dst_port: 25565, dst_family: ipv6"
+        report = self.run_tool(worker_record("accept", route, LOGIN_NAME, source=source), extra=("--sessions",))
+        row, = report["sessions"]
+        self.assertEqual((row["dst"], row["dst_ip"], row["dst_port"], row["dst_family"]), ("2001:db8::20", "2001:db8::20", 25565, "ipv6"))
+        self.assertNotIn("2001:db8::10", json.dumps(report))
+
+    def test_session_reads_unresolved_destinations_from_old_and_new_logs(self):
+        split = "src: 192.0.2.10, src_port: 51024, src_family: ipv4"
+        for source, destination in (("src: 192.0.2.10:51024", ", dst: :0"), (split, ", dst: "), (split, "")):
+            with self.subTest(source=source, destination=destination):
+                row = worker_record("reject_dstnoresolve", ", type: game, vhost: play.example" + destination, LOGIN_NAME, source=source, level="WARN")
+                report = self.run_tool(row, extra=("--sessions",))
+                session, = report["sessions"]
+                self.assertEqual((session["end_status"], session["dst"], session["dst_port"]), ("reject_dstnoresolve", None, None))
+
+    def test_session_requires_split_dialed_address_family(self):
+        source = "src: 192.0.2.10, src_port: 51024, src_family: ipv4"
+        for status in ("accept", "reject_dstnoconnect", "reject_seedoverflow", "reject_rewritefailed"):
+            with self.subTest(status=status):
+                vhost = "" if status == "reject_rewritefailed" else ", vhost: play.example"
+                route = ", type: game" + vhost + ", dst: 192.0.2.20, dst_port: 25565"
+                row = worker_record(status, route, LOGIN_NAME, source=source, level="INFO" if status == "accept" else "WARN")
+                report = self.run_tool(row, extra=("--sessions",), expected=1)
+                self.assertEqual(report["errors"]["invalid_session_fields"], 1)
+
     def test_session_pairs_redacted_source_addresses(self):
         sources = (
             "src: [REDACTED]:51024",

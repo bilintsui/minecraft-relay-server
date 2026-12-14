@@ -35,7 +35,6 @@ static net_addrbundle connection_setup_short_test_client(void) {
 	result.family = AF_INET;
 	result.port = 40000;
 	snprintf((char *)&result.address, sizeof(result.address), "%s", "198.51.100.10");
-	snprintf((char *)&result.address_clean, sizeof(result.address_clean), "%s", "198.51.100.10");
 	return result;
 }
 
@@ -134,6 +133,28 @@ static bool connection_setup_short_test_classification(void) {
 	modern_size = connection_setup_short_test_modern_packet(modern, sizeof(modern), CLIENT_INTENT_STATUS, 0);
 	CHECK(connection_setup_short_prepare(&plan, &snapshot, client, modern, modern_size) == CONNECTION_SETUP_SHORT_RESPOND, "modern1 STATUS was not answered locally");
 	connection_setup_short_destroy(&plan);
+	return true;
+}
+
+static bool connection_setup_short_test_destination_fields(void) {
+	connection_setup_snapshot snapshot = connection_setup_short_test_snapshot(CONNECTION_SETUP_ROUTE_READY, false, false);
+	char fields[CONNECTION_SETUP_DESTINATION_FIELDS_SIZE];
+	connection_setup_destination_fields(&snapshot.endpoint, fields);
+	CHECK(strcmp(fields, ", dst: backend.example, dst_port: 25570, dst_ip: 192.0.2.20, dst_family: ipv4") == 0, "SRV destination fields are incorrect");
+	snapshot.endpoint.address = net_addr_parse("2001:db8::20");
+	connection_setup_destination_fields(&snapshot.endpoint, fields);
+	CHECK(strcmp(fields, ", dst: backend.example, dst_port: 25570, dst_ip: 2001:db8::20, dst_family: ipv6") == 0, "IPv6 destination fields are incorrect");
+	snapshot.endpoint.target_name[0] = '\0';
+	snprintf(snapshot.endpoint.configured_address, sizeof(snapshot.endpoint.configured_address), "%s", "2001:0db8::20");
+	connection_setup_destination_fields(&snapshot.endpoint, fields);
+	CHECK(strcmp(fields, ", dst: 2001:0db8::20, dst_port: 25570, dst_family: ipv6") == 0, "numeric destination IP was duplicated");
+	snapshot.endpoint.address = (net_addr){ 0 };
+	snapshot.endpoint.port = 0;
+	connection_setup_destination_fields(&snapshot.endpoint, fields);
+	CHECK(strcmp(fields, ", dst: 2001:0db8::20") == 0, "unresolved destination included a dial address or port");
+	snapshot.endpoint.configured_address[0] = '\0';
+	connection_setup_destination_fields(&snapshot.endpoint, fields);
+	CHECK(fields[0] == '\0', "unknown destination left an empty field in the log");
 	return true;
 }
 
@@ -292,7 +313,7 @@ static bool connection_setup_short_test_responses(void) {
 
 /* section: functions (entry point) */
 int main(void) {
-	if (!connection_setup_short_test_arguments() || !connection_setup_short_test_classification() || !connection_setup_short_test_icon_bounds()
+	if (!connection_setup_short_test_arguments() || !connection_setup_short_test_classification() || !connection_setup_short_test_destination_fields() || !connection_setup_short_test_icon_bounds()
 		|| !connection_setup_short_test_legacy_connect() || !connection_setup_short_test_modern_connect() || !connection_setup_short_test_modern_origin()
 		|| !connection_setup_short_test_responses()) {
 		return 1;

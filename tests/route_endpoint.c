@@ -344,6 +344,8 @@ static bool endpoint_test_dns(const hosts_table *hosts) {
 	CHECK(endpoint_negative_publish(binding.ipv4_entry, &negative_at) && endpoint_negative_publish(binding.ipv6_entry, &negative_at)
 		&& endpoint_select((route_generation *)&fixture, "dns", &negative_at, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_UNAVAILABLE,
 		"two terminally negative address families did not make the route unavailable");
+	CHECK(strcmp(snapshot.configured_address, "dns.example") == 0 && snapshot.port == 25562 && snapshot.address.family == AF_UNSPEC,
+		"unresolved DNS route lost its configured destination or exposed a dial address");
 	test_result = true;
 
 cleanup:

@@ -15,14 +15,18 @@ import zlib
 LOG_PREFIX = re.compile(rb"\[[^\]\r\n]*\] \[(?P<level>CRIT|WARN|INFO)\] ")
 ACCESS_PREFIX = re.compile(rb"(?:\[[^\]\r\n]*\][ \t]*)*(?:src:|peer:)")
 ENDPOINT = rb"[^,]*(?:,(?! )[^,]*)*"
+PORT = rb"[0-9]{1,5}"
+FAMILY = rb"ipv[46]"
+PEER_FIELDS = rb", peer_port: " + PORT + rb", peer_family: " + FAMILY
 ACCESS_HEADER = re.compile(
-    rb"(?:peer: (?P<peer>" + ENDPOINT + rb"), proxy: (?P<proxy>accepted_trusted|accepted_untrusted|ignored_untrusted|unknown), )?"
-    rb"src: (?P<src>" + ENDPOINT + rb")(?=, )")
+    rb"(?:peer: (?P<peer>" + ENDPOINT + rb")(?P<peer_fields>" + PEER_FIELDS + rb")?, proxy: (?P<proxy>accepted_trusted|accepted_untrusted|ignored_untrusted|unknown), )?"
+    rb"src: (?P<src>" + ENDPOINT + rb")(?P<src_fields>, src_port: " + PORT + rb", src_family: " + FAMILY + rb")?(?=, )")
 PROXY_REJECTION = re.compile(
-    rb"peer: " + ENDPOINT + rb", status: reject_proxy_exception, exception: "
+    rb"peer: " + ENDPOINT + rb"(?:" + PEER_FIELDS + rb")?, status: reject_proxy_exception, exception: "
     rb"(?:untrusted_source|malformed_header|header_too_long|header_eof|header_timeout|read_error|socket_endpoints_unavailable)(?:, error: .+)?")
 REQUEST_TYPE = re.compile(rb", type: (motd|game|transfer)(?=, )")
-REDACTED_STATUS = re.compile(rb"(?:^|[, \t])status:[ \t]*(?:accept|disconnect|worker_exit|reject_seedoverflow|reject_rewritefailed|abort_short)(?=$|[, \t])")
+REDACTED_STATUS = re.compile(
+    rb"(?:^|[, \t])status:[ \t]*(?:accept|disconnect|worker_exit|reject_seedoverflow|reject_rewritefailed|reject_dstnoconnect|abort_short)(?=$|[, \t])")
 WORKER_IDENTITY = rb"[0-9]{1,10}(?:, session: [0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/[1-9][0-9]{0,19})?"
 LOGIN_STATUS = re.compile(
     rb"(?P<worker>, worker_pid: " + WORKER_IDENTITY + rb")?"
@@ -39,12 +43,14 @@ TERMINAL_FIELDS = {
 }
 ROUTE_STATUSES = {b"accept", b"reject_dstnoresolve", b"reject_dstnoconnect", b"reject_seedoverflow"}
 REDACTED_SETUPS = {b"accept", b"reject_seedoverflow", b"reject_rewritefailed"}
-PORT = rb":[0-9]{1,5}"
-DESTINATION_PORT = re.compile(PORT + rb"$")
-SOURCE_ENDPOINT = re.compile(rb"(?:[^:\[\]]*|\[[^\]]*\])(" + PORT + rb")")
+DESTINATION_PORT = re.compile(rb":" + PORT + rb"$")
+DESTINATION_FIELDS = re.compile(
+    rb"(?P<name>" + ENDPOINT + rb")(?:, dst_port: (?P<port>" + PORT + rb")(?:, dst_ip: (?P<ip>" + ENDPOINT + rb"))?"
+    rb"(?:, dst_family: (?P<family>" + FAMILY + rb"))?)?")
+SOURCE_ENDPOINT = re.compile(rb"(?:[^:\[\]]*|\[[^\]]*\])(:" + PORT + rb")")
 # A logged dst endpoint can contain an unbracketed IPv6 address followed by a port.
 ADDRESS_TOKEN = re.compile(
-    rb"(?P<dst_field>, dst: )(?P<dst_address>\[[0-9a-fA-F:.]+\]|[0-9a-fA-F:.]+)(?P<dst_port>" + PORT + rb")(?=, )"
+    rb"(?P<dst_field>, dst: )(?P<dst_address>\[[0-9a-fA-F:.]+\]|[0-9a-fA-F:.]+)(?P<dst_port>:" + PORT + rb")(?=, (?!dst_port: ))"
     rb"|\[[0-9a-fA-F:.]+\]"
     rb"|(?<![A-Za-z0-9_.:])(?:(?<!-)(?P<label>[A-Za-z_][A-Za-z0-9_.-]*:))?"
     rb"(?:(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![A-Za-z0-9_]|\.[A-Za-z0-9_])"
@@ -52,30 +58,67 @@ ADDRESS_TOKEN = re.compile(
 MASK = b"[REDACTED]"
 
 
-def route_port(details):
-    if details.startswith(b", vhost: ") and b", dst: " in details:
-        port = DESTINATION_PORT.search(details)
-        if port:
-            return port[0]
-    return None
+def redact_destination(setup, status, split):
+    route, separator, destination = setup.rpartition(b", dst: ")
+    unresolved = status == b"reject_dstnoresolve"
+    if not separator:
+        return (setup, b"") if split and unresolved and setup.startswith(b", vhost: ") else None
+    valid_route = not route if status == b"reject_rewritefailed" else route.startswith(b", vhost: ")
+    if not valid_route:
+        return None
+    full = status in REDACTED_SETUPS
+    if not split:
+        port = DESTINATION_PORT.search(destination)
+        if port is None:
+            return None
+        if full or (status == b"reject_dstnoconnect" and parse_address(destination[:port.start()]) is not None):
+            destination = MASK + port[0]
+        return route, separator + destination
+    if unresolved and not destination:
+        return route, separator
+    fields = DESTINATION_FIELDS.fullmatch(destination)
+    if (fields is None or not fields["name"] or (not unresolved and (fields["port"] is None or fields["family"] is None))
+            or (fields["port"] is not None and int(fields["port"]) > 65535) or (fields["ip"] is not None and fields["family"] is None)):
+        return None
+    name = fields["name"]
+    if full or (status == b"reject_dstnoconnect" and parse_address(name) is not None):
+        name = MASK
+    destination = separator + name
+    if fields["port"] is not None:
+        destination += b", dst_port: " + fields["port"]
+    if fields["ip"] is not None:
+        destination += b", dst_ip: " + MASK
+    if fields["family"] is not None:
+        destination += b", dst_family: " + fields["family"]
+    return route, destination
 
 
-def login_setup_fields(details, level):
+def redact_login_setup(details, level, split):
     candidates = set()
     for match in LOGIN_STATUS.finditer(details):
         status = match["status"]
         if level != (b"INFO" if status == b"accept" else b"WARN"):
             continue
         setup = details[:match.start()]
-        port = route_port(setup) if status in ROUTE_STATUSES else None
-        if status == b"reject_rewritefailed" and setup.startswith(b", dst: "):
-            match_port = DESTINATION_PORT.search(setup)
-            port = match_port[0] if match_port else None
-        if port is not None or status == b"reject_vhostinvalid" and setup.startswith(b", vhost: "):
-            candidates.add((status, match["worker"] or b"", port))
+        if status == b"reject_vhostinvalid" and setup.startswith(b", vhost: "):
+            candidates.add((status, None))
+        if status not in ROUTE_STATUSES and status != b"reject_rewritefailed":
+            continue
+        fields = redact_destination(setup, status, split)
+        if fields is None:
+            continue
+        route, destination = fields
+        if status in REDACTED_SETUPS:
+            vhost = b"" if status == b"reject_rewritefailed" else b", vhost: " + MASK
+            candidate = vhost + destination + match[0] + MASK
+        elif status == b"reject_dstnoconnect" and route + destination != setup:
+            candidate = route + destination + details[match.start():]
+        else:
+            candidate = None
+        candidates.add((status, candidate))
     if not candidates:
         raise ValueError("unrecognized access record")
-    redacted = {candidate for candidate in candidates if candidate[0] in REDACTED_SETUPS}
+    redacted = {candidate for candidate in candidates if candidate[1] is not None}
     if not redacted:
         return None
     if len(candidates) != 1:
@@ -107,11 +150,22 @@ def source_address(endpoint):
 
 
 def redact_accepted_addresses(line, accepted_addresses):
+    header = None
+    if b", dst: " in line and b", src_port: " in line:
+        prefix = LOG_PREFIX.match(line)
+        if prefix:
+            header = ACCESS_HEADER.match(line, prefix.end())
+    split = header is not None and header["src_fields"] is not None
+
     def replace_address(match):
         original = match[0]
         if match["dst_field"] is not None:
-            if parse_address(match["dst_address"]) in accepted_addresses:
-                return match["dst_field"] + MASK + match["dst_port"]
+            address, port = match["dst_address"], match["dst_port"]
+            if split:
+                # An unresolved destination may have a bare IPv6 address and no port.
+                address, port = address + port, b""
+            if parse_address(address) in accepted_addresses:
+                return match["dst_field"] + MASK + port
             return original
         text = original.rstrip(b".")
         address = parse_address(text)
@@ -126,15 +180,18 @@ def redact_accepted_addresses(line, accepted_addresses):
     return ADDRESS_TOKEN.sub(replace_address, line)
 
 
-def redact_status_setup(details, level):
+def redact_status_setup(details, level, split):
     setup, separator, status = details.rpartition(b", status: ")
     if separator:
-        port = route_port(setup)
-        if status == b"accept" and level == b"INFO" and port is not None:
-            return b", vhost: " + MASK + b", dst: " + MASK + port + separator + status
+        if status == b"accept" and level == b"INFO" or status == b"reject_dstnoconnect" and level == b"WARN":
+            fields = redact_destination(setup, status, split)
+            if fields is not None:
+                route, destination = fields
+                if status == b"accept":
+                    route = b", vhost: " + MASK
+                return status, route + destination + separator + status
         if level == b"WARN" and (
-                status == b"reject_dstnoconnect" and port is not None
-                or status in (b"reject_vhostinvalid", b"reject_dstnoresolve") and setup.startswith(b", vhost: ")
+                status in (b"reject_vhostinvalid", b"reject_dstnoresolve") and setup.startswith(b", vhost: ")
                 or status in (b"reject_motdrelay_oldclient", b"reject_motdrelay_13w41*") and not setup):
             return None
     raise ValueError("unrecognized access record")
@@ -152,7 +209,7 @@ def valid_ending_level(level, status, fields):
     return exit_code <= 255 and level == (b"INFO" if exit_code == 0 else b"WARN")
 
 
-def redact_details(details, level):
+def redact_details(details, level, split):
     terminal = TERMINAL_STATUS.match(details)
     if terminal:
         status = terminal["status"]
@@ -172,16 +229,12 @@ def redact_details(details, level):
         raise ValueError("unrecognized access record")
     setup = details[kind.end():]
     if kind[1] == b"motd":
-        redacted = redact_status_setup(setup, level)
-        return (b"accept", kind[0] + redacted) if redacted is not None else None
-    if kind[1] == b"game" and level == b"WARN" and LOGIN_REJECTION.fullmatch(setup):
+        redacted = redact_status_setup(setup, level, split)
+    elif kind[1] == b"game" and level == b"WARN" and LOGIN_REJECTION.fullmatch(setup):
         return None
-    fields = login_setup_fields(setup, level)
-    if fields is None:
-        return None
-    status, identity, port = fields
-    vhost = b"" if status == b"reject_rewritefailed" else b", vhost: " + MASK
-    return status, kind[0] + vhost + b", dst: " + MASK + port + identity + b", status: " + status + b", username: " + MASK
+    else:
+        redacted = redact_login_setup(setup, level, split)
+    return (redacted[0], kind[0] + redacted[1]) if redacted is not None else None
 
 
 def redact_record(raw, accepted_addresses):
@@ -201,16 +254,24 @@ def redact_record(raw, accepted_addresses):
         if level == b"WARN" and PROXY_REJECTION.fullmatch(line, prefix.end()):
             return raw
         raise ValueError("unrecognized access record")
-    redacted = redact_details(line[header.end():], level)
+    src_fields = header["src_fields"]
+    redacted = redact_details(line[header.end():], level, src_fields is not None)
     if redacted is None:
         return raw
     status, details = redacted
+    if status == b"reject_dstnoconnect":
+        return raw[:header.end()] + details + raw[len(line):]
     if status == b"accept":
-        address = source_address(header["src"])
+        address = parse_address(header["src"]) if src_fields else source_address(header["src"])
         if address is not None:
             accepted_addresses.add(address)
-    proxy = b"peer: " + redact_source(header["peer"]) + b", proxy: " + header["proxy"] + b", " if header["proxy"] else b""
-    return prefix[0] + proxy + b"src: " + redact_source(header["src"]) + details + raw[len(line):]
+    proxy = b""
+    if header["proxy"]:
+        peer_fields = header["peer_fields"]
+        peer = MASK + peer_fields if peer_fields else redact_source(header["peer"])
+        proxy = b"peer: " + peer + b", proxy: " + header["proxy"] + b", "
+    source = MASK + src_fields if src_fields else redact_source(header["src"])
+    return prefix[0] + proxy + b"src: " + source + details + raw[len(line):]
 
 
 class PrefixReader(io.RawIOBase):

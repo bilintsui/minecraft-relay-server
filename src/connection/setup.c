@@ -17,7 +17,8 @@
 
 /* section: functions (local) */
 static bool connection_proxy_provenance_valid(const connection_proxy_provenance *proxy) {
-	return proxy != NULL && proxy->origin >= CONNECTION_PROXY_DIRECT && proxy->origin <= CONNECTION_PROXY_UNKNOWN && memchr(&proxy->peer, '\0', sizeof(proxy->peer)) != NULL;
+	return proxy != NULL && proxy->origin >= CONNECTION_PROXY_DIRECT && proxy->origin <= CONNECTION_PROXY_UNKNOWN && memchr(&proxy->peer, '\0', sizeof(proxy->peer)) != NULL
+		&& (proxy->origin == CONNECTION_PROXY_DIRECT || net_family_name(proxy->peer_family) != NULL);
 }
 
 /* section: functions (exported) */
@@ -26,11 +27,7 @@ bool connection_setup_address_valid(const net_addr *address) {
 }
 
 bool connection_setup_bundle_valid(const net_addrbundle *address) {
-	if (address == NULL || (address->family != AF_INET && address->family != AF_INET6)
-		|| memchr(&address->address, '\0', sizeof(address->address)) == NULL || memchr(&address->address_clean, '\0', sizeof(address->address_clean)) == NULL) {
-		return false;
-	}
-	return true;
+	return address != NULL && net_family_name(address->family) != NULL && memchr(&address->address, '\0', sizeof(address->address)) != NULL;
 }
 
 const char *connection_setup_destination(const route_endpoint_snapshot *endpoint) {
@@ -38,6 +35,33 @@ const char *connection_setup_destination(const route_endpoint_snapshot *endpoint
 		return NULL;
 	}
 	return endpoint->target_name[0] == '\0' ? endpoint->configured_address : endpoint->target_name;
+}
+
+void connection_setup_destination_fields(const route_endpoint_snapshot *endpoint, char fields[CONNECTION_SETUP_DESTINATION_FIELDS_SIZE]) {
+	const char *destination = connection_setup_destination(endpoint);
+	if (destination == NULL || destination[0] == '\0') {
+		fields[0] = '\0';
+		return;
+	}
+	if (endpoint->port == 0) {
+		snprintf(fields, CONNECTION_SETUP_DESTINATION_FIELDS_SIZE, ", dst: %s", destination);
+		return;
+	}
+	const net_addr *selected = &endpoint->address;
+	if (!connection_setup_address_valid(selected)) {
+		snprintf(fields, CONNECTION_SETUP_DESTINATION_FIELDS_SIZE, ", dst: %s, dst_port: %u", destination, endpoint->port);
+		return;
+	}
+	net_addr configured = net_addr_parse(destination);
+	bool same_address = configured.err == NET_OK && configured.family == selected->family
+		&& (selected->family == AF_INET ? configured.addr.v4 == selected->addr.v4 : memcmp(configured.addr.v6, selected->addr.v6, sizeof(selected->addr.v6)) == 0);
+	const char *family = net_family_name(selected->family);
+	if (same_address) {
+		snprintf(fields, CONNECTION_SETUP_DESTINATION_FIELDS_SIZE, ", dst: %s, dst_port: %u, dst_family: %s", destination, endpoint->port, family);
+		return;
+	}
+	net_addrp selected_address = net_ntop(selected->family, &selected->addr);
+	snprintf(fields, CONNECTION_SETUP_DESTINATION_FIELDS_SIZE, ", dst: %s, dst_port: %u, dst_ip: %s, dst_family: %s", destination, endpoint->port, selected_address.text, family);
 }
 
 void connection_setup_log_access(const connection_setup_snapshot *snapshot, mksys_level level, const net_addrbundle *source, const char *format, ...) {
@@ -70,9 +94,15 @@ void connection_setup_log_record_at(const char *filename, uint8_t maxlevel, mksy
 		return;
 	}
 	if (proxy->origin == CONNECTION_PROXY_DIRECT) {
-		mksysmsg_at(filename, maxlevel, level, at, "src: %s:%u, %s", source->address.v6, source->port, details);
+		mksysmsg_at(filename, maxlevel, level, at,
+			"src: %s, src_port: %u, src_family: %s, %s",
+			source->address.text, source->port, net_family_name(source->family), details
+		);
 	} else {
-		mksysmsg_at(filename, maxlevel, level, at, "peer: %s:%u, proxy: %s, src: %s:%u, %s", proxy->peer.v6, proxy->peer_port, outcomes[proxy->origin], source->address.v6, source->port, details);
+		mksysmsg_at(filename, maxlevel, level, at,
+			"peer: %s, peer_port: %u, peer_family: %s, proxy: %s, src: %s, src_port: %u, src_family: %s, %s",
+			proxy->peer.text, proxy->peer_port, net_family_name(proxy->peer_family), outcomes[proxy->origin], source->address.text, source->port, net_family_name(source->family), details
+		);
 	}
 }
 

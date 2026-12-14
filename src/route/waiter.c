@@ -448,7 +448,8 @@ bool route_waiter_snapshot_take(route_waiter *waiter, route_endpoint_snapshot *r
 	if (result != NULL) {
 		memset(result, 0, sizeof(*result));
 	}
-	if (waiter == NULL || result == NULL || waiter->status != ROUTE_WAITER_READY || waiter->snapshot_taken) {
+	if (waiter == NULL || result == NULL || waiter->status == ROUTE_WAITER_PENDING || waiter->snapshot_taken
+		|| (waiter->status != ROUTE_WAITER_READY && waiter->snapshot.configured_address[0] == '\0' && waiter->snapshot.target_name[0] == '\0')) {
 		return false;
 	}
 	*result = waiter->snapshot;

@@ -30,6 +30,7 @@
 #include "../protocol/handshake.h"
 #include "../resolver/supervisor.h"
 #include "../route/generation.h"
+#include "../route/table.h"
 #include "../route/waiter.h"
 #include "../timeutil.h"
 #include "events.h"
@@ -68,8 +69,7 @@
 static net_addrbundle listener_client_address_format(const net_addr *address, in_port_t port) {
 	return (net_addrbundle){
 		.family = address->family,
-		.address = net_ntop(address->family, &address->addr, true),
-		.address_clean = net_ntop(address->family, &address->addr, false),
+		.address = net_ntop(address->family, &address->addr),
 		.port = port
 	};
 }
@@ -99,7 +99,8 @@ static int listener_connection_interest_update(const listener_events *events, in
 static connection_proxy_provenance listener_connection_provenance(const listener_connection *connection) {
 	connection_proxy_provenance result = { .origin = connection->prefix_checked ? connection->proxy_origin : CONNECTION_PROXY_DIRECT };
 	if (result.origin != CONNECTION_PROXY_DIRECT) {
-		result.peer = net_ntop(connection->peer_address.family, &connection->peer_address.addr, true);
+		result.peer = net_ntop(connection->peer_address.family, &connection->peer_address.addr);
+		result.peer_family = connection->peer_address.family;
 		result.peer_port = connection->peer_port;
 	}
 	return result;
@@ -346,9 +347,9 @@ bool listener_connection_snapshot_prepare(const listener_connection *connection,
 	if (connection->state == LISTENER_CONNECTION_INITIAL) {
 		result->route_status = CONNECTION_SETUP_ROUTE_BYPASS;
 	} else {
+		result->endpoint = connection->endpoint;
 		switch (connection->waiter_status) {
 			case ROUTE_WAITER_READY:
-				result->endpoint = connection->endpoint;
 				result->route_status = CONNECTION_SETUP_ROUTE_READY;
 				break;
 			case ROUTE_WAITER_NO_ROUTE:
@@ -372,6 +373,18 @@ bool listener_connection_snapshot_prepare(const listener_connection *connection,
 	}
 	if (result->route_status != CONNECTION_SETUP_ROUTE_READY) {
 		memcpy(result->endpoint.vhost, connection->vhost, strlen(connection->vhost) + 1U);
+	}
+	if (result->route_status == CONNECTION_SETUP_ROUTE_UNAVAILABLE && connection->waiter == NULL) {
+		const route_table *routes = route_generation_routes(connection->generation);
+		route_view route;
+		route_destination_view destination;
+		if (route_table_find(routes, connection->vhost, &route) && route_table_destination_get(routes, route.destination_index, &destination)) {
+			size_t address_size = strlen(route.configured_address);
+			if (address_size < sizeof(result->endpoint.configured_address)) {
+				memcpy(result->endpoint.configured_address, route.configured_address, address_size + 1U);
+				result->endpoint.port = destination.port;
+			}
+		}
 	}
 	return true;
 }

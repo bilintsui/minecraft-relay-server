@@ -301,10 +301,10 @@ route_endpoint_select_status route_endpoint_evaluate(route_generation *generatio
 	if (!route_bindings_destination_get(bindings, route.destination_index, &binding)) {
 		return ROUTE_ENDPOINT_SELECT_BAD_ARGUMENT;
 	}
+	bool configured_address_fits = route_endpoint_string_copy(result->configured_address, sizeof(result->configured_address), route.configured_address);
+	result->port = binding.port;
 	net_addr selected_address;
 	memset(&selected_address, 0, sizeof(selected_address));
-	const char *target_name = route.configured_address;
-	in_port_t selected_port = binding.port;
 	route_endpoint_address_status address_status;
 	switch (binding.source) {
 		case ROUTE_BINDING_SOURCE_NUMERIC:
@@ -344,6 +344,10 @@ route_endpoint_select_status route_endpoint_evaluate(route_generation *generatio
 			if (srv_status != ROUTE_ENDPOINT_SELECT_OK) {
 				return srv_status;
 			}
+			if (!route_endpoint_string_copy(result->target_name, sizeof(result->target_name), selected_record->target)) {
+				return ROUTE_ENDPOINT_SELECT_LIMIT;
+			}
+			result->port = selected_record->port;
 			route_resolution_destination_view destination;
 			route_resolution_target_view target;
 			if (!route_resolution_destination_get(resolution, route.destination_index, &destination)
@@ -354,8 +358,6 @@ route_endpoint_select_status route_endpoint_evaluate(route_generation *generatio
 			if (address_status != ROUTE_ENDPOINT_ADDRESS_OK) {
 				return route_endpoint_select_status_from_address(address_status);
 			}
-			selected_port = selected_record->port;
-			target_name = selected_record->target;
 			break;
 		}
 		case ROUTE_BINDING_SOURCE_UNAVAILABLE:
@@ -363,8 +365,7 @@ route_endpoint_select_status route_endpoint_evaluate(route_generation *generatio
 		default:
 			return ROUTE_ENDPOINT_SELECT_BAD_ARGUMENT;
 	}
-	if (!route_endpoint_string_copy(result->configured_address, sizeof(result->configured_address), route.configured_address)
-		|| !route_endpoint_string_copy(result->target_name, sizeof(result->target_name), target_name)
+	if (!configured_address_fits || (result->target_name[0] == '\0' && !route_endpoint_string_copy(result->target_name, sizeof(result->target_name), route.configured_address))
 		|| !route_endpoint_string_copy(result->vhost, sizeof(result->vhost), route.vhost)) {
 		memset(result, 0, sizeof(*result));
 		return ROUTE_ENDPOINT_SELECT_LIMIT;
@@ -374,7 +375,6 @@ route_endpoint_select_status route_endpoint_evaluate(route_generation *generatio
 	result->generation_identity = route_generation_identity(generation);
 	result->inbound_proxy = *inbound_proxy;
 	result->pheader_version = route.pheader_version;
-	result->port = selected_port;
 	result->rewrite = route.rewrite;
 	return ROUTE_ENDPOINT_SELECT_OK;
 }

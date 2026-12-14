@@ -15,7 +15,6 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -289,19 +288,16 @@ net_connect_status net_connect_nonblocking_complete(int socket_fd) {
 	return NET_CONNECT_OK;
 }
 
-net_addrp net_ntop(sa_family_t family, const void *src, bool v6addition) {
-	net_addrp pre_result;
-	memset(&pre_result, 0, sizeof(pre_result));
-	if (((family != AF_INET) && (family != AF_INET6)) || (src == NULL) || (inet_ntop(family, src, (char *)&pre_result, sizeof(pre_result)) == NULL)) {
-		return pre_result;
+const char *net_family_name(sa_family_t family) {
+	return family == AF_INET ? "ipv4" : (family == AF_INET6 ? "ipv6" : NULL);
+}
+
+net_addrp net_ntop(sa_family_t family, const void *src) {
+	net_addrp result = { 0 };
+	if (src == NULL || net_family_name(family) == NULL || inet_ntop(family, src, result.text, sizeof(result.text)) == NULL) {
+		return (net_addrp){ 0 };
 	}
-	if ((v6addition) && (family == AF_INET6)) {
-		net_addrp result;
-		memset(&result, 0, sizeof(result));
-		snprintf((char *)&result, sizeof(result), "[%s]", (char *)&pre_result);
-		return result;
-	}
-	return pre_result;
+	return result;
 }
 
 /*
