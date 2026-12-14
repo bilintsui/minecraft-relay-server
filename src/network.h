@@ -74,6 +74,31 @@ typedef struct {
 	uint64_t to_upstream;
 } net_relay_bytes;
 typedef enum {
+	NET_RELAY_OP_NONE,
+	NET_RELAY_OP_VALIDATE,
+	NET_RELAY_OP_CLOCK_GETTIME,
+	NET_RELAY_OP_FCNTL,
+	NET_RELAY_OP_POLL,
+	NET_RELAY_OP_POLL_EVENT,
+	NET_RELAY_OP_RECV,
+	NET_RELAY_OP_SEND,
+	NET_RELAY_OP_SHUTDOWN,
+	NET_RELAY_OP_COUNT
+} net_relay_operation;
+typedef enum {
+	NET_RELAY_SIDE_NONE,
+	NET_RELAY_SIDE_CLIENT,
+	NET_RELAY_SIDE_UPSTREAM,
+	NET_RELAY_SIDE_COUNT
+} net_relay_side;
+typedef struct {
+	size_t pending_bytes;
+	int number;
+	uint8_t operation;
+	uint8_t side;
+	uint8_t read_eof;
+} net_relay_error;
+typedef enum {
 	NET_RELAY_CLOSED,
 	NET_RELAY_ERROR,
 	NET_RELAY_IDLE
@@ -92,8 +117,8 @@ net_connect_status net_connect_nonblocking(const net_addr *address, in_port_t po
 net_connect_status net_connect_nonblocking_complete(int socket_fd);
 const char *net_family_name(sa_family_t family);
 net_addrp net_ntop(sa_family_t family, const void *src);
-/* Takes ownership of both sockets. NET_RELAY_ERROR leaves the error in errno after closing them. */
-net_relay_status net_relay(int socket_in, int socket_out, const void *pending_out, size_t pending_size, net_relay_bytes *bytes);
+/* Takes ownership of both sockets. On NET_RELAY_ERROR, preserves errno and fills the optional error details. */
+net_relay_status net_relay(int socket_in, int socket_out, const void *pending_out, size_t pending_size, net_relay_bytes *bytes, net_relay_error *error);
 void net_relay_bytes_add(uint64_t *total, size_t sent);
 int net_socket(net_socket_action action, sa_family_t family, const void *address, in_port_t port, bool reuseaddr);
 

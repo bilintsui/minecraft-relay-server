@@ -23,9 +23,14 @@ typedef struct {
 /* section: functions (local) */
 static bool listener_worker_result_valid(const listener_worker_result *result) {
 	bool relayed = result->observation.relay != CONNECTION_RELAY_NONE;
+	const net_relay_error *error = &result->relay_error;
+	bool has_error = error->number != 0 || error->operation != NET_RELAY_OP_NONE || error->side != NET_RELAY_SIDE_NONE || error->read_eof || error->pending_bytes != 0;
 	return result->setup <= CONNECTION_SETUP_LONG_TRANSFER && relayed == (result->setup >= CONNECTION_SETUP_LONG_GAME)
 		&& (relayed ? result->disconnected_at >= (time_t)-1 : result->disconnected_at == 0)
-		&& result->relay_errno >= 0 && (result->relay_errno == 0 || result->observation.relay == CONNECTION_RELAY_ERROR);
+		&& error->number >= 0 && error->operation < NET_RELAY_OP_COUNT && error->side < NET_RELAY_SIDE_COUNT && error->read_eof <= 1
+		&& (error->side != NET_RELAY_SIDE_NONE || (!error->read_eof && error->pending_bytes == 0)) && error->pending_bytes <= NET_RELAY_BUFFER_BYTES
+		&& (error->pending_bytes == 0 || error->operation == NET_RELAY_OP_SEND || error->operation == NET_RELAY_OP_POLL_EVENT)
+		&& (!has_error || result->observation.relay == CONNECTION_RELAY_ERROR);
 }
 
 /* section: functions (exported) */

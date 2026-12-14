@@ -83,7 +83,7 @@ int main(void) {
 			.connect_us = 71, .relay_us = 82, .bytes = { .to_client = 13, .to_upstream = 17 }
 		},
 		.disconnected_at = 1800000000,
-		.relay_errno = ECONNRESET,
+		.relay_error = { .number = ECONNRESET, .side = NET_RELAY_SIDE_UPSTREAM, .operation = NET_RELAY_OP_RECV },
 		.setup = CONNECTION_SETUP_LONG_TRANSFER
 	};
 	errno = EDOM;
@@ -93,7 +93,8 @@ int main(void) {
 	CHECK(send(fds[1], "x", 1, 0) == 1);
 	listener_worker_results_collect(fds[0], slots, 4, &metrics);
 	CHECK(errno == EDOM && slots[0].received && !slots[1].received);
-	CHECK(slots[0].result.setup == CONNECTION_SETUP_LONG_TRANSFER && slots[0].result.disconnected_at == 1800000000 && slots[0].result.relay_errno == ECONNRESET);
+	CHECK(slots[0].result.setup == CONNECTION_SETUP_LONG_TRANSFER && slots[0].result.disconnected_at == 1800000000 && slots[0].result.relay_error.number == ECONNRESET);
+	CHECK(slots[0].result.relay_error.side == NET_RELAY_SIDE_UPSTREAM && slots[0].result.relay_error.operation == NET_RELAY_OP_RECV);
 	CHECK(metrics.worker_reports[LISTENER_WORKER_REPORT_RECEIVED] == 1 && metrics.worker_reports[LISTENER_WORKER_REPORT_INVALID] == 3);
 	const listener_metrics_session *session = &metrics.route[LISTENER_METRICS_REQUEST_WORKER].session;
 	CHECK(session->connect[1].outcomes[CONNECTION_CONNECT_OK] == 1 && session->connect[1].sum_us == 71 && session->connect[1].samples == 1);
@@ -102,12 +103,12 @@ int main(void) {
 	char oversized[256] = { 0 };
 	CHECK(send(fds[1], oversized, sizeof(oversized), 0) == sizeof(oversized));
 	result.observation.relay = CONNECTION_RELAY_ACTIVE;
-	result.relay_errno = 0;
+	result.relay_error = (net_relay_error){ 0 };
 	listener_worker_results_send(fds[1], 2, &result);
 	result.observation.relay = CONNECTION_RELAY_CLOSED;
-	result.relay_errno = ECONNRESET;
+	result.relay_error.number = ECONNRESET;
 	listener_worker_results_send(fds[1], 2, &result);
-	result.relay_errno = 0;
+	result.relay_error.number = 0;
 	result.setup = CONNECTION_SETUP_LONG_REJECTED;
 	listener_worker_results_send(fds[1], 2, &result);
 	listener_worker_results_collect(fds[0], slots, 4, &metrics);

@@ -102,7 +102,7 @@ def closed_after_reload(binary):
             upstream.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
             upstream.close()
             require_close(client)
-            ending = "disconnect, reason: error, errno: ECONNRESET"
+            ending = "disconnect, reason: error, errno: ECONNRESET, side: upstream, operation: recv, read_eof: false"
             record = terminal(server.lines, next_identity, ending)
             assert "[WARN] src: 127.0.0.1," in record and ", type: game, " in record, record
         assert not any("] metrics schema=" in line for line in server.lines())
@@ -119,6 +119,7 @@ def closed_after_reload(binary):
         numeric, named = paired[f"{instance}/{sequence}"], paired[f"{next_instance}/{next_sequence}"]
         assert (numeric["dst"], numeric["dst_ip"], numeric["dst_family"]) == ("127.0.0.1", "127.0.0.1", "ipv4"), numeric
         assert (named["dst"], named["dst_ip"], named["dst_port"], named["dst_family"]) == ("localhost", "127.0.0.1", backend.getsockname()[1], "ipv4"), named
+        assert (named["side"], named["operation"], named["read_eof"]) == ("upstream", "recv", False), named
     return instance
 
 

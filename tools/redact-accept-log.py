@@ -38,7 +38,9 @@ WORKER_REJECTION = re.compile(rb"(?:, worker_pid: " + WORKER_IDENTITY + rb")?, s
 TERMINAL_STATUS = re.compile(
     rb"(?P<kind>, type: (?:game|transfer))?, worker_pid: (?P<identity>[^,]*(?:, session: [^,]*)?), status: (?P<status>disconnect|worker_exit)(?=$|, )")
 TERMINAL_FIELDS = {
-    b"disconnect": rb", reason: (?:closed|idle|(?P<error>error)(?:, errno: (?:E[A-Z0-9_]+|[1-9][0-9]{0,9}))?)",
+    b"disconnect": (rb", reason: (?:closed|idle|(?P<error>error)(?:, errno: (?:E[A-Z0-9_]+|[1-9][0-9]{0,9}))?"
+                    rb"(?:, side: (?:client|upstream))?(?:, operation: (?:validate|clock_gettime|fcntl|poll|poll_event|recv|send|shutdown))?"
+                    rb"(?:, read_eof: (?:true|false))?(?:, pending_bytes: [0-9]{1,20})?)"),
     b"worker_exit": rb", (?:signal: (?P<signal>SIG[A-Z0-9]+|[1-9][0-9]{0,2})|exit_code: (?P<exit_code>[0-9]{1,3})|reason: unknown)",
 }
 ROUTE_STATUSES = {b"accept", b"reject_dstnoresolve", b"reject_dstnoconnect", b"reject_seedoverflow"}

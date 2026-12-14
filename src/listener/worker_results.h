@@ -25,7 +25,7 @@
 typedef struct {
 	connection_result observation;
 	time_t disconnected_at;
-	int relay_errno;
+	net_relay_error relay_error;
 	uint32_t setup;
 } listener_worker_result;
 typedef struct {

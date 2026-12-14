@@ -651,11 +651,11 @@ class MetricsReportTests(unittest.TestCase):
         for private in ("192.0.2.10", "192.0.2.11", "192.0.2.20", "Alex"):
             self.assertNotIn(private, json.dumps(report))
 
-    def test_sessions_read_split_endpoints_across_rotations(self):
+    def test_sessions_read_split_endpoints_and_numeric_error_across_rotations(self):
         source = ("peer: [REDACTED], peer_port: 41234, peer_family: ipv4, proxy: accepted_trusted, "
                   "src: [REDACTED], src_port: 51024, src_family: ipv6")
         route = ", type: game, vhost: [REDACTED], dst: [REDACTED], dst_port: 64104, dst_ip: [REDACTED], dst_family: ipv6"
-        ending = ", reason: error, errno: 1234"
+        ending = ", reason: error, errno: 1234, side: client, operation: send, read_eof: true, pending_bytes: 512"
         old = self.root / "access.log.1.gz"
         active = self.root / "access.log"
         old.write_bytes(gzip.compress(worker_record("accept", route, LOGIN_NAME, source=source)))
@@ -666,7 +666,8 @@ class MetricsReportTests(unittest.TestCase):
         redacted, legacy = report["sessions"]
         self.assertEqual((redacted["peer_family"], redacted["src_family"], redacted["dst_family"]), ("ipv4", "ipv6", "ipv6"))
         self.assertEqual((redacted["dst"], redacted["dst_port"], redacted["dst_ip"]), ("[REDACTED]", 64104, "[REDACTED]"))
-        self.assertEqual(redacted["errno"], "1234")
+        self.assertEqual((redacted["errno"], redacted["side"], redacted["operation"], redacted["read_eof"], redacted["pending_bytes"]),
+                         ("1234", "client", "send", True, 512))
         self.assertIsNone(legacy["dst_family"])
         self.assertIsNone(legacy["dst_ip"])
 

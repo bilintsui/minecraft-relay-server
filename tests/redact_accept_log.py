@@ -129,12 +129,12 @@ class RedactAcceptLogTests(unittest.TestCase):
         expected = ending.replace(b"192.0.2.14", b"[REDACTED]")
         self.assertEqual(self.run_tool(abort + ending).stdout, abort + expected)
 
-    def test_masks_split_endpoints_and_keeps_ports_and_families(self):
+    def test_masks_split_endpoints_and_keeps_ports_families_and_error_details(self):
         proxy = b"peer: 2001:db8::1, peer_port: 41234, peer_family: ipv6, proxy: accepted_trusted, "
         source = b"src: 192.0.2.14, src_port: 51024, src_family: ipv4, type: game"
         target = b", dst: backend.example, dst_port: 64104, dst_ip: 2001:db8::20, dst_family: ipv6"
         accepted = INFO + proxy + source + b", vhost: play.example" + target + WORKER + ACCEPT
-        details = b", status: disconnect, reason: error, errno: 1234\n"
+        details = b", status: disconnect, reason: error, errno: 1234, side: client, operation: send, read_eof: true, pending_bytes: 512\n"
         ending = WARN + proxy + source + WORKER + details
         before = WARN + b"src: 192.0.2.14:51025, status: abort_init\n"
         expected_proxy = proxy.replace(b"2001:db8::1", b"[REDACTED]")

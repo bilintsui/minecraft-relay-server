@@ -44,6 +44,19 @@ typedef struct {
 static const uint8_t net_v4mapped_prefix[12] = { [10] = 0xff, [11] = 0xff };
 
 /* section: functions (local) */
+static net_relay_error net_relay_error_details(int number, net_relay_operation operation, net_relay_side side, const net_relay_queue *queue_c2o, const net_relay_queue *queue_o2c) {
+	net_relay_error error = { .number = number, .operation = operation, .side = side };
+	if (side != NET_RELAY_SIDE_NONE) {
+		const net_relay_queue *read_queue = side == NET_RELAY_SIDE_CLIENT ? queue_c2o : queue_o2c;
+		const net_relay_queue *write_queue = side == NET_RELAY_SIDE_CLIENT ? queue_o2c : queue_c2o;
+		error.read_eof = read_queue->peer_eof;
+		if (operation == NET_RELAY_OP_SEND || operation == NET_RELAY_OP_POLL_EVENT) {
+			error.pending_bytes = write_queue->length - write_queue->offset;
+		}
+	}
+	return error;
+}
+
 static bool net_relay_finished(const net_relay_queue *queue_c2o, const net_relay_queue *queue_o2c) {
 	return queue_c2o->peer_eof && queue_o2c->peer_eof && queue_c2o->offset == queue_c2o->length && queue_o2c->offset == queue_o2c->length && queue_c2o->shutdown_sent && queue_o2c->shutdown_sent;
 }
@@ -96,14 +109,14 @@ static void net_relay_queue_compact(net_relay_queue *queue) {
 	queue->offset = 0;
 }
 
-static bool net_relay_queue_drain(net_relay_queue *queue, int socket_fd, struct timespec *last_activity) {
+static net_relay_operation net_relay_queue_drain(net_relay_queue *queue, int socket_fd, struct timespec *last_activity) {
 	while (queue->offset < queue->length) {
 		ssize_t sent = send(socket_fd, queue->data + queue->offset, queue->length - queue->offset, MSG_NOSIGNAL);
 		if (sent > 0) {
 			queue->offset += (size_t)sent;
 			net_relay_bytes_add(&queue->delivered, (size_t)sent);
 			if (!net_relay_mark_activity(last_activity)) {
-				return false;
+				return NET_RELAY_OP_CLOCK_GETTIME;
 			}
 			continue;
 		}
@@ -116,20 +129,20 @@ static bool net_relay_queue_drain(net_relay_queue *queue, int socket_fd, struct 
 		if (sent == 0) {
 			errno = EIO;
 		}
-		return false;
+		return NET_RELAY_OP_SEND;
 	}
 	net_relay_queue_compact(queue);
-	return true;
+	return NET_RELAY_OP_NONE;
 }
 
-static bool net_relay_queue_fill(net_relay_queue *queue, int socket_fd, struct timespec *last_activity) {
+static net_relay_operation net_relay_queue_fill(net_relay_queue *queue, int socket_fd, struct timespec *last_activity) {
 	net_relay_queue_compact(queue);
 	while ((!queue->peer_eof) && (queue->length < NET_RELAY_BUFFER_BYTES)) {
 		ssize_t received = recv(socket_fd, queue->data + queue->length, NET_RELAY_BUFFER_BYTES - queue->length, 0);
 		if (received > 0) {
 			queue->length += (size_t)received;
 			if (!net_relay_mark_activity(last_activity)) {
-				return false;
+				return NET_RELAY_OP_CLOCK_GETTIME;
 			}
 			continue;
 		}
@@ -140,9 +153,9 @@ static bool net_relay_queue_fill(net_relay_queue *queue, int socket_fd, struct t
 		if ((errno == EINTR) || (errno == EAGAIN) || (errno == EWOULDBLOCK)) {
 			break;
 		}
-		return false;
+		return NET_RELAY_OP_RECV;
 	}
-	return true;
+	return NET_RELAY_OP_NONE;
 }
 
 static bool net_relay_shutdown_propagate(net_relay_queue *queue, int socket_fd) {
@@ -305,23 +318,39 @@ net_addrp net_ntop(sa_family_t family, const void *src) {
  * Each direction has a bounded queue.  pending_out is copied into the
  * client-to-upstream queue before any client bytes are read.
  */
-net_relay_status net_relay(int socket_in, int socket_out, const void *pending_out, size_t pending_size, net_relay_bytes *bytes) {
+net_relay_status net_relay(int socket_in, int socket_out, const void *pending_out, size_t pending_size, net_relay_bytes *bytes, net_relay_error *error) {
 	net_relay_queue queue_c2o = { 0 };
 	net_relay_queue queue_o2c = { 0 };
 	struct pollfd events[NET_RELAY_POLL_COUNT];
 	struct timespec last_activity;
 	net_relay_status result = NET_RELAY_ERROR;
+	net_relay_operation operation = NET_RELAY_OP_VALIDATE;
+	net_relay_side side = NET_RELAY_SIDE_NONE;
 	int cleanup_errno;
 	if ((socket_in < 0) || (socket_out < 0) || (socket_in == socket_out) || ((pending_out == NULL) && (pending_size > 0)) || (pending_size > NET_RELAY_BUFFER_BYTES)) {
 		errno = EINVAL;
 		goto cleanup;
 	}
 	if (clock_gettime(CLOCK_MONOTONIC, &last_activity) == -1) {
+		operation = NET_RELAY_OP_CLOCK_GETTIME;
 		goto cleanup;
 	}
 	int flags_in, flags_out;
-	if ((flags_in = fcntl(socket_in, F_GETFL)) == -1 || (flags_out = fcntl(socket_out, F_GETFL)) == -1
-		|| fcntl(socket_in, F_SETFL, flags_in | O_NONBLOCK) == -1 || fcntl(socket_out, F_SETFL, flags_out | O_NONBLOCK) == -1) {
+	operation = NET_RELAY_OP_FCNTL;
+	if ((flags_in = fcntl(socket_in, F_GETFL)) == -1) {
+		side = NET_RELAY_SIDE_CLIENT;
+		goto cleanup;
+	}
+	if ((flags_out = fcntl(socket_out, F_GETFL)) == -1) {
+		side = NET_RELAY_SIDE_UPSTREAM;
+		goto cleanup;
+	}
+	if (fcntl(socket_in, F_SETFL, flags_in | O_NONBLOCK) == -1) {
+		side = NET_RELAY_SIDE_CLIENT;
+		goto cleanup;
+	}
+	if (fcntl(socket_out, F_SETFL, flags_out | O_NONBLOCK) == -1) {
+		side = NET_RELAY_SIDE_UPSTREAM;
 		goto cleanup;
 	}
 	if (pending_size > 0) {
@@ -347,6 +376,7 @@ net_relay_status net_relay(int socket_in, int socket_out, const void *pending_ou
 		};
 		struct timespec now;
 		if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
+			operation = NET_RELAY_OP_CLOCK_GETTIME;
 			goto cleanup;
 		}
 		int wait_ms = net_relay_idle_remaining_ms(&last_activity, &now);
@@ -363,42 +393,64 @@ net_relay_status net_relay(int socket_in, int socket_out, const void *pending_ou
 			if (errno == EINTR) {
 				continue;
 			}
+			operation = NET_RELAY_OP_POLL;
 			goto cleanup;
 		}
 		for (int event_index = 0; event_index < NET_RELAY_POLL_COUNT; event_index++) {
 			if (events[event_index].revents & POLLNVAL) {
 				errno = EIO;
+				operation = NET_RELAY_OP_POLL_EVENT;
+				side = event_index == NET_RELAY_POLL_IN ? NET_RELAY_SIDE_CLIENT : NET_RELAY_SIDE_UPSTREAM;
 				goto cleanup;
 			}
 		}
 		for (int event_index = NET_RELAY_POLL_IN; event_index < NET_RELAY_POLL_COUNT; event_index++) {
-			int socket_fd = event_index == NET_RELAY_POLL_IN ? socket_in : socket_out;
-			net_relay_queue *read_queue = event_index == NET_RELAY_POLL_IN ? &queue_c2o : &queue_o2c;
-			net_relay_queue *write_queue = event_index == NET_RELAY_POLL_IN ? &queue_o2c : &queue_c2o;
+			bool client = event_index == NET_RELAY_POLL_IN;
+			int socket_fd = client ? socket_in : socket_out;
+			net_relay_queue *read_queue = client ? &queue_c2o : &queue_o2c;
+			net_relay_queue *write_queue = client ? &queue_o2c : &queue_c2o;
+			net_relay_side event_side = client ? NET_RELAY_SIDE_CLIENT : NET_RELAY_SIDE_UPSTREAM;
 			size_t queued_before = read_queue->length - read_queue->offset;
 			if ((queued_before < NET_RELAY_BUFFER_BYTES) && (events[event_index].revents & (POLLIN | POLLRDHUP | POLLHUP | POLLERR))
-				&& (!net_relay_queue_fill(read_queue, socket_fd, &last_activity))) {
+				&& (operation = net_relay_queue_fill(read_queue, socket_fd, &last_activity)) != NET_RELAY_OP_NONE) {
+				side = event_side;
 				goto cleanup;
 			}
-			if ((write_queue->offset < write_queue->length) && (events[event_index].revents & (POLLOUT | POLLHUP | POLLERR)) && (!net_relay_queue_drain(write_queue, socket_fd, &last_activity))) {
+			if ((write_queue->offset < write_queue->length) && (events[event_index].revents & (POLLOUT | POLLHUP | POLLERR))
+				&& (operation = net_relay_queue_drain(write_queue, socket_fd, &last_activity)) != NET_RELAY_OP_NONE) {
+				side = event_side;
 				goto cleanup;
 			}
 			if ((events[event_index].revents & (POLLHUP | POLLERR)) && (!read_queue->peer_eof)
 				&& (queued_before == read_queue->length - read_queue->offset) && (queued_before < NET_RELAY_BUFFER_BYTES)) {
 				errno = EIO;
+				operation = NET_RELAY_OP_POLL_EVENT;
+				side = event_side;
 				goto cleanup;
 			}
 			if ((events[event_index].revents & (POLLHUP | POLLERR)) && (write_queue->offset < write_queue->length)) {
 				errno = EPIPE;
+				operation = NET_RELAY_OP_POLL_EVENT;
+				side = event_side;
 				goto cleanup;
 			}
 		}
-		if ((!net_relay_shutdown_propagate(&queue_c2o, socket_out)) || (!net_relay_shutdown_propagate(&queue_o2c, socket_in))) {
+		if (!net_relay_shutdown_propagate(&queue_c2o, socket_out)) {
+			operation = NET_RELAY_OP_SHUTDOWN;
+			side = NET_RELAY_SIDE_UPSTREAM;
+			goto cleanup;
+		}
+		if (!net_relay_shutdown_propagate(&queue_o2c, socket_in)) {
+			operation = NET_RELAY_OP_SHUTDOWN;
+			side = NET_RELAY_SIDE_CLIENT;
 			goto cleanup;
 		}
 	}
 cleanup:
 	cleanup_errno = errno;
+	if (error != NULL) {
+		*error = result == NET_RELAY_ERROR ? net_relay_error_details(cleanup_errno, operation, side, &queue_c2o, &queue_o2c) : (net_relay_error){ 0 };
+	}
 	if (bytes != NULL) {
 		bytes->to_client = queue_o2c.delivered;
 		bytes->to_upstream = queue_c2o.delivered;

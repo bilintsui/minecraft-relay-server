@@ -71,23 +71,45 @@ static const char *listener_worker_log_filename(const listener_worker_slot *slot
 }
 
 static void listener_worker_log_disconnect(const listener_context *context, const listener_worker_slot *slot) {
+	static const char *const operations[NET_RELAY_OP_COUNT] = {
+		[NET_RELAY_OP_VALIDATE] = "validate",
+		[NET_RELAY_OP_CLOCK_GETTIME] = "clock_gettime",
+		[NET_RELAY_OP_FCNTL] = "fcntl",
+		[NET_RELAY_OP_POLL] = "poll",
+		[NET_RELAY_OP_POLL_EVENT] = "poll_event",
+		[NET_RELAY_OP_RECV] = "recv",
+		[NET_RELAY_OP_SEND] = "send",
+		[NET_RELAY_OP_SHUTDOWN] = "shutdown"
+	};
 	const listener_worker_result *result = &slot->result;
+	const net_relay_error *failure = &result->relay_error;
 	bool error = result->observation.relay == CONNECTION_RELAY_ERROR;
 	const char *reason = error ? "error" : (result->observation.relay == CONNECTION_RELAY_IDLE ? "idle" : "closed");
-	char error_field[48] = "";
-	if (result->relay_errno > 0) {
-		const char *name = strerrorname_np(result->relay_errno);
+	char errno_field[48] = "", side_field[24] = "", operation_field[40] = "", pending_field[48] = "";
+	const char *eof_field = "";
+	if (failure->number > 0) {
+		const char *name = strerrorname_np(failure->number);
 		if (name == NULL) {
-			snprintf(error_field, sizeof(error_field), ", errno: %d", result->relay_errno);
+			snprintf(errno_field, sizeof(errno_field), ", errno: %d", failure->number);
 		} else {
-			snprintf(error_field, sizeof(error_field), ", errno: %s", name);
+			snprintf(errno_field, sizeof(errno_field), ", errno: %s", name);
 		}
+	}
+	if (failure->side != NET_RELAY_SIDE_NONE) {
+		snprintf(side_field, sizeof(side_field), ", side: %s", failure->side == NET_RELAY_SIDE_CLIENT ? "client" : "upstream");
+		eof_field = failure->read_eof ? ", read_eof: true" : ", read_eof: false";
+	}
+	if (operations[failure->operation] != NULL) {
+		snprintf(operation_field, sizeof(operation_field), ", operation: %s", operations[failure->operation]);
+	}
+	if (failure->pending_bytes != 0) {
+		snprintf(pending_field, sizeof(pending_field), ", pending_bytes: %zu", failure->pending_bytes);
 	}
 	char fields[LISTENER_WORKER_LOG_FIELDS_SIZE];
 	listener_worker_log_fields(&context->workers, slot->pid, slot->id, fields);
-	char details[256];
-	snprintf(details, sizeof(details), "type: %s, %sstatus: disconnect, reason: %s%s",
-		result->setup == CONNECTION_SETUP_LONG_TRANSFER ? "transfer" : "game", fields, reason, error_field
+	char details[LISTENER_WORKER_LOG_FIELDS_SIZE + 256U];
+	snprintf(details, sizeof(details), "type: %s, %sstatus: disconnect, reason: %s%s%s%s%s%s",
+		result->setup == CONNECTION_SETUP_LONG_TRANSFER ? "transfer" : "game", fields, reason, errno_field, side_field, operation_field, eof_field, pending_field
 	);
 	connection_setup_log_record_at(listener_worker_log_filename(slot), slot->log_level, error ? MKSYS_LEVEL_WARNING : MKSYS_LEVEL_INFORMATION,
 		&slot->proxy, &slot->client, result->disconnected_at, details
@@ -178,8 +200,7 @@ static exit_code listener_worker_run(int client_fd, net_addrbundle client, const
 	listener_worker_result result = { .setup = setup_status };
 	if (setup_status == CONNECTION_SETUP_LONG_GAME || setup_status == CONNECTION_SETUP_LONG_TRANSFER) {
 		connection_observation_relay_begin(&observation);
-		net_relay_status status = net_relay(client_fd, socket_outbound, seed, seed_size, &observation.result.bytes);
-		result.relay_errno = status == NET_RELAY_ERROR ? errno : 0;
+		net_relay_status status = net_relay(client_fd, socket_outbound, seed, seed_size, &observation.result.bytes, &result.relay_error);
 		time_t disconnected_at = time(NULL);
 		result.disconnected_at = disconnected_at < 0 ? (time_t)-1 : disconnected_at;
 		connection_relay_outcome outcome = status == NET_RELAY_CLOSED ? CONNECTION_RELAY_CLOSED : (status == NET_RELAY_IDLE ? CONNECTION_RELAY_IDLE : CONNECTION_RELAY_ERROR);

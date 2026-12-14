@@ -136,7 +136,9 @@ WORKER_LOG_FIELDS = {
     "reject_rewritefailed": (WORKER_TYPE, r", username: .*"),
     **{status: (r", type: (?P<type>game)", "") for status in ("reject_gamerelay_oldclient", "reject_gamerelay_12w17a", "reject_gamerelay_13w41*")},
     "reject_unidentproto": ("", ""),
-    "disconnect": (WORKER_TYPE, r", reason: (?P<reason>closed|idle|error)(?:, errno: (?P<errno>E[A-Z0-9_]+|[1-9][0-9]{0,9}))?"),
+    "disconnect": (WORKER_TYPE, r", reason: (?P<reason>closed|idle|error)(?:, errno: (?P<errno>E[A-Z0-9_]+|[1-9][0-9]{0,9}))?"
+                   r"(?:, side: (?P<side>client|upstream))?(?:, operation: (?P<operation>validate|clock_gettime|fcntl|poll|poll_event|recv|send|shutdown))?"
+                   r"(?:, read_eof: (?P<read_eof>true|false))?(?:, pending_bytes: (?P<pending_bytes>[0-9]{1,20}))?"),
     "worker_exit": ("", r", (?:signal: (?P<signal>SIG[A-Z0-9]+|[1-9][0-9]{0,2})|exit_code: (?P<exit_code>[0-9]{1,3})|reason: (?P<reason>unknown))"),
 }
 LEGACY_LOGIN_BOUNDARY = re.compile(
@@ -665,8 +667,13 @@ def parse_worker_record(setup, identity, status, suffix, split):
     if fields is None or end is None:
         raise ValueError("invalid_session_fields")
     fields.update(end.groupdict())
-    if fields.get("errno") and fields["reason"] != "error":
+    error_keys = ("errno", "side", "operation", "read_eof", "pending_bytes")
+    if fields.get("reason") != "error" and any(fields.get(key) is not None for key in error_keys):
         raise ValueError("invalid_session_fields")
+    if fields.get("read_eof") is not None:
+        fields["read_eof"] = fields["read_eof"] == "true"
+    if fields.get("pending_bytes") is not None:
+        fields["pending_bytes"] = int(fields["pending_bytes"])
     if fields.get("exit_code") is not None:
         fields["exit_code"] = int(fields["exit_code"])
         if fields["exit_code"] > 255:
@@ -802,7 +809,8 @@ class SessionReport(Diagnostics):
                 "end_status": terminal.status if terminal else None, "end_reason": terminal.fields.get("reason") if terminal else None,
                 "errno": terminal.fields.get("errno") if terminal else None, "worker_exit_time": worker_exit.time if worker_exit else None,
                 "worker_signal": exit_fields.get("signal"), "worker_exit_code": exit_fields.get("exit_code"), "worker_exit_reason": exit_fields.get("reason"),
-                **{key: connection_fields.get(key) for key in ("src_family", "peer_family", "dst", "dst_port", "dst_ip", "dst_family")}}
+                **{key: connection_fields.get(key) for key in ("src_family", "peer_family", "dst", "dst_port", "dst_ip", "dst_family")},
+                **{key: end_fields.get(key) for key in ("side", "operation", "read_eof", "pending_bytes")}}
 
     def result(self):
         rows = [self.session_row(session_id, session) for session_id, session in self.sessions.items() if not session.conflicting]

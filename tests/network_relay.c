@@ -54,6 +54,7 @@ typedef struct {
 
 /* section: global variables */
 static size_t relay_send_injection_allowance;
+static int relay_send_injection_error = EAGAIN;
 static int relay_send_injection_fd = -1;
 static bool relay_send_injection_pending;
 
@@ -235,7 +236,7 @@ static bool relay_session_start(relay_test_session *session, const void *pending
 			relay_send_injection_pending = true;
 		}
 		net_relay_bytes bytes;
-		net_relay_status status = net_relay(client_pair[1], upstream_pair[1], pending_out, pending_size, &bytes);
+		net_relay_status status = net_relay(client_pair[1], upstream_pair[1], pending_out, pending_size, &bytes, NULL);
 		if (expected != NULL && (bytes.to_client != expected->to_client || bytes.to_upstream != expected->to_upstream)) {
 			_exit(RELAY_TEST_CHILD_ERROR);
 		}
@@ -286,12 +287,14 @@ static bool relay_test_arguments(void) {
 	bool test_result = false;
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "could not create argument sockets");
 	errno = 0;
-	CHECK(net_relay(pair[0], pair[1], NULL, 1, NULL) == NET_RELAY_ERROR && errno == EINVAL, "NULL non-empty seed was accepted");
+	net_relay_error error;
+	CHECK(net_relay(pair[0], pair[1], NULL, 1, NULL, &error) == NET_RELAY_ERROR && errno == EINVAL, "NULL non-empty seed was accepted");
+	CHECK(error.number == EINVAL && error.operation == NET_RELAY_OP_VALIDATE && error.side == NET_RELAY_SIDE_NONE, "invalid seed error context was lost");
 	pair[0] = -1;
 	pair[1] = -1;
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "could not recreate argument sockets");
 	errno = 0;
-	CHECK(net_relay(pair[0], pair[1], &byte, NET_RELAY_BUFFER_BYTES + 1U, NULL) == NET_RELAY_ERROR && errno == EINVAL, "oversized seed was accepted");
+	CHECK(net_relay(pair[0], pair[1], &byte, NET_RELAY_BUFFER_BYTES + 1U, NULL, NULL) == NET_RELAY_ERROR && errno == EINVAL, "oversized seed was accepted");
 	pair[0] = -1;
 	pair[1] = -1;
 	test_result = true;
@@ -555,6 +558,43 @@ cleanup:
 	return test_result;
 }
 
+static bool relay_test_write_error(int number) {
+	int client[2] = { -1, -1 }, upstream[2] = { -1, -1 };
+	static const char payload[] = "queued response";
+	bool test_result = false;
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, client) == 0 && socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, upstream) == 0, "could not create write-error sockets");
+	CHECK(send(upstream[0], payload, sizeof(payload), 0) == sizeof(payload), "could not queue response");
+	if (number == EPIPE) {
+		close(client[0]);
+		client[0] = -1;
+	} else {
+		relay_send_injection_allowance = 0;
+		relay_send_injection_error = number;
+		relay_send_injection_fd = client[1];
+		relay_send_injection_pending = true;
+	}
+	net_relay_error error;
+	net_relay_status status = net_relay(client[1], upstream[1], NULL, 0, NULL, &error);
+	client[1] = upstream[1] = -1;
+	CHECK(status == NET_RELAY_ERROR && errno == number && error.number == number, "write error number was lost");
+	CHECK(error.side == NET_RELAY_SIDE_CLIENT && error.operation == NET_RELAY_OP_SEND, "write error side or operation was lost");
+	CHECK(error.read_eof == (number == EPIPE) && error.pending_bytes == sizeof(payload), "write error queue state was lost");
+	test_result = true;
+
+cleanup:
+	relay_send_injection_pending = false;
+	relay_send_injection_error = EAGAIN;
+	for (size_t index = 0; index < 2; index++) {
+		if (client[index] >= 0) {
+			close(client[index]);
+		}
+		if (upstream[index] >= 0) {
+			close(upstream[index]);
+		}
+	}
+	return test_result;
+}
+
 /* section: functions (exported) */
 ssize_t __real_send(int socket_fd, const void *buffer, size_t size, int flags);
 
@@ -562,7 +602,7 @@ ssize_t __wrap_send(int socket_fd, const void *buffer, size_t size, int flags) {
 	if (relay_send_injection_pending && socket_fd == relay_send_injection_fd) {
 		if (relay_send_injection_allowance == 0) {
 			relay_send_injection_pending = false;
-			errno = EAGAIN;
+			errno = relay_send_injection_error;
 			return -1;
 		}
 		if (size > relay_send_injection_allowance) {
@@ -614,6 +654,10 @@ int main(void) {
 	}
 	if (!relay_test_hup_unread()) {
 		fprintf(stderr, "HUP unread-data test failed\n");
+		return EXIT_FAILURE;
+	}
+	if (!relay_test_write_error(EPIPE) || !relay_test_write_error(1234)) {
+		fprintf(stderr, "write error details test failed\n");
 		return EXIT_FAILURE;
 	}
 	return EXIT_SUCCESS;
