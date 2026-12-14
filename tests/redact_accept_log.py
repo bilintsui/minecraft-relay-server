@@ -132,7 +132,7 @@ class RedactAcceptLogTests(unittest.TestCase):
     def test_masks_split_endpoints_and_keeps_ports_families_and_error_details(self):
         proxy = b"peer: 2001:db8::1, peer_port: 41234, peer_family: ipv6, proxy: accepted_trusted, "
         source = b"src: 192.0.2.14, src_port: 51024, src_family: ipv4, type: game"
-        target = b", dst: backend.example, dst_port: 64104, dst_ip: 2001:db8::20, dst_family: ipv6"
+        target = b", dst: backend.example, dst_port: 64104, dst_ip: 2001:db8::20, dst_family: ipv6, dst_candidates: dual"
         accepted = INFO + proxy + source + b", vhost: play.example" + target + WORKER + ACCEPT
         details = b", status: disconnect, reason: error, errno: 1234, side: client, operation: send, read_eof: true, pending_bytes: 512\n"
         ending = WARN + proxy + source + WORKER + details
@@ -146,6 +146,15 @@ class RedactAcceptLogTests(unittest.TestCase):
         result = self.run_tool(gzip.compress(before + accepted) + gzip.compress(ending)).stdout
         self.assertEqual(result, expected)
         self.assertEqual(self.run_tool(result).stdout, expected)
+
+    def test_status_candidate_families(self):
+        setup = (INFO + b"src: 192.0.2.14, src_port: 51024, src_family: ipv4, type: motd, vhost: play.example, "
+                 b"dst: 2001:db8::20, dst_port: 25565, dst_family: ipv6, dst_candidates: ")
+        for candidates in (b"ipv6_only", b"dual", b"unknown"):
+            raw = setup + candidates + b", status: accept\n"
+            self.assertEqual(self.run_tool(raw).stdout, raw.replace(b"192.0.2.14", b"[REDACTED]").replace(b"play.example", b"[REDACTED]").replace(b"2001:db8::20", b"[REDACTED]"))
+        for invalid in (b"ipv4_only", b"other"):
+            self.assertEqual(self.run_tool(setup + invalid + b", status: accept\n", expected=1).stdout, b"")
 
     def test_masks_dialed_ip_on_rejection_without_hiding_host_or_source(self):
         setup = WARN + b"src: 192.0.2.30, src_port: 51024, src_family: ipv4, type: motd, vhost: play.example"

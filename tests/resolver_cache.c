@@ -361,6 +361,9 @@ static bool cache_test_metrics(void) {
 	CHECK(snapshot.query[METRICS_QUERY_TYPE_OTHER].acquire_bad_argument == 1 && snapshot.ttl[METRICS_QUERY_TYPE_A][METRICS_PAYLOAD_KIND_POSITIVE].count == 2
 		&& snapshot.ttl[METRICS_QUERY_TYPE_A][METRICS_PAYLOAD_KIND_POSITIVE].sum == 60, "cache metrics qtype or positive TTL attribution was incorrect");
 	resolver_cache_view view;
+	CHECK(resolver_cache_entry_fresh_status(entry, &completed_at) == RESOLVER_CACHE_VIEW_FRESH_POSITIVE
+		&& resolver_cache_entry_fresh_status(entry, &expires_at) == RESOLVER_CACHE_VIEW_EMPTY
+		&& resolver_cache_metrics_get(cache, &snapshot) && a->expiry_positive == 0 && a->resident_positive == 1, "observing freshness changed cache ownership or expiry counters");
 	CHECK(resolver_cache_entry_view(entry, &expires_at, &view) && view.status == RESOLVER_CACHE_VIEW_EMPTY, "cache metrics payload did not expire");
 	CHECK(resolver_cache_metrics_get(cache, &snapshot) && snapshot.query[METRICS_QUERY_TYPE_A].expiry_positive == 1
 		&& snapshot.query[METRICS_QUERY_TYPE_A].resident_positive == 0, "cache expiry metrics were incorrect");

@@ -127,7 +127,7 @@ WORKER_TYPE = r", type: (?P<type>game|transfer)"
 WORKER_VHOST = r", vhost: (?P<vhost>.*)"
 WORKER_DST = re.compile(
     r"(?P<dst>[^,]*(?:,(?! )[^,]*)*)(?:, dst_port: (?P<dst_port>[0-9]{1,5})(?:, dst_ip: (?P<dst_ip>[^,]*(?:,(?! )[^,]*)*))?"
-    r"(?:, dst_family: (?P<dst_family>ipv[46]))?)?")
+    r"(?:, dst_family: (?P<dst_family>ipv[46])(?:, dst_candidates: (?P<dst_candidates>ipv[46]_only|dual|unknown))?)?)?")
 LEGACY_DST = re.compile(r"(?P<dst>.*):(?P<dst_port>[0-9]{1,5})")
 WORKER_ROUTE_STATUSES = ("accept", "reject_dstnoresolve", "reject_dstnoconnect", "reject_seedoverflow")
 WORKER_LOG_FIELDS = {
@@ -619,6 +619,9 @@ def session_destination_fields(destination, status, split):
     if ((not unresolved and (port is None or match["dst_family"] is None)) or (port is not None and int(port) > 65535)
             or (match["dst_ip"] is not None and match["dst_family"] is None)):
         return None
+    candidates = match["dst_candidates"]
+    if candidates and candidates.endswith("_only") and candidates != match["dst_family"] + "_only":
+        return None
     fields = match.groupdict()
     fields["dst_port"] = int(port) if port is not None else None
     if not unresolved and fields["dst_ip"] is None:
@@ -809,7 +812,7 @@ class SessionReport(Diagnostics):
                 "end_status": terminal.status if terminal else None, "end_reason": terminal.fields.get("reason") if terminal else None,
                 "errno": terminal.fields.get("errno") if terminal else None, "worker_exit_time": worker_exit.time if worker_exit else None,
                 "worker_signal": exit_fields.get("signal"), "worker_exit_code": exit_fields.get("exit_code"), "worker_exit_reason": exit_fields.get("reason"),
-                **{key: connection_fields.get(key) for key in ("src_family", "peer_family", "dst", "dst_port", "dst_ip", "dst_family")},
+                **{key: connection_fields.get(key) for key in ("src_family", "peer_family", "dst", "dst_port", "dst_ip", "dst_family", "dst_candidates")},
                 **{key: end_fields.get(key) for key in ("side", "operation", "read_eof", "pending_bytes")}}
 
     def result(self):
@@ -818,6 +821,7 @@ class SessionReport(Diagnostics):
             self.issue("no_sessions", {})
         end_statuses, disconnect_reasons = Counter(), Counter()
         groups = {"type": {}, "vhost": {}}
+        destinations = {}
         durations = []
         for row in rows:
             coverage = row["coverage"]
@@ -826,6 +830,10 @@ class SessionReport(Diagnostics):
                 end_statuses[row["end_status"]] += 1
             if row["end_status"] == "disconnect":
                 disconnect_reasons[row["end_reason"]] += 1
+            outcome = "accept" if coverage != "end_only" else row["end_status"]
+            if row["dst_candidates"] is not None and outcome in ("accept", "reject_dstnoconnect"):
+                key = row["dst_candidates"], row["dst_family"]
+                destinations.setdefault(key, {"accept": 0, "reject_dstnoconnect": 0})[outcome] += 1
             for name, group in groups.items():
                 group.setdefault(row[name], Counter(paired=0, accept_only=0, end_only=0))[coverage] += 1
             if row["duration_seconds"] is not None:
@@ -836,6 +844,7 @@ class SessionReport(Diagnostics):
                 "end_statuses": dict(end_statuses), "disconnect_reasons": dict(disconnect_reasons),
                 "duration_seconds": {"samples": len(durations), "min": min(durations, default=None),
                                      "mean": sum(durations) / len(durations) if durations else None, "max": max(durations, default=None)},
+                "by_destination_family": [{"dst_candidates": candidates, "dst_family": family, **counts} for (candidates, family), counts in sorted(destinations.items())],
                 "by_type": [{"type": key, **counts} for key, counts in groups["type"].items()],
                 "by_vhost": [{"vhost": key, **counts} for key, counts in groups["vhost"].items()], "sessions": rows}
 
@@ -951,6 +960,10 @@ def print_session_summary(result):
         print("Accept-to-disconnect wall time: {samples} samples, min={min}s, mean={mean:.1f}s, max={max}s".format(**stats))
     else:
         print("Accept-to-disconnect wall time: unavailable")
+    if result["by_destination_family"]:
+        print("Backend candidates and selected family")
+        for row in result["by_destination_family"]:
+            print("  {dst_candidates} -> {dst_family}: {accept} accepted, {reject_dstnoconnect} connect failures".format(**row))
     for key, title in (("type", "Request type"), ("vhost", "Virtual host")):
         if result["by_" + key]:
             print(title)

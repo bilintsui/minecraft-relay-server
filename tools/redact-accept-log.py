@@ -48,7 +48,7 @@ REDACTED_SETUPS = {b"accept", b"reject_seedoverflow", b"reject_rewritefailed"}
 DESTINATION_PORT = re.compile(rb":" + PORT + rb"$")
 DESTINATION_FIELDS = re.compile(
     rb"(?P<name>" + ENDPOINT + rb")(?:, dst_port: (?P<port>" + PORT + rb")(?:, dst_ip: (?P<ip>" + ENDPOINT + rb"))?"
-    rb"(?:, dst_family: (?P<family>" + FAMILY + rb"))?)?")
+    rb"(?:, dst_family: (?P<family>" + FAMILY + rb")(?:, dst_candidates: (?P<candidates>ipv[46]_only|dual|unknown))?)?)?")
 SOURCE_ENDPOINT = re.compile(rb"(?:[^:\[\]]*|\[[^\]]*\])(:" + PORT + rb")")
 # A logged dst endpoint can contain an unbracketed IPv6 address followed by a port.
 ADDRESS_TOKEN = re.compile(
@@ -92,6 +92,10 @@ def redact_destination(setup, status, split):
         destination += b", dst_ip: " + MASK
     if fields["family"] is not None:
         destination += b", dst_family: " + fields["family"]
+    if fields["candidates"] is not None:
+        if fields["candidates"].endswith(b"_only") and fields["candidates"] != fields["family"] + b"_only":
+            return None
+        destination += b", dst_candidates: " + fields["candidates"]
     return route, destination
 
 

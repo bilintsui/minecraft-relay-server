@@ -112,6 +112,8 @@ resolver_cache *resolver_cache_create(void);
 void resolver_cache_destroy(resolver_cache *cache);
 /* Acquiring or retaining an entry creates one caller-owned reference. Zero references remove the entry immediately. */
 resolver_cache_acquire_status resolver_cache_entry_acquire(resolver_cache *cache, const char *query_name, uint16_t query_type, resolver_cache_entry **result);
+/* Observe freshness without evicting expired data or changing expiry counters. */
+resolver_cache_view_status resolver_cache_entry_fresh_status(const resolver_cache_entry *entry, const struct timespec *now);
 uint64_t resolver_cache_entry_id(const resolver_cache_entry *entry);
 const char *resolver_cache_entry_name(const resolver_cache_entry *entry);
 /* A stored publication moves result ownership. A transient publication clears the old payload but leaves result ownership with the caller. Other failures change neither. */

@@ -16,6 +16,19 @@
 #include "setup.h"
 
 /* section: functions (local) */
+static const char *connection_candidate_name(route_endpoint_candidates candidates) {
+	switch (candidates) {
+		case ROUTE_ENDPOINT_CANDIDATES_IPV4_ONLY:
+			return "ipv4_only";
+		case ROUTE_ENDPOINT_CANDIDATES_IPV6_ONLY:
+			return "ipv6_only";
+		case ROUTE_ENDPOINT_CANDIDATES_DUAL:
+			return "dual";
+		default:
+			return "unknown";
+	}
+}
+
 static bool connection_proxy_provenance_valid(const connection_proxy_provenance *proxy) {
 	return proxy != NULL && proxy->origin >= CONNECTION_PROXY_DIRECT && proxy->origin <= CONNECTION_PROXY_UNKNOWN && memchr(&proxy->peer, '\0', sizeof(proxy->peer)) != NULL
 		&& (proxy->origin == CONNECTION_PROXY_DIRECT || net_family_name(proxy->peer_family) != NULL);
@@ -56,12 +69,13 @@ void connection_setup_destination_fields(const route_endpoint_snapshot *endpoint
 	bool same_address = configured.err == NET_OK && configured.family == selected->family
 		&& (selected->family == AF_INET ? configured.addr.v4 == selected->addr.v4 : memcmp(configured.addr.v6, selected->addr.v6, sizeof(selected->addr.v6)) == 0);
 	const char *family = net_family_name(selected->family);
+	const char *candidates = connection_candidate_name(endpoint->candidates);
 	if (same_address) {
-		snprintf(fields, CONNECTION_SETUP_DESTINATION_FIELDS_SIZE, ", dst: %s, dst_port: %u, dst_family: %s", destination, endpoint->port, family);
+		snprintf(fields, CONNECTION_SETUP_DESTINATION_FIELDS_SIZE, ", dst: %s, dst_port: %u, dst_family: %s, dst_candidates: %s", destination, endpoint->port, family, candidates);
 		return;
 	}
-	net_addrp selected_address = net_ntop(selected->family, &selected->addr);
-	snprintf(fields, CONNECTION_SETUP_DESTINATION_FIELDS_SIZE, ", dst: %s, dst_port: %u, dst_ip: %s, dst_family: %s", destination, endpoint->port, selected_address.text, family);
+	net_addrp ip = net_ntop(selected->family, &selected->addr);
+	snprintf(fields, CONNECTION_SETUP_DESTINATION_FIELDS_SIZE, ", dst: %s, dst_port: %u, dst_ip: %s, dst_family: %s, dst_candidates: %s", destination, endpoint->port, ip.text, family, candidates);
 }
 
 void connection_setup_log_access(const connection_setup_snapshot *snapshot, mksys_level level, const net_addrbundle *source, const char *format, ...) {

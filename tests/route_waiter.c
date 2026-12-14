@@ -497,6 +497,7 @@ static bool waiter_test_negative(const hosts_table *hosts) {
 		"alternate-family positive result did not finish a waiter after the preferred family resolved negatively");
 	route_endpoint_snapshot snapshot;
 	CHECK(route_waiter_snapshot_take(waiter, &snapshot) && waiter_address_equal(&snapshot.address, AF_INET, "192.0.2.62"), "negative preferred-family fallback selected the wrong endpoint");
+	CHECK(snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_UNKNOWN, "transient negative result was treated as fresh cached NODATA");
 	test_result = true;
 
 cleanup:

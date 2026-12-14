@@ -668,14 +668,45 @@ class MetricsReportTests(unittest.TestCase):
         self.assertEqual((redacted["dst"], redacted["dst_port"], redacted["dst_ip"]), ("[REDACTED]", 64104, "[REDACTED]"))
         self.assertEqual((redacted["errno"], redacted["side"], redacted["operation"], redacted["read_eof"], redacted["pending_bytes"]),
                          ("1234", "client", "send", True, 512))
+        self.assertIsNone(legacy["dst_candidates"])
+        self.assertIsNone(redacted["dst_candidates"])
+        self.assertEqual(report["by_destination_family"], [])
         self.assertIsNone(legacy["dst_family"])
         self.assertIsNone(legacy["dst_ip"])
 
+    def test_session_candidate_families_survive_redaction_and_distinguish_identical_dials(self):
+        source = "src: 192.0.2.10, src_port: 51024, src_family: ipv4"
+        route = ", type: game, vhost: play.example, dst: backend.example, dst_port: 25565, dst_ip: 192.0.2.20, dst_family: ipv4, dst_candidates: "
+        accepted = worker_record("accept", route + "dual", LOGIN_NAME, source=source)
+        end = worker_record("disconnect", ", type: game", ", reason: closed", source=source)
+        single = worker_record("accept", route + "ipv4_only", LOGIN_NAME, session=NEXT_SESSION, source=source)
+        failed = worker_record("reject_dstnoconnect", route + "unknown", LOGIN_NAME, session=SESSION + "1", source=source, level="WARN")
+        raw = accepted + end + single + failed
+        redacted = subprocess.run([sys.executable, str(TOOL.with_name("redact-accept-log.py")), "-"], input=raw, capture_output=True, check=True, timeout=5).stdout
+        self.assertNotIn(b"192.0.2.20", redacted)
+        self.assertNotIn(b"backend.example", redacted.splitlines()[0])
+        report = self.run_tool(redacted, extra=("--sessions",))
+        self.assertEqual(report["by_destination_family"], [
+            {"dst_candidates": "dual", "dst_family": "ipv4", "accept": 1, "reject_dstnoconnect": 0},
+            {"dst_candidates": "ipv4_only", "dst_family": "ipv4", "accept": 1, "reject_dstnoconnect": 0},
+            {"dst_candidates": "unknown", "dst_family": "ipv4", "accept": 0, "reject_dstnoconnect": 1},
+        ])
+        plain = self.run_tool(redacted, format="text", extra=("--sessions",))
+        self.assertIn(b"dual -> ipv4: 1 accepted, 0 connect failures", plain.stdout)
+        exported = self.run_tool(redacted, format="csv", extra=("--sessions",))
+        rows = csv.DictReader(io.StringIO(exported.stdout.decode()))
+        self.assertEqual([row["dst_candidates"] for row in rows], ["dual", "ipv4_only", "unknown"])
+        for invalid in ("ipv6_only", "other"):
+            malformed = worker_record("accept", route + invalid, LOGIN_NAME, source=source)
+            report = self.run_tool(malformed, extra=("--sessions",), expected=1)
+            self.assertEqual(report["errors"]["invalid_session_fields"], 1)
+
     def test_session_uses_split_numeric_dst_without_dst_ip(self):
         source = "src: 2001:db8::10, src_port: 51024, src_family: ipv6"
-        route = ", type: game, vhost: play.example, dst: 2001:db8::20, dst_port: 25565, dst_family: ipv6"
+        route = ", type: game, vhost: play.example, dst: 2001:db8::20, dst_port: 25565, dst_family: ipv6, dst_candidates: ipv6_only"
         report = self.run_tool(worker_record("accept", route, LOGIN_NAME, source=source), extra=("--sessions",))
         row, = report["sessions"]
+        self.assertEqual(row["dst_candidates"], "ipv6_only")
         self.assertEqual((row["dst"], row["dst_ip"], row["dst_port"], row["dst_family"]), ("2001:db8::20", "2001:db8::20", 25565, "ipv6"))
         self.assertNotIn("2001:db8::10", json.dumps(report))
 

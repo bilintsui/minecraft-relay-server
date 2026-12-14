@@ -23,7 +23,7 @@
 #include "../route/endpoint.h"
 
 /* section: defines */
-#define CONNECTION_SETUP_DESTINATION_FIELDS_SIZE	(ROUTE_ENDPOINT_TEXT_SIZE + INET6_ADDRSTRLEN + 64U)
+#define CONNECTION_SETUP_DESTINATION_FIELDS_SIZE	(ROUTE_ENDPOINT_TEXT_SIZE + INET6_ADDRSTRLEN + 96U)
 
 /* logging macro */
 #define CONNECTION_SETUP_LOG(snapshot, lvl, ...)	MKSYS_LOG((snapshot)->log_filename, (snapshot)->log_level, lvl, __VA_ARGS__)

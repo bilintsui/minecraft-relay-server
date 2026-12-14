@@ -33,6 +33,12 @@
 
 /* section: types */
 typedef enum {
+	ROUTE_ENDPOINT_CANDIDATES_UNKNOWN,
+	ROUTE_ENDPOINT_CANDIDATES_IPV4_ONLY,
+	ROUTE_ENDPOINT_CANDIDATES_IPV6_ONLY,
+	ROUTE_ENDPOINT_CANDIDATES_DUAL
+} route_endpoint_candidates;
+typedef enum {
 	ROUTE_ENDPOINT_OVERLAY_NONE,
 	ROUTE_ENDPOINT_OVERLAY_POSITIVE,
 	ROUTE_ENDPOINT_OVERLAY_UNAVAILABLE
@@ -66,6 +72,7 @@ typedef enum {
 } route_endpoint_select_status;
 typedef struct {
 	net_addr address;
+	route_endpoint_candidates candidates;
 	char configured_address[ROUTE_ENDPOINT_TEXT_SIZE];
 	size_t destination_index;
 	uint64_t generation_identity;

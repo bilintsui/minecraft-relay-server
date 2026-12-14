@@ -39,26 +39,55 @@ typedef enum {
 } route_endpoint_address_status;
 
 /* section: functions (local) */
-static route_endpoint_address_status route_endpoint_address_family_select(const net_addr *addresses, size_t address_count, sa_family_t family, net_addr *result) {
-	if (result == NULL || (address_count > 0 && addresses == NULL) || (family != AF_INET && family != AF_INET6)) {
+static route_endpoint_candidates route_endpoint_address_candidates(sa_family_t family) {
+	return family == AF_INET ? ROUTE_ENDPOINT_CANDIDATES_IPV4_ONLY : ROUTE_ENDPOINT_CANDIDATES_IPV6_ONLY;
+}
+
+static route_endpoint_address_status route_endpoint_addresses_select(const net_addr *addresses, size_t address_count, sa_family_t preferred_family, route_endpoint_snapshot *result) {
+	if (address_count > 0 && addresses == NULL) {
 		return ROUTE_ENDPOINT_ADDRESS_BAD_ARGUMENT;
 	}
-	for (size_t address_index = 0; address_index < address_count; address_index++) {
-		if (addresses[address_index].family == family && addresses[address_index].err == NET_OK) {
-			*result = addresses[address_index];
+	const net_addr *selected = NULL;
+	for (size_t index = 0; index < address_count; index++) {
+		const net_addr *address = &addresses[index];
+		if (address->err != NET_OK || (address->family != AF_INET && address->family != AF_INET6)) {
+			continue;
+		}
+		if (selected == NULL) {
+			selected = address;
+		} else if (address->family != selected->family) {
+			result->address = address->family == preferred_family ? *address : *selected;
+			result->candidates = ROUTE_ENDPOINT_CANDIDATES_DUAL;
 			return ROUTE_ENDPOINT_ADDRESS_OK;
 		}
 	}
-	return ROUTE_ENDPOINT_ADDRESS_UNAVAILABLE;
+	if (selected == NULL) {
+		return ROUTE_ENDPOINT_ADDRESS_UNAVAILABLE;
+	}
+	result->address = *selected;
+	result->candidates = route_endpoint_address_candidates(selected->family);
+	return ROUTE_ENDPOINT_ADDRESS_OK;
 }
 
-static route_endpoint_address_status route_endpoint_addresses_select(const net_addr *addresses, size_t address_count, sa_family_t preferred_family, net_addr *result) {
-	route_endpoint_address_status status = route_endpoint_address_family_select(addresses, address_count, preferred_family, result);
-	if (status != ROUTE_ENDPOINT_ADDRESS_UNAVAILABLE) {
-		return status;
+static route_endpoint_candidates route_endpoint_cache_candidates(sa_family_t selected, const resolver_cache_entry *other, const struct timespec *now, const route_endpoint_overlay *overlays) {
+	/* Selection already validated the overlay chain. An unavailable overlay can indicate a scheduling failure. */
+	for (const route_endpoint_overlay *overlay = overlays; overlay != NULL; overlay = overlay->next) {
+		if (overlay->entry != other) {
+			continue;
+		}
+		if (overlay->status == ROUTE_ENDPOINT_OVERLAY_NONE) {
+			break;
+		}
+		return overlay->status == ROUTE_ENDPOINT_OVERLAY_POSITIVE && overlay->address_count > 0 ? ROUTE_ENDPOINT_CANDIDATES_DUAL : ROUTE_ENDPOINT_CANDIDATES_UNKNOWN;
 	}
-	sa_family_t alternate_family = preferred_family == AF_INET ? AF_INET6 : AF_INET;
-	return route_endpoint_address_family_select(addresses, address_count, alternate_family, result);
+	switch (resolver_cache_entry_fresh_status(other, now)) {
+		case RESOLVER_CACHE_VIEW_FRESH_POSITIVE:
+			return ROUTE_ENDPOINT_CANDIDATES_DUAL;
+		case RESOLVER_CACHE_VIEW_FRESH_NODATA:
+			return route_endpoint_address_candidates(selected);
+		default:
+			return ROUTE_ENDPOINT_CANDIDATES_UNKNOWN;
+	}
 }
 
 static bool route_endpoint_entry_view(resolver_cache_entry *entry, const struct timespec *now, const route_endpoint_overlay *overlays, resolver_cache_view *result) {
@@ -117,7 +146,7 @@ static bool route_endpoint_requirement_add(route_endpoint_requirements *requirem
 }
 
 static route_endpoint_address_status route_endpoint_cache_family_select(resolver_cache_entry *entry, sa_family_t family, const struct timespec *now,
-	const route_endpoint_overlay *overlays, route_endpoint_requirements *requirements, net_addr *result) {
+	const route_endpoint_overlay *overlays, route_endpoint_requirements *requirements, route_endpoint_snapshot *result) {
 	if (entry == NULL) {
 		return ROUTE_ENDPOINT_ADDRESS_UNAVAILABLE;
 	}
@@ -140,7 +169,7 @@ static route_endpoint_address_status route_endpoint_cache_family_select(resolver
 	}
 	for (size_t address_index = 0; address_index < view.address_count; address_index++) {
 		if (view.addresses[address_index].address.family == family && view.addresses[address_index].address.err == NET_OK) {
-			*result = view.addresses[address_index].address;
+			result->address = view.addresses[address_index].address;
 			return ROUTE_ENDPOINT_ADDRESS_OK;
 		}
 	}
@@ -148,19 +177,27 @@ static route_endpoint_address_status route_endpoint_cache_family_select(resolver
 }
 
 static route_endpoint_address_status route_endpoint_cache_select(resolver_cache_entry *ipv4_entry, resolver_cache_entry *ipv6_entry, sa_family_t preferred_family,
-	const struct timespec *now, const route_endpoint_overlay *overlays, route_endpoint_requirements *requirements, net_addr *result) {
+	const struct timespec *now, const route_endpoint_overlay *overlays, route_endpoint_requirements *requirements, route_endpoint_snapshot *result) {
 	resolver_cache_entry *preferred_entry = preferred_family == AF_INET ? ipv4_entry : preferred_family == AF_INET6 ? ipv6_entry : NULL;
 	resolver_cache_entry *alternate_entry = preferred_family == AF_INET ? ipv6_entry : preferred_family == AF_INET6 ? ipv4_entry : NULL;
 	if (preferred_entry == NULL && alternate_entry == NULL) {
 		return ROUTE_ENDPOINT_ADDRESS_UNAVAILABLE;
 	}
 	route_endpoint_address_status preferred_status = route_endpoint_cache_family_select(preferred_entry, preferred_family, now, overlays, requirements, result);
-	if (preferred_status == ROUTE_ENDPOINT_ADDRESS_OK || preferred_status == ROUTE_ENDPOINT_ADDRESS_BAD_ARGUMENT || preferred_status == ROUTE_ENDPOINT_ADDRESS_LIMIT) {
+	if (preferred_status == ROUTE_ENDPOINT_ADDRESS_OK) {
+		result->candidates = route_endpoint_cache_candidates(preferred_family, alternate_entry, now, overlays);
+		return preferred_status;
+	}
+	if (preferred_status == ROUTE_ENDPOINT_ADDRESS_BAD_ARGUMENT || preferred_status == ROUTE_ENDPOINT_ADDRESS_LIMIT) {
 		return preferred_status;
 	}
 	sa_family_t alternate_family = preferred_family == AF_INET ? AF_INET6 : preferred_family == AF_INET6 ? AF_INET : AF_UNSPEC;
 	route_endpoint_address_status alternate_status = route_endpoint_cache_family_select(alternate_entry, alternate_family, now, overlays, requirements, result);
-	if (alternate_status == ROUTE_ENDPOINT_ADDRESS_OK || alternate_status == ROUTE_ENDPOINT_ADDRESS_BAD_ARGUMENT || alternate_status == ROUTE_ENDPOINT_ADDRESS_LIMIT) {
+	if (alternate_status == ROUTE_ENDPOINT_ADDRESS_OK) {
+		result->candidates = route_endpoint_cache_candidates(alternate_family, preferred_entry, now, overlays);
+		return alternate_status;
+	}
+	if (alternate_status == ROUTE_ENDPOINT_ADDRESS_BAD_ARGUMENT || alternate_status == ROUTE_ENDPOINT_ADDRESS_LIMIT) {
 		return alternate_status;
 	}
 	return preferred_status == ROUTE_ENDPOINT_ADDRESS_PENDING || alternate_status == ROUTE_ENDPOINT_ADDRESS_PENDING ? ROUTE_ENDPOINT_ADDRESS_PENDING : ROUTE_ENDPOINT_ADDRESS_UNAVAILABLE;
@@ -252,17 +289,13 @@ static bool route_endpoint_target_find(const route_resolution *resolution, size_
 }
 
 static route_endpoint_address_status route_endpoint_target_select(const route_resolution_target_view *target, sa_family_t preferred_family, const struct timespec *now,
-	const route_endpoint_overlay *overlays, route_endpoint_requirements *requirements, net_addr *result) {
+	const route_endpoint_overlay *overlays, route_endpoint_requirements *requirements, route_endpoint_snapshot *result) {
 	if (target == NULL) {
 		return ROUTE_ENDPOINT_ADDRESS_BAD_ARGUMENT;
 	}
 	switch (target->source) {
 		case ROUTE_RESOLUTION_TARGET_NUMERIC:
-			if (target->numeric_address.err != NET_OK || (target->numeric_address.family != AF_INET && target->numeric_address.family != AF_INET6)) {
-				return ROUTE_ENDPOINT_ADDRESS_UNAVAILABLE;
-			}
-			*result = target->numeric_address;
-			return ROUTE_ENDPOINT_ADDRESS_OK;
+			return route_endpoint_addresses_select(&target->numeric_address, 1, preferred_family, result);
 		case ROUTE_RESOLUTION_TARGET_HOSTS:
 			return route_endpoint_addresses_select(target->addresses, target->address_count, preferred_family, result);
 		case ROUTE_RESOLUTION_TARGET_DNS:
@@ -303,27 +336,16 @@ route_endpoint_select_status route_endpoint_evaluate(route_generation *generatio
 	}
 	bool configured_address_fits = route_endpoint_string_copy(result->configured_address, sizeof(result->configured_address), route.configured_address);
 	result->port = binding.port;
-	net_addr selected_address;
-	memset(&selected_address, 0, sizeof(selected_address));
 	route_endpoint_address_status address_status;
 	switch (binding.source) {
 		case ROUTE_BINDING_SOURCE_NUMERIC:
-			if (binding.numeric_address.err != NET_OK || (binding.numeric_address.family != AF_INET && binding.numeric_address.family != AF_INET6)) {
-				return ROUTE_ENDPOINT_SELECT_UNAVAILABLE;
-			}
-			selected_address = binding.numeric_address;
+			address_status = route_endpoint_addresses_select(&binding.numeric_address, 1, inbound_proxy->family, result);
 			break;
 		case ROUTE_BINDING_SOURCE_HOSTS:
-			address_status = route_endpoint_addresses_select(binding.addresses, binding.address_count, inbound_proxy->family, &selected_address);
-			if (address_status != ROUTE_ENDPOINT_ADDRESS_OK) {
-				return route_endpoint_select_status_from_address(address_status);
-			}
+			address_status = route_endpoint_addresses_select(binding.addresses, binding.address_count, inbound_proxy->family, result);
 			break;
 		case ROUTE_BINDING_SOURCE_DNS_ADDRESS:
-			address_status = route_endpoint_cache_select(binding.ipv4_entry, binding.ipv6_entry, inbound_proxy->family, now, overlays, requirements, &selected_address);
-			if (address_status != ROUTE_ENDPOINT_ADDRESS_OK) {
-				return route_endpoint_select_status_from_address(address_status);
-			}
+			address_status = route_endpoint_cache_select(binding.ipv4_entry, binding.ipv6_entry, inbound_proxy->family, now, overlays, requirements, result);
 			break;
 		case ROUTE_BINDING_SOURCE_DNS_SRV: {
 			resolver_cache_view srv_view;
@@ -354,10 +376,7 @@ route_endpoint_select_status route_endpoint_evaluate(route_generation *generatio
 				|| !route_endpoint_target_find(resolution, route.destination_index, destination.target_count, selected_record->target, &target)) {
 				return ROUTE_ENDPOINT_SELECT_UNAVAILABLE;
 			}
-			address_status = route_endpoint_target_select(&target, inbound_proxy->family, now, overlays, requirements, &selected_address);
-			if (address_status != ROUTE_ENDPOINT_ADDRESS_OK) {
-				return route_endpoint_select_status_from_address(address_status);
-			}
+			address_status = route_endpoint_target_select(&target, inbound_proxy->family, now, overlays, requirements, result);
 			break;
 		}
 		case ROUTE_BINDING_SOURCE_UNAVAILABLE:
@@ -365,12 +384,14 @@ route_endpoint_select_status route_endpoint_evaluate(route_generation *generatio
 		default:
 			return ROUTE_ENDPOINT_SELECT_BAD_ARGUMENT;
 	}
+	if (address_status != ROUTE_ENDPOINT_ADDRESS_OK) {
+		return route_endpoint_select_status_from_address(address_status);
+	}
 	if (!configured_address_fits || (result->target_name[0] == '\0' && !route_endpoint_string_copy(result->target_name, sizeof(result->target_name), route.configured_address))
 		|| !route_endpoint_string_copy(result->vhost, sizeof(result->vhost), route.vhost)) {
 		memset(result, 0, sizeof(*result));
 		return ROUTE_ENDPOINT_SELECT_LIMIT;
 	}
-	result->address = selected_address;
 	result->destination_index = route.destination_index;
 	result->generation_identity = route_generation_identity(generation);
 	result->inbound_proxy = *inbound_proxy;

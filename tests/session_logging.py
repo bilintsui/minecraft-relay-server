@@ -63,7 +63,7 @@ def closed_after_reload(binary):
             peer = endpoint_fields("peer", "127.0.0.1", client.getsockname()[1])
             source = endpoint_fields("src", "192.0.2.10", 51234)
             prefix = f"{peer}, proxy: accepted_trusted, {source}, type: transfer, "
-            assert f"dst: 127.0.0.1, dst_port: {backend.getsockname()[1]}, dst_family: ipv4, " in accept, accept
+            assert f"dst: 127.0.0.1, dst_port: {backend.getsockname()[1]}, dst_family: ipv4, dst_candidates: ipv4_only, " in accept, accept
             assert prefix in accept and sequence == 1, accept
             previous = server.log
             destination = previous.with_name("reloaded.log")
@@ -117,7 +117,9 @@ def closed_after_reload(binary):
                             f"{next_instance}/{next_sequence}": (next_pid, "game", "disconnect", "error", "ECONNRESET")}, observed
         paired = {row["session"]: row for row in report["sessions"]}
         numeric, named = paired[f"{instance}/{sequence}"], paired[f"{next_instance}/{next_sequence}"]
+        assert numeric["dst_candidates"] == "ipv4_only", numeric
         assert (numeric["dst"], numeric["dst_ip"], numeric["dst_family"]) == ("127.0.0.1", "127.0.0.1", "ipv4"), numeric
+        assert named["dst_candidates"] == "dual", named
         assert (named["dst"], named["dst_ip"], named["dst_port"], named["dst_family"]) == ("localhost", "127.0.0.1", backend.getsockname()[1], "ipv4"), named
         assert (named["side"], named["operation"], named["read_eof"]) == ("upstream", "recv", False), named
     return instance

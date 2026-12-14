@@ -485,6 +485,13 @@ resolver_cache_acquire_status resolver_cache_entry_acquire(resolver_cache *cache
 	return RESOLVER_CACHE_ACQUIRE_OK;
 }
 
+resolver_cache_view_status resolver_cache_entry_fresh_status(const resolver_cache_entry *entry, const struct timespec *now) {
+	if (entry == NULL || entry->payload == NULL || !timeutil_valid(now) || timeutil_compare(now, &entry->payload->expires_at) >= 0) {
+		return RESOLVER_CACHE_VIEW_EMPTY;
+	}
+	return entry->payload->status;
+}
+
 uint64_t resolver_cache_entry_id(const resolver_cache_entry *entry) {
 	return entry == NULL ? 0 : entry->id;
 }
@@ -597,7 +604,7 @@ bool resolver_cache_entry_view(resolver_cache_entry *entry, const struct timespe
 	if (entry == NULL || result == NULL || !timeutil_valid(now)) {
 		return false;
 	}
-	if (entry->payload != NULL && timeutil_compare(now, &entry->payload->expires_at) >= 0) {
+	if (entry->payload != NULL && resolver_cache_entry_fresh_status(entry, now) == RESOLVER_CACHE_VIEW_EMPTY) {
 		metrics_query_type query = resolver_cache_metrics_query_type(entry->query_type);
 		resolver_cache_metrics_query *metrics = &entry->cache->metrics.query[query];
 		switch (resolver_cache_metrics_payload_kind(entry->payload->status)) {

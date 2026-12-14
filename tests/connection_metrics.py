@@ -118,7 +118,7 @@ def failed_connect(binary, timeout):
                 assert client.recv(2048)
             wait_for(lambda: not workers(server), "failed worker reap")
             rows = finish(server)
-            destination = f"dst: 127.0.0.1, dst_port: {reserved.getsockname()[1]}, dst_family: ipv4"
+            destination = f"dst: 127.0.0.1, dst_port: {reserved.getsockname()[1]}, dst_family: ipv4, dst_candidates: ipv4_only"
             failures = [line for line in server.lines() if "status: reject_dstnoconnect" in line]
             assert len(failures) == 2 and all(destination in line and "dst_ip:" not in line for line in failures), failures
             rejected, = (line for line in server.lines() if "status: reject_dstnoconnect, username: U" in line)

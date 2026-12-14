@@ -169,7 +169,7 @@ static int endpoint_fixture_write(const char *filename) {
 	return written == fixture_size ? 0 : -1;
 }
 
-static bool endpoint_negative_publish(resolver_cache_entry *entry, const struct timespec *completed_at) {
+static bool endpoint_negative_publish(resolver_cache_entry *entry, const struct timespec *completed_at, dns_address_lookup_status status) {
 	if (entry == NULL || completed_at == NULL) {
 		return false;
 	}
@@ -184,10 +184,10 @@ static bool endpoint_negative_publish(resolver_cache_entry *entry, const struct 
 	result.negative.minimum = 30;
 	result.negative.record_ttl = 30;
 	result.negative.valid = true;
-	result.rcode = ns_r_noerror;
-	resolver_cache_publish_status status = resolver_cache_entry_publish_address(entry, DNS_ADDRESS_LOOKUP_NODATA, completed_at, &result);
+	result.rcode = status == DNS_ADDRESS_LOOKUP_NODATA ? ns_r_noerror : ns_r_nxdomain;
+	resolver_cache_publish_status publication = resolver_cache_entry_publish_address(entry, status, completed_at, &result);
 	dns_address_result_destroy(&result);
-	return status == RESOLVER_CACHE_PUBLISH_STORED;
+	return publication == RESOLVER_CACHE_PUBLISH_STORED;
 }
 
 static p_proxy endpoint_proxy(sa_family_t family) {
@@ -283,11 +283,12 @@ static bool endpoint_test_arguments(const hosts_table *hosts) {
 	CHECK(endpoint_select((route_generation *)&fixture, "invalid", &now, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_UNAVAILABLE, "locally unavailable route was accepted");
 	CHECK(endpoint_select((route_generation *)&fixture, "NUMERIC.", &now, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
 		&& endpoint_address_equal(&snapshot.address, AF_INET, "192.0.2.10") && snapshot.port == 25560 && snapshot.generation_identity == 42
-		&& snapshot.destination_index == 0 && snapshot.pheader_version == PROXY_PREFIX_V2 && snapshot.rewrite && strcmp(snapshot.configured_address, "192.0.2.10") == 0
+		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_IPV4_ONLY && snapshot.destination_index == 0 && snapshot.pheader_version == PROXY_PREFIX_V2 && snapshot.rewrite
+		&& strcmp(snapshot.configured_address, "192.0.2.10") == 0
 		&& strcmp(snapshot.target_name, "192.0.2.10") == 0 && strcmp(snapshot.vhost, "numeric") == 0 && snapshot.inbound_proxy.family == AF_INET6,
 		"numeric endpoint or pointer-free metadata snapshot was incorrect");
 	CHECK(endpoint_select((route_generation *)&fixture, "hosts", &now, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
-		&& endpoint_address_equal(&snapshot.address, AF_INET6, "2001:db8::20"), "hosts selection did not prefer the inbound IPv6 family");
+		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_DUAL && endpoint_address_equal(&snapshot.address, AF_INET6, "2001:db8::20"), "hosts selection did not prefer the inbound IPv6 family");
 	inbound = endpoint_proxy(AF_INET);
 	CHECK(endpoint_select((route_generation *)&fixture, "hosts", &now, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
 		&& endpoint_address_equal(&snapshot.address, AF_INET, "192.0.2.20"), "hosts selection did not prefer the inbound IPv4 family");
@@ -310,14 +311,23 @@ static bool endpoint_test_dns(const hosts_table *hosts) {
 	static const char *const ipv4_addresses[] = { "192.0.2.40", "192.0.2.41" };
 	CHECK(endpoint_address_publish(binding.ipv4_entry, ipv4_addresses, 2, 30, &built_at)
 		&& endpoint_select((route_generation *)&fixture, "dns", &built_at, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_UNKNOWN
 		&& endpoint_address_equal(&snapshot.address, AF_INET, "192.0.2.40"), "fresh alternate family did not bypass a pending preferred query");
-	CHECK(endpoint_negative_publish(binding.ipv6_entry, &built_at)
+	CHECK(endpoint_negative_publish(binding.ipv6_entry, &built_at, DNS_ADDRESS_LOOKUP_NODATA)
 		&& endpoint_select((route_generation *)&fixture, "dns", &built_at, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_IPV4_ONLY
 		&& endpoint_address_equal(&snapshot.address, AF_INET, "192.0.2.40"), "fresh alternate family did not bypass a terminally negative preferred family");
+	route_endpoint_requirements requirements;
+	route_endpoint_overlay overlay = { .entry = binding.ipv6_entry, .status = ROUTE_ENDPOINT_OVERLAY_UNAVAILABLE };
+	CHECK(route_endpoint_evaluate((route_generation *)&fixture, "dns", &built_at, &inbound, &overlay, &requirements, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_UNKNOWN, "an unavailable overlay was mistaken for DNS NODATA");
+	CHECK(endpoint_negative_publish(binding.ipv6_entry, &built_at, DNS_ADDRESS_LOOKUP_NOT_FOUND)
+		&& endpoint_select((route_generation *)&fixture, "dns", &built_at, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_UNKNOWN, "contradictory NXDOMAIN was mistaken for a single-family answer");
 	static const char *const ipv6_addresses[] = { "2001:db8::40" };
 	CHECK(endpoint_address_publish(binding.ipv6_entry, ipv6_addresses, 1, 5, &built_at)
 		&& endpoint_select((route_generation *)&fixture, "dns", &built_at, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
-		&& endpoint_address_equal(&snapshot.address, AF_INET6, "2001:db8::40"), "fresh preferred family did not win");
+		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_DUAL && endpoint_address_equal(&snapshot.address, AF_INET6, "2001:db8::40"), "fresh preferred family did not win");
 	static const struct {
 		const char *header;
 		sa_family_t family;
@@ -332,20 +342,37 @@ static bool endpoint_test_dns(const hosts_table *hosts) {
 		size_t consumed, length = strlen(cases[i].header);
 		CHECK(protocol_proxy_read(cases[i].header, length, &pair, &consumed) == PROXY_READ_COMPLETE && consumed == length, "could not decode the route's inbound endpoints");
 		CHECK(endpoint_select((route_generation *)&fixture, "dns", &built_at, &pair, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+			&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_DUAL
 			&& endpoint_address_equal(&snapshot.address, cases[i].family, cases[i].family == AF_INET ? ipv4_addresses[0] : ipv6_addresses[0]), "wrong DNS family for the declared endpoints");
 	}
 	const struct timespec ipv6_expired = { .tv_sec = 105 };
+	p_proxy ipv4 = endpoint_proxy(AF_INET);
+	CHECK(route_endpoint_evaluate((route_generation *)&fixture, "dns", &ipv6_expired, &ipv4, NULL, &requirements, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_UNKNOWN && requirements.count == 1 && requirements.items[0].entry == binding.ipv4_entry,
+		"observing an expired alternate added a resolver dependency or reported dual candidates");
+	dns_address_record transient = { .address = net_addr_parse(ipv6_addresses[0]) };
+	overlay.status = ROUTE_ENDPOINT_OVERLAY_POSITIVE;
+	overlay.addresses = &transient;
+	overlay.address_count = 1;
+	CHECK(route_endpoint_evaluate((route_generation *)&fixture, "dns", &ipv6_expired, &ipv4, &overlay, &requirements, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_DUAL && snapshot.address.family == AF_INET && requirements.count == 1, "event-local alternate was ignored or changed selection");
 	CHECK(endpoint_select((route_generation *)&fixture, "dns", &ipv6_expired, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
 		&& endpoint_address_equal(&snapshot.address, AF_INET, "192.0.2.40"), "expired preferred payload did not fall back to the fresh alternate");
 	const struct timespec all_expired = { .tv_sec = 130 };
 	CHECK(endpoint_select((route_generation *)&fixture, "dns", &all_expired, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_PENDING,
 		"strictly expired address payload remained selectable through warm-up state");
 	const struct timespec negative_at = { .tv_sec = 140 };
-	CHECK(endpoint_negative_publish(binding.ipv4_entry, &negative_at) && endpoint_negative_publish(binding.ipv6_entry, &negative_at)
+	CHECK(endpoint_negative_publish(binding.ipv4_entry, &negative_at, DNS_ADDRESS_LOOKUP_NODATA) && endpoint_negative_publish(binding.ipv6_entry, &negative_at, DNS_ADDRESS_LOOKUP_NODATA)
 		&& endpoint_select((route_generation *)&fixture, "dns", &negative_at, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_UNAVAILABLE,
 		"two terminally negative address families did not make the route unavailable");
 	CHECK(strcmp(snapshot.configured_address, "dns.example") == 0 && snapshot.port == 25562 && snapshot.address.family == AF_UNSPEC,
 		"unresolved DNS route lost its configured destination or exposed a dial address");
+	CHECK(endpoint_address_publish(binding.ipv6_entry, ipv6_addresses, 1, 60, &negative_at)
+		&& endpoint_select((route_generation *)&fixture, "dns", &negative_at, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_IPV6_ONLY, "AAAA plus A NODATA did not identify IPv6-only candidates");
+	const struct timespec negative_expired = { .tv_sec = 170 };
+	CHECK(endpoint_select((route_generation *)&fixture, "dns", &negative_expired, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_UNKNOWN, "expired NODATA was treated as single-family evidence");
 	test_result = true;
 
 cleanup:
@@ -410,7 +437,8 @@ static bool endpoint_test_srv(const hosts_table *hosts) {
 	CHECK(endpoint_address_publish(target.ipv4_entry, target_ipv4, 2, 30, &built_at) && endpoint_address_publish(target.ipv6_entry, target_ipv6, 1, 5, &built_at),
 		"selected SRV target addresses could not be published");
 	CHECK(endpoint_select((route_generation *)&fixture, "srv", &built_at, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
-		&& endpoint_address_equal(&snapshot.address, AF_INET6, "2001:db8::72") && snapshot.port == 25572 && strcmp(snapshot.target_name, "chosen.target") == 0,
+		&& endpoint_address_equal(&snapshot.address, AF_INET6, "2001:db8::72") && snapshot.port == 25572
+		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_DUAL && strcmp(snapshot.target_name, "chosen.target") == 0,
 		"SRV selector did not apply priority, weight, record order, and preferred family");
 	inbound = endpoint_proxy(AF_INET);
 	CHECK(endpoint_select((route_generation *)&fixture, "srv", &built_at, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
@@ -418,14 +446,15 @@ static bool endpoint_test_srv(const hosts_table *hosts) {
 	inbound = endpoint_proxy(AF_INET6);
 	const struct timespec ipv6_expired = { .tv_sec = 205 };
 	CHECK(endpoint_select((route_generation *)&fixture, "srv", &ipv6_expired, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
-		&& endpoint_address_equal(&snapshot.address, AF_INET, "192.0.2.72"), "expired SRV target family remained selectable");
+		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_UNKNOWN && endpoint_address_equal(&snapshot.address, AF_INET, "192.0.2.72"), "expired SRV target family remained selectable");
 	dns_srv_record host_record;
 	memset(&host_record, 0, sizeof(host_record));
 	host_record.port = 25580;
 	CHECK(snprintf(host_record.target, sizeof(host_record.target), "%s", "host.target") > 0
 		&& endpoint_srv_publish(&fixture, binding.srv_entry, destination_index, &host_record, 1, 30, &ipv6_expired)
 		&& endpoint_select((route_generation *)&fixture, "srv", &ipv6_expired, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
-		&& endpoint_address_equal(&snapshot.address, AF_INET6, "2001:db8::20") && snapshot.port == 25580,
+		&& endpoint_address_equal(&snapshot.address, AF_INET6, "2001:db8::20") && snapshot.port == 25580
+		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_DUAL,
 		"SRV target did not use the generation hosts source before DNS");
 	dns_srv_record numeric_record;
 	memset(&numeric_record, 0, sizeof(numeric_record));
@@ -433,7 +462,8 @@ static bool endpoint_test_srv(const hosts_table *hosts) {
 	CHECK(snprintf(numeric_record.target, sizeof(numeric_record.target), "%s", "192.0.2.81") > 0
 		&& endpoint_srv_publish(&fixture, binding.srv_entry, destination_index, &numeric_record, 1, 30, &ipv6_expired)
 		&& endpoint_select((route_generation *)&fixture, "srv", &ipv6_expired, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
-		&& endpoint_address_equal(&snapshot.address, AF_INET, "192.0.2.81") && snapshot.port == 25581,
+		&& endpoint_address_equal(&snapshot.address, AF_INET, "192.0.2.81") && snapshot.port == 25581
+		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_IPV4_ONLY,
 		"numeric SRV target did not retain its fixed family");
 	dns_srv_record root_records[2];
 	memset(root_records, 0, sizeof(root_records));
