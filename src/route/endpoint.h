@@ -22,6 +22,7 @@
 #include "../protocol/proxy.h"
 #include "../resolver/cache.h"
 #include "../resolver/dns.h"
+#include "candidates.h"
 #include "generation.h"
 
 /* section: defines */
@@ -72,6 +73,7 @@ typedef enum {
 } route_endpoint_select_status;
 typedef struct {
 	net_addr address;
+	route_candidates dial;
 	route_endpoint_candidates candidates;
 	char configured_address[ROUTE_ENDPOINT_TEXT_SIZE];
 	size_t destination_index;

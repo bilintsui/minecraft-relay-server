@@ -22,6 +22,7 @@
 #include "../resolver/dns.h"
 #include "../timeutil.h"
 #include "bindings.h"
+#include "candidates.h"
 #include "generation.h"
 #include "resolution.h"
 #include "table.h"
@@ -47,25 +48,19 @@ static route_endpoint_address_status route_endpoint_addresses_select(const net_a
 	if (address_count > 0 && addresses == NULL) {
 		return ROUTE_ENDPOINT_ADDRESS_BAD_ARGUMENT;
 	}
-	const net_addr *selected = NULL;
+	route_candidates first = { 0 }, second = { 0 };
 	for (size_t index = 0; index < address_count; index++) {
-		const net_addr *address = &addresses[index];
-		if (address->err != NET_OK || (address->family != AF_INET && address->family != AF_INET6)) {
-			continue;
-		}
-		if (selected == NULL) {
-			selected = address;
-		} else if (address->family != selected->family) {
-			result->address = address->family == preferred_family ? *address : *selected;
-			result->candidates = ROUTE_ENDPOINT_CANDIDATES_DUAL;
-			return ROUTE_ENDPOINT_ADDRESS_OK;
+		route_candidates_add(addresses[index].family == preferred_family ? &first : &second, &addresses[index]);
+		if (first.count == ROUTE_CANDIDATE_LIMIT && second.count == ROUTE_CANDIDATE_LIMIT) {
+			break;
 		}
 	}
-	if (selected == NULL) {
+	route_candidates_interleave(&result->dial, &first, &second);
+	if (result->dial.count == 0) {
 		return ROUTE_ENDPOINT_ADDRESS_UNAVAILABLE;
 	}
-	result->address = *selected;
-	result->candidates = route_endpoint_address_candidates(selected->family);
+	result->address = result->dial.items[0];
+	result->candidates = first.count && second.count ? ROUTE_ENDPOINT_CANDIDATES_DUAL : route_endpoint_address_candidates(result->address.family);
 	return ROUTE_ENDPOINT_ADDRESS_OK;
 }
 
@@ -145,8 +140,20 @@ static bool route_endpoint_requirement_add(route_endpoint_requirements *requirem
 	return true;
 }
 
+static route_endpoint_address_status route_endpoint_cache_addresses(const resolver_cache_view *view, sa_family_t family, route_candidates *result) {
+	if (view->addresses == NULL) {
+		return ROUTE_ENDPOINT_ADDRESS_BAD_ARGUMENT;
+	}
+	for (size_t i = 0; i < view->address_count && result->count < ROUTE_CANDIDATE_LIMIT; i++) {
+		if (view->addresses[i].address.family == family) {
+			route_candidates_add(result, &view->addresses[i].address);
+		}
+	}
+	return result->count ? ROUTE_ENDPOINT_ADDRESS_OK : ROUTE_ENDPOINT_ADDRESS_BAD_ARGUMENT;
+}
+
 static route_endpoint_address_status route_endpoint_cache_family_select(resolver_cache_entry *entry, sa_family_t family, const struct timespec *now,
-	const route_endpoint_overlay *overlays, route_endpoint_requirements *requirements, route_endpoint_snapshot *result) {
+	const route_endpoint_overlay *overlays, route_endpoint_requirements *requirements, route_candidates *result) {
 	if (entry == NULL) {
 		return ROUTE_ENDPOINT_ADDRESS_UNAVAILABLE;
 	}
@@ -167,13 +174,7 @@ static route_endpoint_address_status route_endpoint_cache_family_select(resolver
 	if (view.status != RESOLVER_CACHE_VIEW_FRESH_POSITIVE) {
 		return ROUTE_ENDPOINT_ADDRESS_UNAVAILABLE;
 	}
-	for (size_t address_index = 0; address_index < view.address_count; address_index++) {
-		if (view.addresses[address_index].address.family == family && view.addresses[address_index].address.err == NET_OK) {
-			result->address = view.addresses[address_index].address;
-			return ROUTE_ENDPOINT_ADDRESS_OK;
-		}
-	}
-	return ROUTE_ENDPOINT_ADDRESS_BAD_ARGUMENT;
+	return route_endpoint_cache_addresses(&view, family, result);
 }
 
 static route_endpoint_address_status route_endpoint_cache_select(resolver_cache_entry *ipv4_entry, resolver_cache_entry *ipv6_entry, sa_family_t preferred_family,
@@ -183,17 +184,30 @@ static route_endpoint_address_status route_endpoint_cache_select(resolver_cache_
 	if (preferred_entry == NULL && alternate_entry == NULL) {
 		return ROUTE_ENDPOINT_ADDRESS_UNAVAILABLE;
 	}
-	route_endpoint_address_status preferred_status = route_endpoint_cache_family_select(preferred_entry, preferred_family, now, overlays, requirements, result);
+	route_candidates first = { 0 }, second = { 0 };
+	route_endpoint_address_status preferred_status = route_endpoint_cache_family_select(preferred_entry, preferred_family, now, overlays, requirements, &first);
 	if (preferred_status == ROUTE_ENDPOINT_ADDRESS_OK) {
 		result->candidates = route_endpoint_cache_candidates(preferred_family, alternate_entry, now, overlays);
+		/* Only read an already fresh alternate. Do not expire it or add a waiter dependency. */
+		if (result->candidates == ROUTE_ENDPOINT_CANDIDATES_DUAL) {
+			resolver_cache_view view;
+			sa_family_t other = preferred_family == AF_INET ? AF_INET6 : AF_INET;
+			if (!route_endpoint_entry_view(alternate_entry, now, overlays, &view) || route_endpoint_cache_addresses(&view, other, &second) != ROUTE_ENDPOINT_ADDRESS_OK) {
+				return ROUTE_ENDPOINT_ADDRESS_BAD_ARGUMENT;
+			}
+		}
+		route_candidates_interleave(&result->dial, &first, &second);
+		result->address = first.items[0];
 		return preferred_status;
 	}
 	if (preferred_status == ROUTE_ENDPOINT_ADDRESS_BAD_ARGUMENT || preferred_status == ROUTE_ENDPOINT_ADDRESS_LIMIT) {
 		return preferred_status;
 	}
 	sa_family_t alternate_family = preferred_family == AF_INET ? AF_INET6 : preferred_family == AF_INET6 ? AF_INET : AF_UNSPEC;
-	route_endpoint_address_status alternate_status = route_endpoint_cache_family_select(alternate_entry, alternate_family, now, overlays, requirements, result);
+	route_endpoint_address_status alternate_status = route_endpoint_cache_family_select(alternate_entry, alternate_family, now, overlays, requirements, &first);
 	if (alternate_status == ROUTE_ENDPOINT_ADDRESS_OK) {
+		result->dial = first;
+		result->address = first.items[0];
 		result->candidates = route_endpoint_cache_candidates(alternate_family, preferred_entry, now, overlays);
 		return alternate_status;
 	}
@@ -391,6 +405,9 @@ route_endpoint_select_status route_endpoint_evaluate(route_generation *generatio
 		|| !route_endpoint_string_copy(result->vhost, sizeof(result->vhost), route.vhost)) {
 		memset(result, 0, sizeof(*result));
 		return ROUTE_ENDPOINT_SELECT_LIMIT;
+	}
+	if (!route.happy_eyeballs) {
+		result->dial.count = 1;
 	}
 	result->destination_index = route.destination_index;
 	result->generation_identity = route_generation_identity(generation);

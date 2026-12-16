@@ -131,7 +131,8 @@ static bool route_test_routes(void) {
 	route_view route;
 	CHECK(route_table_find(table, "alpha.example.", &route) && strcmp(route.vhost, "Alpha.Example") == 0 && strcmp(route.configured_address, "192.0.2.1") == 0
 		&& route.destination_index == 0 && route.happy_eyeballs && route.rewrite && route.pheader_version == PROXY_PREFIX_OTHER, "case-insensitive route lookup or flags were incorrect");
-	CHECK(route_table_find(table, "gamma.example", &route) && route.destination_index == 0 && !route.happy_eyeballs && route.pheader_version == PROXY_PREFIX_V2 && !route.rewrite, "shared numeric destination was not reused");
+	CHECK(route_table_find(table, "gamma.example", &route) && route.destination_index == 0 && !route.happy_eyeballs && route.pheader_version == PROXY_PREFIX_V2 && !route.rewrite,
+		"shared numeric destination was not reused");
 	CHECK(!route_table_find(table, "odd.", &route) && route_table_find(table, "odd..", &route), "legacy configured-vhost terminal-dot behavior changed");
 	route_destination_view destination;
 	CHECK(route_table_destination_get(table, 0, &destination) && destination.numeric && destination.numeric_address.family == AF_INET && destination.port == 25565

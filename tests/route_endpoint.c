@@ -125,6 +125,7 @@ static bool endpoint_fixture_build(endpoint_fixture *fixture, const hosts_table 
 		"{\"vhost\":[\"hosts\"],\"address\":\"hosts.example\",\"port\":25561},"
 		"{\"vhost\":[\"dns\"],\"address\":\"dns.example\",\"port\":25562,\"rewrite\":true},"
 		"{\"vhost\":[\"srv\"],\"address\":\"service.example\",\"rewrite\":true},"
+		"{\"vhost\":[\"single\"],\"address\":\"dns.example\",\"port\":25562,\"happy_eyeballs\":false},"
 		"{\"vhost\":[\"invalid\"],\"address\":\"invalid.example..\",\"port\":25563}"
 	"]";
 	if (fixture == NULL || hosts == NULL || now == NULL) {
@@ -154,7 +155,10 @@ static void endpoint_fixture_destroy(endpoint_fixture *fixture) {
 static int endpoint_fixture_write(const char *filename) {
 	static const char fixture[] =
 		"192.0.2.20 hosts.example host.target\n"
-		"2001:db8::20 hosts.example host.target\n";
+		"2001:db8::20 hosts.example host.target\n"
+		"192.0.2.21 hosts.example\n"
+		"192.0.2.22 hosts.example\n"
+		"192.0.2.23 hosts.example\n";
 	int fd = open(filename, O_CREAT | O_EXCL | O_WRONLY, 0600);
 	if (fd == -1) {
 		return -1;
@@ -289,6 +293,8 @@ static bool endpoint_test_arguments(const hosts_table *hosts) {
 		"numeric endpoint or pointer-free metadata snapshot was incorrect");
 	CHECK(endpoint_select((route_generation *)&fixture, "hosts", &now, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
 		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_DUAL && endpoint_address_equal(&snapshot.address, AF_INET6, "2001:db8::20"), "hosts selection did not prefer the inbound IPv6 family");
+	CHECK(snapshot.dial.count == 4 && endpoint_address_equal(&snapshot.dial.items[1], AF_INET, "192.0.2.20") && endpoint_address_equal(&snapshot.dial.items[3], AF_INET, "192.0.2.22"),
+		"asymmetric hosts candidates were truncated per family");
 	inbound = endpoint_proxy(AF_INET);
 	CHECK(endpoint_select((route_generation *)&fixture, "hosts", &now, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
 		&& endpoint_address_equal(&snapshot.address, AF_INET, "192.0.2.20"), "hosts selection did not prefer the inbound IPv4 family");
@@ -324,10 +330,14 @@ static bool endpoint_test_dns(const hosts_table *hosts) {
 	CHECK(endpoint_negative_publish(binding.ipv6_entry, &built_at, DNS_ADDRESS_LOOKUP_NOT_FOUND)
 		&& endpoint_select((route_generation *)&fixture, "dns", &built_at, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
 		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_UNKNOWN, "contradictory NXDOMAIN was mistaken for a single-family answer");
-	static const char *const ipv6_addresses[] = { "2001:db8::40" };
-	CHECK(endpoint_address_publish(binding.ipv6_entry, ipv6_addresses, 1, 5, &built_at)
+	static const char *const ipv6_addresses[] = { "2001:db8::40", "2001:db8::40", "2001:db8::41", "2001:db8::42" };
+	CHECK(endpoint_address_publish(binding.ipv6_entry, ipv6_addresses, 4, 5, &built_at)
 		&& endpoint_select((route_generation *)&fixture, "dns", &built_at, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
 		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_DUAL && endpoint_address_equal(&snapshot.address, AF_INET6, "2001:db8::40"), "fresh preferred family did not win");
+	CHECK(snapshot.dial.count == 4 && endpoint_address_equal(&snapshot.dial.items[0], AF_INET6, "2001:db8::40") && endpoint_address_equal(&snapshot.dial.items[1], AF_INET, "192.0.2.40")
+		&& endpoint_address_equal(&snapshot.dial.items[2], AF_INET6, "2001:db8::41") && endpoint_address_equal(&snapshot.dial.items[3], AF_INET, "192.0.2.41"), "wrong bounded interleave");
+	CHECK(endpoint_select((route_generation *)&fixture, "single", &built_at, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK && snapshot.dial.count == 1
+		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_DUAL && snapshot.address.family == AF_INET6, "shared destination lost per-route policy");
 	static const struct {
 		const char *header;
 		sa_family_t family;
@@ -348,14 +358,15 @@ static bool endpoint_test_dns(const hosts_table *hosts) {
 	const struct timespec ipv6_expired = { .tv_sec = 105 };
 	p_proxy ipv4 = endpoint_proxy(AF_INET);
 	CHECK(route_endpoint_evaluate((route_generation *)&fixture, "dns", &ipv6_expired, &ipv4, NULL, &requirements, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
-		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_UNKNOWN && requirements.count == 1 && requirements.items[0].entry == binding.ipv4_entry,
+		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_UNKNOWN && snapshot.dial.count == 2 && requirements.count == 1 && requirements.items[0].entry == binding.ipv4_entry,
 		"observing an expired alternate added a resolver dependency or reported dual candidates");
 	dns_address_record transient = { .address = net_addr_parse(ipv6_addresses[0]) };
 	overlay.status = ROUTE_ENDPOINT_OVERLAY_POSITIVE;
 	overlay.addresses = &transient;
 	overlay.address_count = 1;
 	CHECK(route_endpoint_evaluate((route_generation *)&fixture, "dns", &ipv6_expired, &ipv4, &overlay, &requirements, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
-		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_DUAL && snapshot.address.family == AF_INET && requirements.count == 1, "event-local alternate was ignored or changed selection");
+		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_DUAL && snapshot.address.family == AF_INET && snapshot.dial.count == 3 && snapshot.dial.items[1].family == AF_INET6
+		&& requirements.count == 1, "event-local alternate was ignored or changed selection");
 	CHECK(endpoint_select((route_generation *)&fixture, "dns", &ipv6_expired, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
 		&& endpoint_address_equal(&snapshot.address, AF_INET, "192.0.2.40"), "expired preferred payload did not fall back to the fresh alternate");
 	const struct timespec all_expired = { .tv_sec = 130 };

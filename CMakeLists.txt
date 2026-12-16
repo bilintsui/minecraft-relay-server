@@ -33,7 +33,7 @@ add_executable(mcrelay${EXEC_SUFFIX}
 	src/log.c src/main.c src/metrics.c src/network.c src/process.c src/timeutil.c src/version_info.c
 	src/resolver/cache.c ${RESOLVER_DNS_SOURCES} src/resolver/helper.c src/resolver/hosts.c src/resolver/hosts_watch.c
 	src/resolver/ipc.c src/resolver/ipc_assembly.c src/resolver/supervisor.c src/resolver/util.c
-	src/route/bindings.c src/route/endpoint.c src/route/generation.c src/route/generation_registry.c src/route/prewarmer.c src/route/resolution.c src/route/table.c src/route/waiter.c
+	src/route/bindings.c src/route/candidates.c src/route/endpoint.c src/route/generation.c src/route/generation_registry.c src/route/prewarmer.c src/route/resolution.c src/route/table.c src/route/waiter.c
 	src/protocol/common.c src/protocol/handshake.c
 	src/protocol/handshake_legacy.c src/protocol/proxy.c)
 add_dependencies(mcrelay${EXEC_SUFFIX} version_header)
@@ -243,7 +243,7 @@ if(BUILD_TESTING)
 	add_test(NAME route_bindings COMMAND route_bindings_test)
 	add_executable(route_endpoint_test
 		tests/route_endpoint.c src/metrics.c src/network.c src/timeutil.c src/protocol/proxy.c src/resolver/cache.c ${RESOLVER_DNS_SOURCES} src/resolver/hosts.c
-		src/resolver/util.c src/route/bindings.c src/route/endpoint.c src/route/prewarmer.c src/route/resolution.c src/route/table.c)
+		src/resolver/util.c src/route/bindings.c src/route/candidates.c src/route/endpoint.c src/route/prewarmer.c src/route/resolution.c src/route/table.c)
 	target_include_directories(route_endpoint_test PRIVATE src)
 	target_compile_definitions(route_endpoint_test PRIVATE _GNU_SOURCE)
 	target_link_libraries(route_endpoint_test -lcjson -lresolv)
@@ -287,7 +287,7 @@ if(BUILD_TESTING)
 	add_test(NAME route_table COMMAND route_table_test)
 	add_executable(route_waiter_test
 		tests/route_waiter.c src/metrics.c src/network.c src/timeutil.c src/protocol/proxy.c src/resolver/cache.c ${RESOLVER_DNS_SOURCES} src/resolver/hosts.c
-		src/resolver/util.c src/route/bindings.c src/route/endpoint.c src/route/prewarmer.c src/route/resolution.c src/route/table.c
+		src/resolver/util.c src/route/bindings.c src/route/candidates.c src/route/endpoint.c src/route/prewarmer.c src/route/resolution.c src/route/table.c
 		src/route/waiter.c)
 	target_include_directories(route_waiter_test PRIVATE src)
 	target_compile_definitions(route_waiter_test PRIVATE _GNU_SOURCE)
@@ -458,7 +458,7 @@ if(BUILD_TESTING)
 		set_tests_properties(route_bindings_ubsan PROPERTIES ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 		add_executable(route_endpoint_ubsan_test
 			tests/route_endpoint.c src/metrics.c src/network.c src/timeutil.c src/protocol/proxy.c src/resolver/cache.c ${RESOLVER_DNS_SOURCES} src/resolver/hosts.c
-			src/resolver/util.c src/route/bindings.c src/route/endpoint.c src/route/prewarmer.c src/route/resolution.c src/route/table.c)
+			src/resolver/util.c src/route/bindings.c src/route/candidates.c src/route/endpoint.c src/route/prewarmer.c src/route/resolution.c src/route/table.c)
 		target_include_directories(route_endpoint_ubsan_test PRIVATE src)
 		target_compile_definitions(route_endpoint_ubsan_test PRIVATE _GNU_SOURCE)
 		target_compile_options(route_endpoint_ubsan_test PRIVATE -fsanitize=undefined -fno-sanitize-recover=all)
@@ -516,7 +516,7 @@ if(BUILD_TESTING)
 		set_tests_properties(route_table_ubsan PROPERTIES ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 		add_executable(route_waiter_ubsan_test
 			tests/route_waiter.c src/metrics.c src/network.c src/timeutil.c src/protocol/proxy.c src/resolver/cache.c ${RESOLVER_DNS_SOURCES} src/resolver/hosts.c
-			src/resolver/util.c src/route/bindings.c src/route/endpoint.c src/route/prewarmer.c src/route/resolution.c src/route/table.c
+			src/resolver/util.c src/route/bindings.c src/route/candidates.c src/route/endpoint.c src/route/prewarmer.c src/route/resolution.c src/route/table.c
 			src/route/waiter.c)
 		target_include_directories(route_waiter_ubsan_test PRIVATE src)
 		target_compile_definitions(route_waiter_ubsan_test PRIVATE _GNU_SOURCE)
