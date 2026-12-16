@@ -436,6 +436,7 @@ int listener_events_wait(const listener_events *events, listener_requests *reque
 			}
 			break;
 		case LISTENER_EVENT_CLIENT:
+		case LISTENER_EVENT_DIAL:
 		case LISTENER_EVENT_TIMEOUT:
 		case LISTENER_EVENT_UPSTREAM:
 			if (source->connection == NULL || requests->ready_count >= sizeof(requests->ready) / sizeof(requests->ready[0])) {

@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 /* section: headers (project) */
+#include "../connection/dial.h"
 #include "../connection/setup.h"
 #include "../connection/setup_short.h"
 #include "../log.h"
@@ -252,53 +253,44 @@ static void listener_short_log(const listener_connection *connection, bool conne
 	}
 }
 
-static listener_connection_progress listener_short_connect_complete(listener_connection *connection, const listener_events *events, const struct timespec *now) {
-	net_connect_status status = net_connect_nonblocking_complete(connection->upstream_fd);
-	if (status != NET_CONNECT_OK) {
-		return listener_short_connect_failure(connection, events, now, status == NET_CONNECT_FAILURE ? connection_observation_connect_error(errno) : CONNECTION_CONNECT_ERROR);
+static int listener_short_watch(void *owner, size_t index, int fd, bool add) {
+	listener_connection *connection = owner;
+	if (!add) {
+		return listener_events_remove(connection->dial_events, fd);
 	}
-	connection_observation_connect_end(&connection->short_observation, CONNECTION_CONNECT_OK);
-	if (timeutil_compare(now, &connection->lifetime_deadline) >= 0) {
-		return LISTENER_CONNECTION_CLOSED;
-	}
-	connection_observation_relay_begin(&connection->short_observation);
-	connection->state = LISTENER_CONNECTION_SHORT_RELAYING;
-	connection->upstream_buffer.offset = 0;
-	connection->upstream_buffer.size = 0;
-	listener_short_log(connection, true);
-	if (listener_connection_timer_arm_short(connection, LISTENER_CONNECTION_TIMER_SHORT_IDLE, now, LISTENER_SHORT_RELAY_IDLE_TIMEOUT_SEC) == -1) {
-		return LISTENER_CONNECTION_ABORT;
-	}
-	return LISTENER_CONNECTION_PENDING;
-}
-
-static void listener_short_upstream_close(listener_connection *connection, const listener_events *events) {
-	if (connection->upstream_fd == -1) {
-		return;
-	}
-	if (connection->upstream_registered) {
-		listener_events_remove(events, connection->upstream_fd);
-	}
-	close(connection->upstream_fd);
-	connection->upstream_fd = -1;
-	connection->upstream_events = 0;
-	connection->upstream_registered = false;
-	connection->upstream_source.generation = connection->upstream_source.generation == UINT64_MAX ? 1 : connection->upstream_source.generation + 1U;
+	/* Each attempt has a distinct source until this connection's last ready batch is retired. */
+	listener_event_source *source = &connection->dial_sources[index];
+	*source = (listener_event_source){ .connection = connection, .generation = index + 1U, .kind = LISTENER_EVENT_DIAL };
+	return listener_events_add(connection->dial_events, fd, EPOLLOUT | EPOLLRDHUP, source);
 }
 
 /* section: functions (exported) */
-listener_connection_progress listener_short_connect_failure(listener_connection *connection, const listener_events *events, const struct timespec *now, connection_connect_outcome outcome) {
-	connection_observation_connect_end(&connection->short_observation, outcome);
-	if (timeutil_compare(now, &connection->lifetime_deadline) >= 0) {
+listener_connection_progress listener_short_dial(listener_connection *connection, const listener_events *events, unsigned int ready) {
+	struct timespec now;
+	if (clock_gettime(CLOCK_MONOTONIC, &now) == -1 || timeutil_compare(&now, &connection->lifetime_deadline) >= 0) {
 		return LISTENER_CONNECTION_CLOSED;
 	}
-	listener_short_log(connection, false);
-	listener_short_upstream_close(connection, events);
-	connection->state = LISTENER_CONNECTION_SHORT_RESPONDING;
-	if (listener_connection_timer_arm_short(connection, LISTENER_CONNECTION_TIMER_SHORT_IDLE, now, LISTENER_SHORT_RELAY_IDLE_TIMEOUT_SEC) == -1) {
+	connection_dial_status status = connection_dial_step(&connection->dial, ready);
+	if (status == CONNECTION_DIAL_WAIT) {
+		if (listener_connection_timer_set(connection, LISTENER_CONNECTION_TIMER_SHORT_CONNECT, &connection->dial.next) == -1) {
+			return LISTENER_CONNECTION_ABORT;
+		}
+		return listener_short_drive(connection, events, &now, 0);
+	}
+	if (status == CONNECTION_DIAL_CONNECTED) {
+		connection->upstream_fd = connection->dial.winner;
+		connection->upstream_source.generation++;
+		connection_observation_relay_begin(&connection->short_observation);
+		connection->state = LISTENER_CONNECTION_SHORT_RELAYING;
+		connection->upstream_buffer.size = 0;
+	} else {
+		connection->state = LISTENER_CONNECTION_SHORT_RESPONDING;
+	}
+	listener_short_log(connection, status == CONNECTION_DIAL_CONNECTED);
+	if (listener_connection_timer_arm_short(connection, LISTENER_CONNECTION_TIMER_SHORT_IDLE, &now, LISTENER_SHORT_RELAY_IDLE_TIMEOUT_SEC) == -1) {
 		return LISTENER_CONNECTION_ABORT;
 	}
-	return listener_short_drive(connection, events, now, 0);
+	return listener_short_drive(connection, events, &now, 0);
 }
 
 listener_connection_progress listener_short_event(listener_connection *connection, listener_event_kind kind, uint32_t event_flags,
@@ -316,15 +308,14 @@ listener_connection_progress listener_short_event(listener_connection *connectio
 		if (connection->client_buffer.size == connection->client_buffer.capacity) {
 			connection->client_read_paused = true;
 		}
+	} else if (kind == LISTENER_EVENT_DIAL) {
+		if (connection->state != LISTENER_CONNECTION_SHORT_CONNECTING || !source_generation || source_generation > ROUTE_CANDIDATE_LIMIT || connection->dial.sockets[source_generation - 1] < 0) {
+			return LISTENER_CONNECTION_PENDING;
+		}
+		return listener_short_dial(connection, events, 1U << (source_generation - 1));
 	} else if (kind == LISTENER_EVENT_UPSTREAM) {
 		if (source_generation != connection->upstream_source.generation) {
 			return LISTENER_CONNECTION_PENDING;
-		}
-		if (connection->state == LISTENER_CONNECTION_SHORT_CONNECTING) {
-			listener_connection_progress progress = listener_short_connect_complete(connection, events, now);
-			if (progress != LISTENER_CONNECTION_PENDING) {
-				return progress;
-			}
 		}
 		if (connection->state == LISTENER_CONNECTION_SHORT_RELAYING) {
 			if (event_flags & EPOLLERR) {
@@ -385,7 +376,7 @@ listener_connection_progress listener_short_refuse(listener_connection *connecti
 }
 
 listener_connection_progress listener_short_start(listener_connection *connection, const listener_events *events, const char *working_directory, listener_metrics_state *metrics,
-	resolver_supervisor *supervisor, const struct timespec *now) {
+	resolver_supervisor *supervisor, const struct timespec *now, size_t *available) {
 	connection_setup_snapshot snapshot;
 	if (!listener_connection_snapshot_prepare(connection, working_directory, &snapshot)) {
 		return LISTENER_CONNECTION_ABORT;
@@ -406,26 +397,13 @@ listener_connection_progress listener_short_start(listener_connection *connectio
 		}
 		return listener_short_drive(connection, events, now, 0);
 	}
-	connection_observation_connect_begin(&connection->short_observation, connection->short_plan.snapshot.endpoint.address.family);
-	net_connect_status connect_status = net_connect_nonblocking(&connection->short_plan.snapshot.endpoint.address, connection->short_plan.snapshot.endpoint.port, &connection->upstream_fd);
-	if (connect_status != NET_CONNECT_OK && connect_status != NET_CONNECT_PENDING) {
-		return listener_short_connect_failure(connection, events, now, connect_status == NET_CONNECT_FAILURE ? connection_observation_connect_error(errno) : CONNECTION_CONNECT_ERROR);
+	if (!connection_dial_init(&connection->dial, &connection->short_plan.snapshot.endpoint, &connection->short_observation, LISTENER_SHORT_CONNECT_TIMEOUT_SEC)) {
+		return LISTENER_CONNECTION_ABORT;
 	}
-	connection->upstream_source.generation = connection->upstream_source.generation == UINT64_MAX ? 1 : connection->upstream_source.generation + 1U;
-	if (connect_status == NET_CONNECT_PENDING) {
-		connection->state = LISTENER_CONNECTION_SHORT_CONNECTING;
-		if (listener_connection_timer_arm_short(connection, LISTENER_CONNECTION_TIMER_SHORT_CONNECT, now, LISTENER_SHORT_CONNECT_TIMEOUT_SEC) == -1) {
-			return LISTENER_CONNECTION_ABORT;
-		}
-	} else {
-		connection_observation_connect_end(&connection->short_observation, CONNECTION_CONNECT_OK);
-		connection_observation_relay_begin(&connection->short_observation);
-		connection->state = LISTENER_CONNECTION_SHORT_RELAYING;
-		connection->upstream_buffer.size = 0;
-		listener_short_log(connection, true);
-		if (listener_connection_timer_arm_short(connection, LISTENER_CONNECTION_TIMER_SHORT_IDLE, now, LISTENER_SHORT_RELAY_IDLE_TIMEOUT_SEC) == -1) {
-			return LISTENER_CONNECTION_ABORT;
-		}
-	}
-	return listener_short_drive(connection, events, now, 0);
+	connection->dial.available = available;
+	connection->dial.owner = connection;
+	connection->dial.watch = listener_short_watch;
+	connection->dial_events = events;
+	connection->state = LISTENER_CONNECTION_SHORT_CONNECTING;
+	return listener_short_dial(connection, events, 0);
 }

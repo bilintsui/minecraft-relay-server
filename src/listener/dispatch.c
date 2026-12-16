@@ -41,7 +41,7 @@ static int listener_connection_apply_progress(listener_connection *connections, 
 		switch (connection->dispatch) {
 			case LISTENER_CONNECTION_ROUTE_SHORT_LOCAL:
 			case LISTENER_CONNECTION_ROUTE_SHORT_WAIT:
-				progress = listener_short_start(connection, events, context->working_directory, &context->metrics, context->resolver, now);
+				progress = listener_short_start(connection, events, context->working_directory, &context->metrics, context->resolver, now, &context->dial_available);
 				break;
 			case LISTENER_CONNECTION_ROUTE_WORKER_BYPASS:
 			case LISTENER_CONNECTION_ROUTE_WORKER_WAIT:
@@ -87,7 +87,7 @@ static listener_connection_progress listener_connection_timeout(listener_connect
 		return listener_connection_route_progress(connection, &context->metrics, context->resolver, &current_now);
 	}
 	if (connection->timer == LISTENER_CONNECTION_TIMER_SHORT_CONNECT) {
-		return listener_short_connect_failure(connection, events, &current_now, CONNECTION_CONNECT_TIMEOUT);
+		return listener_short_dial(connection, events, 0);
 	}
 	if (connection->timer == LISTENER_CONNECTION_TIMER_SHORT_IDLE || connection->timer == LISTENER_CONNECTION_TIMER_SHORT_LIFETIME || connection->timer == LISTENER_CONNECTION_TIMER_WORKER_REFUSAL) {
 		connection_observation_relay_end(&connection->short_observation, connection->timer == LISTENER_CONNECTION_TIMER_SHORT_IDLE ? CONNECTION_RELAY_IDLE : CONNECTION_RELAY_INTERRUPTED);

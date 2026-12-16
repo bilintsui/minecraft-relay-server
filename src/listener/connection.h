@@ -18,6 +18,7 @@
 #include <time.h>
 
 /* section: headers (project) */
+#include "../connection/dial.h"
 #include "../connection/observation.h"
 #include "../connection/setup.h"
 #include "../connection/setup_short.h"
@@ -80,6 +81,9 @@ typedef struct listener_connection {
 	bool client_registered;
 	bool client_write_closed;
 	bool closing;
+	connection_dial dial;
+	const listener_events *dial_events;
+	listener_event_source dial_sources[ROUTE_CANDIDATE_LIMIT];
 	listener_connection_route dispatch;
 	route_endpoint_snapshot endpoint;
 	route_generation *generation;
@@ -123,7 +127,7 @@ bool listener_connection_destroy(listener_connection **connections, listener_con
 	listener_metrics_outcome unsettled_outcome, resolver_supervisor *supervisor, const struct timespec *now);
 void listener_connection_finish(listener_connection *connection, listener_connection_progress progress, const char *log_filename, uint8_t log_level);
 int listener_connection_interests_update(listener_connection *connection, const listener_events *events);
-size_t listener_connection_limit(unsigned int reporting_fds);
+size_t listener_connection_limit(unsigned int reporting_fds, size_t *extra);
 bool listener_connection_route_release(listener_connection *connection, listener_metrics_state *metrics, resolver_supervisor *supervisor, const struct timespec *now);
 bool listener_connection_snapshot_prepare(const listener_connection *connection, const char *working_directory, connection_setup_snapshot *result);
 int listener_connection_timer_arm(listener_connection *connection, listener_connection_timer timer);

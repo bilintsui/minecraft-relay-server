@@ -57,6 +57,7 @@ typedef struct listener_context {
 	conf_cache *config_cache;
 	const char *config_filename;
 	const char *config_filename_full;
+	size_t dial_available;
 	resolver_cache *dns_cache;
 	uint64_t generation_next_identity;
 	route_generation_registry *generations;

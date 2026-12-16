@@ -10,6 +10,7 @@
 #define _MRS_LISTENER_SHORT_H_INCLUDED_
 
 /* section: headers (library) */
+#include <stddef.h>
 #include <stdint.h>
 #include <time.h>
 
@@ -20,11 +21,11 @@
 #include "metrics.h"
 
 /* section: functions (exported) */
-listener_connection_progress listener_short_connect_failure(listener_connection *connection, const listener_events *events, const struct timespec *now, connection_connect_outcome outcome);
+listener_connection_progress listener_short_dial(listener_connection *connection, const listener_events *events, unsigned int ready);
 listener_connection_progress listener_short_event(listener_connection *connection, listener_event_kind kind, uint32_t event_flags,
 	uint64_t source_generation, const listener_events *events, const struct timespec *now);
 listener_connection_progress listener_short_refuse(listener_connection *connection, const listener_events *events, listener_metrics_state *metrics, resolver_supervisor *supervisor, const struct timespec *now);
 listener_connection_progress listener_short_start(listener_connection *connection, const listener_events *events, const char *working_directory, listener_metrics_state *metrics,
-	resolver_supervisor *supervisor, const struct timespec *now);
+	resolver_supervisor *supervisor, const struct timespec *now, size_t *available);
 
 #endif

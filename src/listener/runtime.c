@@ -326,11 +326,11 @@ static exit_code listener_loop(listener_context *context, listener_socket *liste
 		goto release_resources;
 	}
 	/* Give resolver startup and the last admissible client priority over the optional channel. */
-	size_t connection_limit = listener_connection_limit(2);
+	size_t connection_limit = listener_connection_limit(2, &context->dial_available);
 	if (connection_limit == 0 || socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, context->workers.result_fds) == -1) {
 		context->workers.result_fds[0] = -1;
 		context->workers.result_fds[1] = -1;
-		connection_limit = listener_connection_limit(0);
+		connection_limit = listener_connection_limit(0, &context->dial_available);
 	}
 	listener_metrics_limits_set(&context->metrics, connection_limit, LISTENER_WORKER_LIMIT);
 	listener_workers_session_init(context);

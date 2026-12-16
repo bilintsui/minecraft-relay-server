@@ -193,9 +193,9 @@ bool listener_connection_destroy(listener_connection **connections, listener_con
 		return true;
 	}
 	*current = target->next;
+	connection_dial_cancel(&target->dial, CONNECTION_CONNECT_CANCELLED);
 	if (target->route_metrics.started && target->route_metrics.mode == LISTENER_METRICS_REQUEST_SHORT) {
 		connection_observation *observation = &target->short_observation;
-		connection_observation_connect_end(observation, CONNECTION_CONNECT_CANCELLED);
 		connection_observation_relay_end(observation, unsettled_outcome == LISTENER_METRICS_OUTCOME_ABANDONED ? CONNECTION_RELAY_ERROR : CONNECTION_RELAY_INTERRUPTED);
 		(void)listener_metrics_connection_result_record(metrics, LISTENER_METRICS_REQUEST_SHORT, &observation->result);
 	}
@@ -277,9 +277,7 @@ int listener_connection_interests_update(listener_connection *connection, const 
 		return 0;
 	}
 	uint32_t upstream_flags = 0;
-	if (connection->state == LISTENER_CONNECTION_SHORT_CONNECTING) {
-		upstream_flags |= EPOLLOUT | EPOLLRDHUP;
-	} else if (connection->state == LISTENER_CONNECTION_SHORT_RELAYING) {
+	if (connection->state == LISTENER_CONNECTION_SHORT_RELAYING) {
 		if (!connection->upstream_read_closed && !connection->upstream_read_paused) {
 			upstream_flags |= EPOLLIN | EPOLLRDHUP;
 		}
@@ -290,20 +288,30 @@ int listener_connection_interests_update(listener_connection *connection, const 
 	return listener_connection_interest_update(events, connection->upstream_fd, upstream_flags, &connection->upstream_source, &connection->upstream_events, &connection->upstream_registered);
 }
 
-size_t listener_connection_limit(unsigned int reporting_fds) {
+size_t listener_connection_limit(unsigned int reporting_fds, size_t *extra) {
+	*extra = 0;
 	struct rlimit descriptor_limit;
 	if (getrlimit(RLIMIT_NOFILE, &descriptor_limit) == -1) {
 		return LISTENER_CONNECTION_LIMIT_FALLBACK;
 	}
+	rlim_t maximum = LISTENER_CONNECTION_LIMIT * (ROUTE_CANDIDATE_LIMIT - 1U);
 	if (descriptor_limit.rlim_cur == RLIM_INFINITY) {
+		*extra = maximum;
 		return LISTENER_CONNECTION_LIMIT;
 	}
 	rlim_t reserve = (rlim_t)LISTENER_CONNECTION_FD_RESERVE + reporting_fds;
 	if (descriptor_limit.rlim_cur <= reserve) {
 		return 0;
 	}
-	rlim_t resource_limit = (descriptor_limit.rlim_cur - reserve) / LISTENER_CONNECTION_FD_COUNT;
-	return resource_limit < LISTENER_CONNECTION_LIMIT ? (size_t)resource_limit : LISTENER_CONNECTION_LIMIT;
+	rlim_t budget = descriptor_limit.rlim_cur - reserve;
+	/* Use surplus beyond the client cap first. Otherwise reserve one in sixteen descriptors for racing. */
+	rlim_t clients = LISTENER_CONNECTION_LIMIT;
+	if (budget < clients * LISTENER_CONNECTION_FD_COUNT) {
+		clients = (budget - budget / 16U) / LISTENER_CONNECTION_FD_COUNT;
+	}
+	rlim_t spare = budget - clients * LISTENER_CONNECTION_FD_COUNT;
+	*extra = spare < maximum ? (size_t)spare : (size_t)maximum;
+	return (size_t)clients;
 }
 
 bool listener_connection_route_release(listener_connection *connection, listener_metrics_state *metrics, resolver_supervisor *supervisor, const struct timespec *now) {
@@ -433,6 +441,11 @@ void listener_connections_close_except(listener_connection *connections, const l
 			close(connection->socket_fd);
 		}
 		close(connection->timer_fd);
+		for (size_t i = 0; i < connection->short_observation.result.count; i++) {
+			if (connection->dial.sockets[i] >= 0) {
+				close(connection->dial.sockets[i]);
+			}
+		}
 		if (connection->upstream_fd != -1) {
 			close(connection->upstream_fd);
 		}

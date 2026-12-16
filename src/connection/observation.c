@@ -35,21 +35,6 @@ static uint64_t observation_elapsed_us(const struct timespec *start) {
 }
 
 /* section: functions (exported) */
-void connection_observation_connect_begin(connection_observation *observation, sa_family_t family) {
-	observation->result.count = 1;
-	observation->result.attempts[0].family = family;
-	observation->result.attempts[0].outcome = CONNECTION_CONNECT_PENDING;
-	observation->phase_start = observation_clock();
-}
-
-void connection_observation_connect_end(connection_observation *observation, connection_connect_outcome outcome) {
-	if (observation->result.attempts[0].outcome == CONNECTION_CONNECT_PENDING) {
-		observation->result.attempts[0].elapsed_us = observation_elapsed_us(&observation->phase_start);
-		observation->result.attempts[0].outcome = outcome;
-		observation->dial_ms = observation->result.attempts[0].elapsed_us / 1000U;
-	}
-}
-
 connection_connect_outcome connection_observation_connect_error(int error) {
 	if (error == ECONNREFUSED) {
 		return CONNECTION_CONNECT_REFUSED;

@@ -59,8 +59,6 @@ typedef struct {
 } connection_observation;
 
 /* section: functions (exported) */
-void connection_observation_connect_begin(connection_observation *observation, sa_family_t family);
-void connection_observation_connect_end(connection_observation *observation, connection_connect_outcome outcome);
 connection_connect_outcome connection_observation_connect_error(int error);
 void connection_observation_relay_begin(connection_observation *observation);
 void connection_observation_relay_end(connection_observation *observation, connection_relay_outcome outcome);
