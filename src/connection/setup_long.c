@@ -29,6 +29,7 @@
 #include "../protocol/handshake_legacy.h"
 #include "../protocol/proxy.h"
 #include "../timeutil.h"
+#include "dial.h"
 
 /* section: headers (self) */
 #include "setup_long.h"
@@ -53,99 +54,7 @@ typedef struct {
 } connection_setup_long_proxy;
 
 /* section: functions (local) */
-static connection_connect_outcome connection_setup_long_connect_wait(int *socket_out, const net_addr *address, in_port_t port) {
-	struct timespec start;
-	struct timespec deadline;
-	if (clock_gettime(CLOCK_MONOTONIC, &start) == -1 || !timeutil_add_seconds(&start, CONNECTION_SETUP_LONG_CONNECT_TIMEOUT_SEC, &deadline)) {
-		return CONNECTION_CONNECT_ERROR;
-	}
-	int socket_fd = -1;
-	net_connect_status connect_status = net_connect_nonblocking(address, port, &socket_fd);
-	if (connect_status == NET_CONNECT_OK && socket_fd >= 0) {
-		struct timespec now;
-		if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
-			close(socket_fd);
-			return CONNECTION_CONNECT_ERROR;
-		}
-		if (timeutil_compare(&now, &deadline) >= 0) {
-			errno = ETIMEDOUT;
-			close(socket_fd);
-			return CONNECTION_CONNECT_TIMEOUT;
-		}
-		*socket_out = socket_fd;
-		return CONNECTION_CONNECT_OK;
-	}
-	if (connect_status != NET_CONNECT_PENDING || socket_fd < 0) {
-		connection_connect_outcome outcome = connect_status == NET_CONNECT_FAILURE ? connection_observation_connect_error(errno) : CONNECTION_CONNECT_ERROR;
-		if (socket_fd >= 0) {
-			close(socket_fd);
-		}
-		return outcome;
-	}
-	while (true) {
-		struct timespec now;
-		if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
-			close(socket_fd);
-			return CONNECTION_CONNECT_ERROR;
-		}
-		if (timeutil_compare(&now, &deadline) >= 0) {
-			errno = ETIMEDOUT;
-			close(socket_fd);
-			return CONNECTION_CONNECT_TIMEOUT;
-		}
-		uintmax_t seconds = (uintmax_t)deadline.tv_sec - (uintmax_t)now.tv_sec;
-		long nanoseconds = deadline.tv_nsec - now.tv_nsec;
-		if (nanoseconds < 0) {
-			seconds--;
-			nanoseconds += 1000000000L;
-		}
-		uintmax_t milliseconds = seconds > (uintmax_t)INT_MAX / 1000U ? (uintmax_t)INT_MAX : seconds * 1000U;
-		uintmax_t rounded_nanoseconds = ((uintmax_t)nanoseconds + 999999U) / 1000000U;
-		if (milliseconds > (uintmax_t)INT_MAX - rounded_nanoseconds) {
-			milliseconds = INT_MAX;
-		} else {
-			milliseconds += rounded_nanoseconds;
-		}
-		struct pollfd poll_fd = { .fd = socket_fd, .events = POLLOUT, .revents = 0 };
-		int poll_result = poll(&poll_fd, 1, (int)milliseconds);
-		if (poll_result == 0) {
-			errno = ETIMEDOUT;
-			close(socket_fd);
-			return CONNECTION_CONNECT_TIMEOUT;
-		}
-		if (poll_result == -1) {
-			if (errno == EINTR) {
-				continue;
-			}
-			close(socket_fd);
-			return CONNECTION_CONNECT_ERROR;
-		}
-		if (poll_fd.revents & POLLNVAL) {
-			errno = EBADF;
-			close(socket_fd);
-			return CONNECTION_CONNECT_ERROR;
-		}
-		if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
-			close(socket_fd);
-			return CONNECTION_CONNECT_ERROR;
-		}
-		if (timeutil_compare(&now, &deadline) >= 0) {
-			errno = ETIMEDOUT;
-			close(socket_fd);
-			return CONNECTION_CONNECT_TIMEOUT;
-		}
-		connect_status = net_connect_nonblocking_complete(socket_fd);
-		if (connect_status == NET_CONNECT_OK) {
-			*socket_out = socket_fd;
-			return CONNECTION_CONNECT_OK;
-		}
-		connection_connect_outcome outcome = connect_status == NET_CONNECT_FAILURE ? connection_observation_connect_error(errno) : CONNECTION_CONNECT_ERROR;
-		close(socket_fd);
-		return outcome;
-	}
-}
-
-static net_error connection_setup_long_connect_outbound(int *socket_out, const connection_setup_snapshot *snapshot, connection_observation *observation) {
+static net_error connection_setup_long_connect_outbound(int socket_in, int *socket_out, const connection_setup_snapshot *snapshot, connection_observation *observation) {
 	if (socket_out == NULL) {
 		return NET_EARGADDR;
 	}
@@ -157,10 +66,48 @@ static net_error connection_setup_long_connect_outbound(int *socket_out, const c
 	if (!connection_setup_address_valid(address) || snapshot->endpoint.port == 0) {
 		return NET_ENORECORD;
 	}
-	connection_observation_connect_begin(observation, address->family);
-	connection_connect_outcome outcome = connection_setup_long_connect_wait(socket_out, address, snapshot->endpoint.port);
-	connection_observation_connect_end(observation, outcome);
-	return outcome == CONNECTION_CONNECT_OK ? NET_OK : NET_ECONNECT;
+	connection_dial dial;
+	if (!connection_dial_init(&dial, &snapshot->endpoint, observation, CONNECTION_SETUP_LONG_CONNECT_TIMEOUT_SEC)) {
+		return NET_ECONNECT;
+	}
+	connection_dial_status status = connection_dial_step(&dial, 0);
+	while (status == CONNECTION_DIAL_WAIT) {
+		struct pollfd fds[ROUTE_CANDIDATE_LIMIT + 1];
+		/* Monitor resets and full hangups only. A client may still expect a reply after SHUT_WR. */
+		fds[ROUTE_CANDIDATE_LIMIT] = (struct pollfd){ .fd = socket_in };
+		for (size_t i = 0; i < ROUTE_CANDIDATE_LIMIT; i++) {
+			fds[i] = (struct pollfd){ .fd = dial.sockets[i], .events = POLLOUT };
+		}
+		struct timespec now;
+		if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
+			connection_dial_cancel(&dial, CONNECTION_CONNECT_ERROR);
+			return NET_ECONNECT;
+		}
+		uint64_t ns;
+		uint64_t ms = timeutil_elapsed_ns(&now, &dial.next, &ns) ? (ns + 999999U) / 1000000U : 0;
+		/* A failed attempt may leave only the next start timer to wait for. */
+		if (poll(fds, ROUTE_CANDIDATE_LIMIT + 1, ms > INT_MAX ? INT_MAX : (int)ms) == -1) {
+			if (errno == EINTR) {
+				continue;
+			}
+			connection_dial_cancel(&dial, CONNECTION_CONNECT_ERROR);
+			return NET_ECONNECT;
+		}
+		if (fds[ROUTE_CANDIDATE_LIMIT].revents) {
+			connection_dial_cancel(&dial, CONNECTION_CONNECT_CANCELLED);
+			observation->result.client_cancelled = 1;
+			return NET_ECONNECT;
+		}
+		unsigned int ready = 0;
+		for (size_t i = 0; i < ROUTE_CANDIDATE_LIMIT; i++) {
+			if (fds[i].revents) {
+				ready |= 1U << i;
+			}
+		}
+		status = connection_dial_step(&dial, ready);
+	}
+	*socket_out = dial.winner;
+	return status == CONNECTION_DIAL_CONNECTED ? NET_OK : NET_ECONNECT;
 }
 
 static connection_setup_long_proxy connection_setup_long_proxyinfo_prepare(const connection_setup_snapshot *snapshot) {
@@ -272,7 +219,11 @@ static connection_setup_long_status connection_setup_long_handle_legacy_login(in
 		close(socket_in);
 		return CONNECTION_SETUP_LONG_REJECTED;
 	}
-	net_error connect_status = connection_setup_long_connect_outbound(socket_out, snapshot, observation);
+	net_error connect_status = connection_setup_long_connect_outbound(socket_in, socket_out, snapshot, observation);
+	if (observation->result.client_cancelled) {
+		close(socket_in);
+		return CONNECTION_SETUP_LONG_ABORTED;
+	}
 	char destination[CONNECTION_SETUP_DESTINATION_FIELDS_SIZE];
 	connection_setup_destination_fields(&snapshot->endpoint, observation, destination);
 	mksys_level outmsg_level = connect_status == NET_OK ? MKSYS_LEVEL_INFORMATION : MKSYS_LEVEL_WARNING;
@@ -356,7 +307,12 @@ static connection_setup_long_status connection_setup_long_handle_modern_handshak
 		close(socket_in);
 		return CONNECTION_SETUP_LONG_REJECTED;
 	}
-	net_error connect_status = connection_setup_long_connect_outbound(socket_out, snapshot, observation);
+	net_error connect_status = connection_setup_long_connect_outbound(socket_in, socket_out, snapshot, observation);
+	if (observation->result.client_cancelled) {
+		packet_destroy(inbound_info);
+		close(socket_in);
+		return CONNECTION_SETUP_LONG_ABORTED;
+	}
 	char destination[CONNECTION_SETUP_DESTINATION_FIELDS_SIZE];
 	connection_setup_destination_fields(&snapshot->endpoint, observation, destination);
 	mksys_level outmsg_level = connect_status == NET_OK ? MKSYS_LEVEL_INFORMATION : MKSYS_LEVEL_WARNING;
