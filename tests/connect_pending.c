@@ -14,6 +14,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -25,7 +26,8 @@ static int connect_pending_peer = -1;
 int __real_connect(int socket_fd, const struct sockaddr *address, socklen_t address_size);
 
 int __wrap_connect(int socket_fd, const struct sockaddr *address, socklen_t address_size) {
-	if (getenv("MCRELAY_TEST_CONNECT_PENDING") == NULL || address == NULL || (address->sa_family != AF_INET && address->sa_family != AF_INET6)) {
+	const char *pending = getenv("MCRELAY_TEST_CONNECT_PENDING");
+	if (pending == NULL || address == NULL || (address->sa_family != AF_INET && address->sa_family != AF_INET6) || (address->sa_family == AF_INET6 && strcmp(pending, "ipv4") == 0)) {
 		return __real_connect(socket_fd, address, address_size);
 	}
 	int sockets[2];
