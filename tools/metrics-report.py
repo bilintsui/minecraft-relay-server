@@ -128,7 +128,8 @@ WORKER_TYPE = r", type: (?P<type>game|transfer)"
 WORKER_VHOST = r", vhost: (?P<vhost>.*)"
 WORKER_DST = re.compile(
     r"(?P<dst>[^,]*(?:,(?! )[^,]*)*)(?:, dst_port: (?P<dst_port>[0-9]{1,5})(?:, dst_ip: (?P<dst_ip>[^,]*(?:,(?! )[^,]*)*))?"
-    r"(?:, dst_family: (?P<dst_family>ipv[46])(?:, dst_candidates: (?P<dst_candidates>ipv[46]_only|dual|unknown))?)?)?")
+    r"(?:, dst_family: (?P<dst_family>ipv[46])(?:, dst_candidates: (?P<dst_candidates>ipv[46]_only|dual|unknown)"
+    r"(?:, attempts: (?P<attempts>[1-4]), connect_ms: (?P<connect_ms>[0-9]{1,20}))?)?)?)?")
 LEGACY_DST = re.compile(r"(?P<dst>.*):(?P<dst_port>[0-9]{1,5})")
 WORKER_ROUTE_STATUSES = ("accept", "reject_dstnoresolve", "reject_dstnoconnect", "reject_seedoverflow")
 WORKER_LOG_FIELDS = {
@@ -627,6 +628,11 @@ def session_destination_fields(destination, status, split):
         return None
     fields = match.groupdict()
     fields["dst_port"] = int(port) if port is not None else None
+    if fields["attempts"] is not None:
+        if unresolved or int(fields["connect_ms"]) > MAX_U64:
+            return None
+        fields["attempts"] = int(fields["attempts"])
+        fields["connect_ms"] = int(fields["connect_ms"])
     if not unresolved and fields["dst_ip"] is None:
         literal = fields["dst"]
         if literal.startswith("[") and literal.endswith("]"):
@@ -815,7 +821,7 @@ class SessionReport(Diagnostics):
                 "end_status": terminal.status if terminal else None, "end_reason": terminal.fields.get("reason") if terminal else None,
                 "errno": terminal.fields.get("errno") if terminal else None, "worker_exit_time": worker_exit.time if worker_exit else None,
                 "worker_signal": exit_fields.get("signal"), "worker_exit_code": exit_fields.get("exit_code"), "worker_exit_reason": exit_fields.get("reason"),
-                **{key: connection_fields.get(key) for key in ("src_family", "peer_family", "dst", "dst_port", "dst_ip", "dst_family", "dst_candidates")},
+                **{key: connection_fields.get(key) for key in ("src_family", "peer_family", "dst", "dst_port", "dst_ip", "dst_family", "dst_candidates", "attempts", "connect_ms")},
                 **{key: end_fields.get(key) for key in ("side", "operation", "read_eof", "pending_bytes")}}
 
     def result(self):

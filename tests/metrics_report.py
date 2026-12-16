@@ -687,7 +687,7 @@ class MetricsReportTests(unittest.TestCase):
     def test_session_candidate_families_survive_redaction_and_distinguish_identical_dials(self):
         source = "src: 192.0.2.10, src_port: 51024, src_family: ipv4"
         route = ", type: game, vhost: play.example, dst: backend.example, dst_port: 25565, dst_ip: 192.0.2.20, dst_family: ipv4, dst_candidates: "
-        accepted = worker_record("accept", route + "dual", LOGIN_NAME, source=source)
+        accepted = worker_record("accept", route + "dual, attempts: 2, connect_ms: 261", LOGIN_NAME, source=source)
         end = worker_record("disconnect", ", type: game", ", reason: closed", source=source)
         single = worker_record("accept", route + "ipv4_only", LOGIN_NAME, session=NEXT_SESSION, source=source)
         failed = worker_record("reject_dstnoconnect", route + "unknown", LOGIN_NAME, session=SESSION + "1", source=source, level="WARN")
@@ -696,6 +696,7 @@ class MetricsReportTests(unittest.TestCase):
         self.assertNotIn(b"192.0.2.20", redacted)
         self.assertNotIn(b"backend.example", redacted.splitlines()[0])
         report = self.run_tool(redacted, extra=("--sessions",))
+        self.assertEqual([(r["attempts"], r["connect_ms"]) for r in report["sessions"]], [(2, 261), (None, None), (None, None)])
         self.assertEqual(report["by_destination_family"], [
             {"dst_candidates": "dual", "dst_family": "ipv4", "accept": 1, "reject_dstnoconnect": 0},
             {"dst_candidates": "ipv4_only", "dst_family": "ipv4", "accept": 1, "reject_dstnoconnect": 0},
@@ -706,7 +707,7 @@ class MetricsReportTests(unittest.TestCase):
         exported = self.run_tool(redacted, format="csv", extra=("--sessions",))
         rows = csv.DictReader(io.StringIO(exported.stdout.decode()))
         self.assertEqual([row["dst_candidates"] for row in rows], ["dual", "ipv4_only", "unknown"])
-        for invalid in ("ipv6_only", "other"):
+        for invalid in ("ipv6_only", "other", "dual, attempts: 5, connect_ms: 5", "dual, attempts: 2"):
             malformed = worker_record("accept", route + invalid, LOGIN_NAME, source=source)
             report = self.run_tool(malformed, extra=("--sessions",), expected=1)
             self.assertEqual(report["errors"]["invalid_session_fields"], 1)

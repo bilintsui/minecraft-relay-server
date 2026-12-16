@@ -48,7 +48,8 @@ REDACTED_SETUPS = {b"accept", b"reject_seedoverflow", b"reject_rewritefailed"}
 DESTINATION_PORT = re.compile(rb":" + PORT + rb"$")
 DESTINATION_FIELDS = re.compile(
     rb"(?P<name>" + ENDPOINT + rb")(?:, dst_port: (?P<port>" + PORT + rb")(?:, dst_ip: (?P<ip>" + ENDPOINT + rb"))?"
-    rb"(?:, dst_family: (?P<family>" + FAMILY + rb")(?:, dst_candidates: (?P<candidates>ipv[46]_only|dual|unknown))?)?)?")
+    rb"(?:, dst_family: (?P<family>" + FAMILY + rb")(?:, dst_candidates: (?P<candidates>ipv[46]_only|dual|unknown)"
+    rb"(?P<dial>, attempts: [1-4], connect_ms: (?P<ms>[0-9]{1,20}))?)?)?)?")
 SOURCE_ENDPOINT = re.compile(rb"(?:[^:\[\]]*|\[[^\]]*\])(:" + PORT + rb")")
 # A logged dst endpoint can contain an unbracketed IPv6 address followed by a port.
 ADDRESS_TOKEN = re.compile(
@@ -96,6 +97,10 @@ def redact_destination(setup, status, split):
         if fields["candidates"].endswith(b"_only") and fields["candidates"] != fields["family"] + b"_only":
             return None
         destination += b", dst_candidates: " + fields["candidates"]
+    if fields["dial"] is not None:
+        if unresolved or int(fields["ms"]) >= 1 << 64:
+            return None
+        destination += fields["dial"]
     return route, destination
 
 

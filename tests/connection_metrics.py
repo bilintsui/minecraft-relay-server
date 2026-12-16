@@ -120,7 +120,7 @@ def failed_connect(binary, timeout):
             rows = finish(server)
             destination = f"dst: 127.0.0.1, dst_port: {reserved.getsockname()[1]}, dst_family: ipv4, dst_candidates: ipv4_only"
             failures = [line for line in server.lines() if "status: reject_dstnoconnect" in line]
-            assert len(failures) == 2 and all(destination in line and "dst_ip:" not in line for line in failures), failures
+            assert len(failures) == 2 and all(destination + ", attempts: 1, connect_ms: " in line and "dst_ip:" not in line for line in failures), failures
             rejected, = (line for line in server.lines() if "status: reject_dstnoconnect, username: U" in line)
             assert ", worker_pid: " in rejected and ", session: " in rejected
             assert not any("status: worker_exit" in line or "status: disconnect" in line for line in server.lines())

@@ -244,7 +244,7 @@ static void listener_short_log(const listener_connection *connection, bool conne
 		);
 	} else if (plan->result == CONNECTION_SETUP_OK) {
 		char destination[CONNECTION_SETUP_DESTINATION_FIELDS_SIZE];
-		connection_setup_destination_fields(endpoint, destination);
+		connection_setup_destination_fields(endpoint, &connection->short_observation, destination);
 		connection_setup_log_access(&plan->snapshot, connected ? MKSYS_LEVEL_INFORMATION + 1 : MKSYS_LEVEL_WARNING, &plan->inbound_address,
 			"type: motd, vhost: %s%s, status: %s",
 			endpoint->vhost, destination, connected ? "accept" : "reject_dstnoconnect"

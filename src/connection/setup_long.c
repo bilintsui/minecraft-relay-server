@@ -274,7 +274,7 @@ static connection_setup_long_status connection_setup_long_handle_legacy_login(in
 	}
 	net_error connect_status = connection_setup_long_connect_outbound(socket_out, snapshot, observation);
 	char destination[CONNECTION_SETUP_DESTINATION_FIELDS_SIZE];
-	connection_setup_destination_fields(&snapshot->endpoint, destination);
+	connection_setup_destination_fields(&snapshot->endpoint, observation, destination);
 	mksys_level outmsg_level = connect_status == NET_OK ? MKSYS_LEVEL_INFORMATION : MKSYS_LEVEL_WARNING;
 	if (connect_status == NET_OK) {
 		connection_setup_log_access(snapshot, outmsg_level, request->source,
@@ -358,7 +358,7 @@ static connection_setup_long_status connection_setup_long_handle_modern_handshak
 	}
 	net_error connect_status = connection_setup_long_connect_outbound(socket_out, snapshot, observation);
 	char destination[CONNECTION_SETUP_DESTINATION_FIELDS_SIZE];
-	connection_setup_destination_fields(&snapshot->endpoint, destination);
+	connection_setup_destination_fields(&snapshot->endpoint, observation, destination);
 	mksys_level outmsg_level = connect_status == NET_OK ? MKSYS_LEVEL_INFORMATION : MKSYS_LEVEL_WARNING;
 	if (connect_status == NET_OK) {
 		connection_setup_log_access(snapshot, outmsg_level, request->source,

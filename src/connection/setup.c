@@ -6,6 +6,7 @@
  */
 
 /* section: headers (library) */
+#include <inttypes.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -50,19 +51,23 @@ const char *connection_setup_destination(const route_endpoint_snapshot *endpoint
 	return endpoint->target_name[0] == '\0' ? endpoint->configured_address : endpoint->target_name;
 }
 
-void connection_setup_destination_fields(const route_endpoint_snapshot *endpoint, char fields[CONNECTION_SETUP_DESTINATION_FIELDS_SIZE]) {
+void connection_setup_destination_fields(const route_endpoint_snapshot *endpoint, const connection_observation *observation, char fields[CONNECTION_SETUP_DESTINATION_FIELDS_SIZE]) {
+	const size_t capacity = CONNECTION_SETUP_DESTINATION_FIELDS_SIZE;
 	const char *destination = connection_setup_destination(endpoint);
 	if (destination == NULL || destination[0] == '\0') {
 		fields[0] = '\0';
 		return;
 	}
 	if (endpoint->port == 0) {
-		snprintf(fields, CONNECTION_SETUP_DESTINATION_FIELDS_SIZE, ", dst: %s", destination);
+		snprintf(fields, capacity, ", dst: %s", destination);
 		return;
 	}
 	const net_addr *selected = &endpoint->address;
+	if (observation != NULL && observation->winner < endpoint->dial.count && observation->winner < ROUTE_CANDIDATE_LIMIT) {
+		selected = &endpoint->dial.items[observation->winner];
+	}
 	if (!connection_setup_address_valid(selected)) {
-		snprintf(fields, CONNECTION_SETUP_DESTINATION_FIELDS_SIZE, ", dst: %s, dst_port: %u", destination, endpoint->port);
+		snprintf(fields, capacity, ", dst: %s, dst_port: %u", destination, endpoint->port);
 		return;
 	}
 	net_addr configured = net_addr_parse(destination);
@@ -70,12 +75,12 @@ void connection_setup_destination_fields(const route_endpoint_snapshot *endpoint
 		&& (selected->family == AF_INET ? configured.addr.v4 == selected->addr.v4 : memcmp(configured.addr.v6, selected->addr.v6, sizeof(selected->addr.v6)) == 0);
 	const char *family = net_family_name(selected->family);
 	const char *candidates = connection_candidate_name(endpoint->candidates);
-	if (same_address) {
-		snprintf(fields, CONNECTION_SETUP_DESTINATION_FIELDS_SIZE, ", dst: %s, dst_port: %u, dst_family: %s, dst_candidates: %s", destination, endpoint->port, family, candidates);
-		return;
-	}
 	net_addrp ip = net_ntop(selected->family, &selected->addr);
-	snprintf(fields, CONNECTION_SETUP_DESTINATION_FIELDS_SIZE, ", dst: %s, dst_port: %u, dst_ip: %s, dst_family: %s, dst_candidates: %s", destination, endpoint->port, ip.text, family, candidates);
+	const char *label = same_address ? "" : ", dst_ip: ";
+	int size = snprintf(fields, capacity, ", dst: %s, dst_port: %u%s%s, dst_family: %s, dst_candidates: %s", destination, endpoint->port, label, same_address ? "" : ip.text, family, candidates);
+	if (observation != NULL && observation->result.count && size > 0 && (size_t)size < capacity) {
+		snprintf(fields + size, capacity - (size_t)size, ", attempts: %" PRIu32 ", connect_ms: %" PRIu64, observation->result.count, observation->dial_ms);
+	}
 }
 
 void connection_setup_log_access(const connection_setup_snapshot *snapshot, mksys_level level, const net_addrbundle *source, const char *format, ...) {

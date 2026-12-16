@@ -132,7 +132,7 @@ class RedactAcceptLogTests(unittest.TestCase):
     def test_masks_split_endpoints_and_keeps_ports_families_and_error_details(self):
         proxy = b"peer: 2001:db8::1, peer_port: 41234, peer_family: ipv6, proxy: accepted_trusted, "
         source = b"src: 192.0.2.14, src_port: 51024, src_family: ipv4, type: game"
-        target = b", dst: backend.example, dst_port: 64104, dst_ip: 2001:db8::20, dst_family: ipv6, dst_candidates: dual"
+        target = b", dst: backend.example, dst_port: 64104, dst_ip: 2001:db8::20, dst_family: ipv6, dst_candidates: dual, attempts: 4, connect_ms: 5000"
         accepted = INFO + proxy + source + b", vhost: play.example" + target + WORKER + ACCEPT
         details = b", status: disconnect, reason: error, errno: 1234, side: client, operation: send, read_eof: true, pending_bytes: 512\n"
         ending = WARN + proxy + source + WORKER + details

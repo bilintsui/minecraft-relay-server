@@ -46,6 +46,7 @@ void connection_observation_connect_end(connection_observation *observation, con
 	if (observation->result.attempts[0].outcome == CONNECTION_CONNECT_PENDING) {
 		observation->result.attempts[0].elapsed_us = observation_elapsed_us(&observation->phase_start);
 		observation->result.attempts[0].outcome = outcome;
+		observation->dial_ms = observation->result.attempts[0].elapsed_us / 1000U;
 	}
 }
 

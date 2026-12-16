@@ -10,6 +10,7 @@
 #define _MRS_CONNECTION_OBSERVATION_H_INCLUDED_
 
 /* section: headers (library) */
+#include <stddef.h>
 #include <stdint.h>
 #include <time.h>
 
@@ -53,6 +54,8 @@ typedef struct {
 typedef struct {
 	connection_result result;
 	struct timespec phase_start;
+	size_t winner;
+	uint64_t dial_ms;
 } connection_observation;
 
 /* section: functions (exported) */

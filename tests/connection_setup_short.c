@@ -139,24 +139,36 @@ static bool connection_setup_short_test_classification(void) {
 static bool connection_setup_short_test_destination_fields(void) {
 	connection_setup_snapshot snapshot = connection_setup_short_test_snapshot(CONNECTION_SETUP_ROUTE_READY, false, false);
 	char fields[CONNECTION_SETUP_DESTINATION_FIELDS_SIZE];
-	connection_setup_destination_fields(&snapshot.endpoint, fields);
+	connection_setup_destination_fields(&snapshot.endpoint, NULL, fields);
 	CHECK(strcmp(fields, ", dst: backend.example, dst_port: 25570, dst_ip: 192.0.2.20, dst_family: ipv4, dst_candidates: unknown") == 0, "SRV destination fields are incorrect");
 	snapshot.endpoint.address = net_addr_parse("2001:db8::20");
 	snapshot.endpoint.candidates = ROUTE_ENDPOINT_CANDIDATES_DUAL;
-	connection_setup_destination_fields(&snapshot.endpoint, fields);
+	connection_setup_destination_fields(&snapshot.endpoint, NULL, fields);
 	CHECK(strcmp(fields, ", dst: backend.example, dst_port: 25570, dst_ip: 2001:db8::20, dst_family: ipv6, dst_candidates: dual") == 0, "IPv6 destination fields are incorrect");
 	snapshot.endpoint.candidates = ROUTE_ENDPOINT_CANDIDATES_IPV6_ONLY;
 	snapshot.endpoint.target_name[0] = '\0';
 	snprintf(snapshot.endpoint.configured_address, sizeof(snapshot.endpoint.configured_address), "%s", "2001:0db8::20");
-	connection_setup_destination_fields(&snapshot.endpoint, fields);
+	connection_setup_destination_fields(&snapshot.endpoint, NULL, fields);
 	CHECK(strcmp(fields, ", dst: 2001:0db8::20, dst_port: 25570, dst_family: ipv6, dst_candidates: ipv6_only") == 0, "numeric destination IP was duplicated");
 	snapshot.endpoint.address = (net_addr){ 0 };
 	snapshot.endpoint.port = 0;
-	connection_setup_destination_fields(&snapshot.endpoint, fields);
+	connection_setup_destination_fields(&snapshot.endpoint, NULL, fields);
 	CHECK(strcmp(fields, ", dst: 2001:0db8::20") == 0, "unresolved destination included a dial address or port");
 	snapshot.endpoint.configured_address[0] = '\0';
-	connection_setup_destination_fields(&snapshot.endpoint, fields);
+	connection_setup_destination_fields(&snapshot.endpoint, NULL, fields);
 	CHECK(fields[0] == '\0', "unknown destination left an empty field in the log");
+	memset(snapshot.endpoint.target_name, 'a', sizeof(snapshot.endpoint.target_name) - 1);
+	snapshot.endpoint.port = 65535;
+	snapshot.endpoint.dial.count = 4;
+	snapshot.endpoint.dial.items[0] = net_addr_parse("192.0.2.1");
+	snapshot.endpoint.dial.items[3] = net_addr_parse("2001:db8:ffff:ffff:ffff:ffff:ffff:ffff");
+	snapshot.endpoint.candidates = ROUTE_ENDPOINT_CANDIDATES_DUAL;
+	connection_observation observation = { .result.count = 4, .winner = 3, .dial_ms = 5000 };
+	connection_setup_destination_fields(&snapshot.endpoint, &observation, fields);
+	CHECK(strstr(fields, ", dst_port: 65535, dst_ip: 2001:db8:ffff:ffff:ffff:ffff:ffff:ffff, dst_family: ipv6, dst_candidates: dual, attempts: 4, connect_ms: 5000"), "winner fields truncated");
+	observation.winner = 0;
+	connection_setup_destination_fields(&snapshot.endpoint, &observation, fields);
+	CHECK(strstr(fields, "dst_ip: 192.0.2.1, dst_family: ipv4, dst_candidates: dual, attempts: 4, connect_ms: 5000"), "failure must use the first address and family");
 	return true;
 }
 
