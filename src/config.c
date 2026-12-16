@@ -218,6 +218,12 @@ static cJSON *config_proxy_parse(cJSON *src, const conf_validation_log *log) {
 	cJSON *single = src->child;
 	while (single != NULL) {
 		cJSON *single_next = single->next;
+		const cJSON *racing = cJSON_GetObjectItemCaseSensitive(single, "happy_eyeballs");
+		if (racing != NULL && !cJSON_IsBool(racing)) {
+			MKSYS_LOG(log->filename, log->maxlevel, log->level, "Invalid configuration entry \"proxy[%d].happy_eyeballs\". Expected a boolean%s", index, log->suffix);
+			errno = CONF_ECFIELD;
+			return NULL;
+		}
 		if (config_proxy_version(cJSON_GetObjectItemCaseSensitive(single, "pheader_version")) == PROXY_PREFIX_OTHER) {
 			MKSYS_LOG(log->filename, log->maxlevel, log->level, "Invalid configuration entry \"proxy[%d].pheader_version\". Expected the number 1 or 2%s", index, log->suffix);
 			errno = CONF_ECFIELD;
@@ -646,6 +652,7 @@ void config_dumper(conf *src) {
 			printf("PHeader\t\tfalse\n");
 		}
 		printf("PHeaderVersion\t%u\n", (unsigned)config_proxy_version(cJSON_GetObjectItemCaseSensitive(single, "pheader_version")));
+		printf("HappyEyeballs\t%s\n", cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(single, "happy_eyeballs")) ? "false" : "true");
 		proxy_count++;
 	}
 }
