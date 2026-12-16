@@ -707,7 +707,9 @@ static bool listener_metrics_test_output(void) {
 		char expected_keys[LISTENER_METRICS_LINE_SIZE];
 		const char *keys = listener_metrics_schema_keys(line_index);
 		if (line_index == 22 || line_index == 23) {
-			snprintf(expected_keys, sizeof(expected_keys), "%s %s%s", keys, listener_metrics_session_keys, line_index == 22 ? " local_replies_sent" : "");
+			snprintf(expected_keys, sizeof(expected_keys), "%s %s%s dial_multiple dial_fallback_ok dial_budget_limited",
+				keys, listener_metrics_session_keys, line_index == 22 ? " local_replies_sent" : ""
+			);
 			keys = expected_keys;
 		} else if (line_index >= 46) {
 			snprintf(expected_keys, sizeof(expected_keys), "%s %s", keys, listener_metrics_connect_bucket_keys);

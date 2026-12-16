@@ -207,23 +207,59 @@ void listener_metrics_connection_remove(listener_metrics_state *metrics) {
 }
 
 bool listener_metrics_connection_result_record(listener_metrics_state *metrics, listener_metrics_request_mode mode, const connection_result *result) {
-	if (metrics == NULL || result == NULL || (unsigned int)mode >= LISTENER_METRICS_REQUEST_COUNT
-		|| result->connect >= CONNECTION_CONNECT_PENDING || result->relay >= CONNECTION_RELAY_ACTIVE || result->local_reply_sent > 1
-		|| (mode == LISTENER_METRICS_REQUEST_WORKER && (result->connect == CONNECTION_CONNECT_CANCELLED || result->relay == CONNECTION_RELAY_INTERRUPTED || result->local_reply_sent != 0))
-		|| (result->connect == CONNECTION_CONNECT_NONE ? result->family != 0 || result->connect_us != 0 : result->family != AF_INET && result->family != AF_INET6)
-		|| (result->relay != CONNECTION_RELAY_NONE && (result->connect != CONNECTION_CONNECT_OK || result->local_reply_sent))
+	if (metrics == NULL || result == NULL || (unsigned int)mode >= LISTENER_METRICS_REQUEST_COUNT || result->count > ROUTE_CANDIDATE_LIMIT
+		|| result->budget_limited > 1 || result->client_cancelled > 1 || result->relay >= CONNECTION_RELAY_ACTIVE || result->local_reply_sent > 1
+		|| (mode == LISTENER_METRICS_REQUEST_WORKER && (result->relay == CONNECTION_RELAY_INTERRUPTED || result->local_reply_sent != 0))
 		|| (result->relay == CONNECTION_RELAY_NONE && (result->relay_us != 0 || result->bytes.to_client != 0 || result->bytes.to_upstream != 0))) {
 		return false;
 	}
+	/* Validate the entire datagram before crediting even the first attempt. */
+	size_t winner = result->count;
+	bool cancelled = false;
+	for (size_t i = 0; i < ROUTE_CANDIDATE_LIMIT; i++) {
+		const connection_attempt *attempt = &result->attempts[i];
+		if (i >= result->count) {
+			if (attempt->outcome != CONNECTION_CONNECT_NONE || attempt->family != 0 || attempt->elapsed_us != 0) {
+				return false;
+			}
+			continue;
+		}
+		if ((attempt->family != AF_INET && attempt->family != AF_INET6) || attempt->outcome == CONNECTION_CONNECT_NONE || attempt->outcome >= CONNECTION_CONNECT_PENDING) {
+			return false;
+		}
+		if (attempt->outcome == CONNECTION_CONNECT_OK) {
+			if (winner != result->count || result->local_reply_sent) {
+				return false;
+			}
+			winner = i;
+		}
+		cancelled |= attempt->outcome == CONNECTION_CONNECT_CANCELLED;
+	}
+	if (result->client_cancelled && (mode != LISTENER_METRICS_REQUEST_WORKER || !result->count || winner != result->count)) {
+		return false;
+	}
+	if (winner == result->count && (result->relay != CONNECTION_RELAY_NONE || (cancelled && mode == LISTENER_METRICS_REQUEST_WORKER && !result->client_cancelled))) {
+		return false;
+	}
 	listener_metrics_session *session = &metrics->route[mode].session;
-	if (result->connect != CONNECTION_CONNECT_NONE) {
-		listener_metrics_connect *connect = &session->connect[result->family == AF_INET ? LISTENER_METRICS_SELECTED_FAMILY_IPV4 : LISTENER_METRICS_SELECTED_FAMILY_IPV6];
-		listener_metrics_increment(metrics, &connect->outcomes[result->connect]);
-		if (result->connect_us != UINT64_MAX) {
+	if (result->count > 1) {
+		listener_metrics_increment(metrics, &session->dial_multiple);
+	}
+	if (winner > 0 && winner < result->count) {
+		listener_metrics_increment(metrics, &session->dial_fallback_ok);
+	}
+	if (result->budget_limited) {
+		listener_metrics_increment(metrics, &session->dial_budget_limited);
+	}
+	for (size_t index = 0; index < result->count; index++) {
+		const connection_attempt *attempt = &result->attempts[index];
+		listener_metrics_connect *connect = &session->connect[attempt->family == AF_INET ? LISTENER_METRICS_SELECTED_FAMILY_IPV4 : LISTENER_METRICS_SELECTED_FAMILY_IPV6];
+		listener_metrics_increment(metrics, &connect->outcomes[attempt->outcome]);
+		if (attempt->elapsed_us != UINT64_MAX) {
 			listener_metrics_increment(metrics, &connect->samples);
-			(void)metrics_counter_add(&connect->sum_us, result->connect_us, &metrics->saturation_total);
+			(void)metrics_counter_add(&connect->sum_us, attempt->elapsed_us, &metrics->saturation_total);
 			for (size_t i = 0; i < LISTENER_METRICS_CONNECT_BOUNDS; i++) {
-				if (result->connect_us <= UINT64_C(1000) * listener_metrics_connect_bounds_ms[i]) {
+				if (attempt->elapsed_us <= UINT64_C(1000) * listener_metrics_connect_bounds_ms[i]) {
 					listener_metrics_increment(metrics, &connect->within[i]);
 				}
 			}
@@ -611,6 +647,10 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 				route->session.local_replies_sent
 			);
 		}
+		(void)listener_metrics_line_append(&builder,
+			" dial_multiple=%" PRIu64 " dial_fallback_ok=%" PRIu64 " dial_budget_limited=%" PRIu64,
+			route->session.dial_multiple, route->session.dial_fallback_ok, route->session.dial_budget_limited
+		);
 		listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 	}
 

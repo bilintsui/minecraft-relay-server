@@ -198,6 +198,16 @@ class MetricsReportTests(unittest.TestCase):
             saturated = self.run_tool(extend_row(BATCHES[2], *row, **outcomes, relay_samples=REPORT.MAX_U64))
             self.assertEqual(saturated["warnings"]["counter_saturated"], 1)
 
+    def test_multiple_address_results(self):
+        for mode in ("short", "worker"):
+            def batch(index, attempts, wins):
+                return extend_row(BATCHES[index], b" family=route ", b" request_mode=" + mode.encode() + b" ", connect_ipv6_cancelled=wins, dial_multiple=attempts, dial_fallback_ok=wins, dial_budget_limited=1)
+
+            fields = self.run_tool(batch(2, 0, 0) + batch(3, 3, 2))["instances"][0]["counter_deltas"]
+            self.assertEqual([fields["route/" + mode + "." + k] for k in REPORT.DIAL_FIELDS], [3, 2, 0])
+            self.assertEqual(self.run_tool(batch(2, 1, 2), expected=1)["counts"]["rejected_snapshots"], 1)
+            self.assertIsNone(self.run_tool(BATCHES[2] + batch(3, 2, 1))["aggregate_counter_deltas"]["route/" + mode + ".dial_multiple"])
+
     def test_connection_result_extensions(self):
         def append(batch, extension):
             return re.sub(rb"( family=route [^\n]* request_mode=short [^\n]*)", lambda m: m[0] + b" " + extension, batch)

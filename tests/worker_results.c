@@ -24,8 +24,8 @@ static int test_listener_only_results(int fds[2]) {
 	listener_metrics_state metrics = { 0 };
 	listener_worker_slot slot = { .id = 1 };
 	const connection_result listener_only[] = {
-		{ .family = AF_INET, .connect = CONNECTION_CONNECT_CANCELLED, .connect_us = 11 },
-		{ .family = AF_INET, .connect = CONNECTION_CONNECT_OK, .relay = CONNECTION_RELAY_INTERRUPTED, .relay_us = 13 }
+		{ .count = 1, .attempts = { { AF_INET, CONNECTION_CONNECT_CANCELLED, 11 } } },
+		{ .count = 1, .attempts = { { AF_INET, CONNECTION_CONNECT_OK, 0 } }, .relay = CONNECTION_RELAY_INTERRUPTED, .relay_us = 13 }
 	};
 	for (size_t i = 0; i < sizeof(listener_only) / sizeof(listener_only[0]); i++) {
 		listener_worker_result result = {
@@ -41,6 +41,48 @@ static int test_listener_only_results(int fds[2]) {
 	const listener_metrics_session *short_session = &metrics.route[LISTENER_METRICS_REQUEST_SHORT].session;
 	CHECK(worker->connect[0].samples == 0 && worker->relay_samples == 0 && metrics.worker_reports[LISTENER_WORKER_REPORT_RECEIVED] == 0);
 	CHECK(short_session->connect[0].outcomes[CONNECTION_CONNECT_CANCELLED] == 1 && short_session->relay[CONNECTION_RELAY_INTERRUPTED] == 1);
+	listener_worker_result aborted = { .observation = listener_only[0], .setup = CONNECTION_SETUP_LONG_REJECTED };
+	aborted.observation.client_cancelled = 1;
+	listener_worker_results_send(fds[1], slot.id, &aborted);
+	listener_worker_results_collect(fds[0], &slot, 1, &metrics);
+	CHECK(!slot.received);
+	aborted.setup = CONNECTION_SETUP_LONG_ABORTED;
+	listener_worker_results_send(fds[1], slot.id, &aborted);
+	listener_worker_results_collect(fds[0], &slot, 1, &metrics);
+	CHECK(slot.received && worker->connect[0].outcomes[CONNECTION_CONNECT_CANCELLED] == 1);
+	return 0;
+}
+
+static int test_racing_results(int fds[2]) {
+	listener_metrics_state metrics = { 0 };
+	listener_worker_slot slot = { .id = 1 };
+	listener_worker_result result = {
+		.observation = {
+			.count = 4, .budget_limited = 1, .relay = CONNECTION_RELAY_CLOSED,
+			.attempts = {
+				{ AF_INET6, CONNECTION_CONNECT_CANCELLED, 260000 },
+				{ AF_INET, CONNECTION_CONNECT_REFUSED, 1 },
+				{ AF_INET6, CONNECTION_CONNECT_CANCELLED, 10 },
+				{ AF_INET, CONNECTION_CONNECT_OK, 5 }
+			}
+		},
+		.setup = CONNECTION_SETUP_LONG_GAME
+	};
+	const listener_metrics_session *session = &metrics.route[LISTENER_METRICS_REQUEST_WORKER].session;
+	result.observation.count = 5;
+	listener_worker_results_send(fds[1], 1, &result);
+	result.observation.count = 4;
+	result.observation.attempts[2].outcome = CONNECTION_CONNECT_OK;
+	listener_worker_results_send(fds[1], 1, &result);
+	for (int i = 0; i < 2; i++) {
+		listener_worker_results_collect(fds[0], &slot, 1, &metrics);
+	}
+	CHECK(!slot.received && metrics.worker_reports[LISTENER_WORKER_REPORT_INVALID] == 2 && !session->connect[0].samples && !session->connect[1].samples);
+	result.observation.attempts[2].outcome = CONNECTION_CONNECT_CANCELLED;
+	listener_worker_results_send(fds[1], 1, &result);
+	listener_worker_results_collect(fds[0], &slot, 1, &metrics);
+	CHECK(slot.received && session->dial_multiple == 1 && session->dial_fallback_ok == 1 && session->dial_budget_limited == 1);
+	CHECK(session->connect[1].outcomes[CONNECTION_CONNECT_CANCELLED] == 2 && session->connect[0].samples == 2 && session->relay_samples == 1);
 	return 0;
 }
 
@@ -53,7 +95,7 @@ static int test_result_timestamps(int fds[2]) {
 	CHECK(!slot.received && metrics.worker_reports[LISTENER_WORKER_REPORT_INVALID] == 1);
 
 	result = (listener_worker_result){
-		.observation = { .family = AF_INET, .connect = CONNECTION_CONNECT_OK, .relay = CONNECTION_RELAY_CLOSED },
+		.observation = { .count = 1, .attempts = { { AF_INET, CONNECTION_CONNECT_OK, 0 } }, .relay = CONNECTION_RELAY_CLOSED },
 		.disconnected_at = (time_t)-2,
 		.setup = CONNECTION_SETUP_LONG_GAME
 	};
@@ -74,13 +116,13 @@ int main(void) {
 	int fds[2];
 	CHECK(socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds) == 0);
 	CHECK(test_listener_only_results(fds) == 0);
+	CHECK(test_racing_results(fds) == 0);
 	CHECK(test_result_timestamps(fds) == 0);
 	listener_metrics_state metrics = { 0 };
 	listener_worker_slot slots[] = { { .id = 1 }, { .id = 2 }, { .id = 3 }, { .id = 4 } };
 	listener_worker_result result = {
 		.observation = {
-			.family = AF_INET6, .connect = CONNECTION_CONNECT_OK, .relay = CONNECTION_RELAY_ERROR,
-			.connect_us = 71, .relay_us = 82, .bytes = { .to_client = 13, .to_upstream = 17 }
+			.count = 1, .attempts = { { AF_INET6, CONNECTION_CONNECT_OK, 71 } }, .relay = CONNECTION_RELAY_ERROR, .relay_us = 82, .bytes = { .to_client = 13, .to_upstream = 17 }
 		},
 		.disconnected_at = 1800000000,
 		.relay_error = { .number = ECONNRESET, .side = NET_RELAY_SIDE_UPSTREAM, .operation = NET_RELAY_OP_RECV },
@@ -115,7 +157,7 @@ int main(void) {
 	CHECK(!slots[1].received && metrics.worker_reports[LISTENER_WORKER_REPORT_INVALID] == 7);
 	CHECK(session->connect[1].within[0] == 1 && session->connect[1].within[3] == 1);
 	result = (listener_worker_result){
-		.observation = { .family = AF_INET, .connect = CONNECTION_CONNECT_REFUSED, .connect_us = UINT64_MAX },
+		.observation = { .count = 1, .attempts = { { AF_INET, CONNECTION_CONNECT_REFUSED, UINT64_MAX } } },
 		.setup = CONNECTION_SETUP_LONG_REJECTED
 	};
 	listener_worker_results_send(fds[1], 2, &result);
@@ -123,9 +165,9 @@ int main(void) {
 	CHECK(slots[1].received && session->connect[0].outcomes[CONNECTION_CONNECT_REFUSED] == 1 && session->connect[0].samples == 0);
 	CHECK(metrics.worker_reports[LISTENER_WORKER_REPORT_INVALID] == 7);
 	/* Inclusive family buckets use the observed microseconds, including failed attempts. */
-	result.observation.connect_us = 250000;
+	result.observation.attempts[0].elapsed_us = 250000;
 	CHECK(listener_metrics_connection_result_record(&metrics, LISTENER_METRICS_REQUEST_WORKER, &result.observation));
-	result.observation.connect_us++;
+	result.observation.attempts[0].elapsed_us++;
 	CHECK(listener_metrics_connection_result_record(&metrics, LISTENER_METRICS_REQUEST_WORKER, &result.observation));
 	CHECK(session->connect[0].within[1] == 0 && session->connect[0].within[2] == 1 && session->connect[0].within[3] == 2);
 	/* Fill the queue with real-sized reports without relying on a particular kernel queue capacity. */

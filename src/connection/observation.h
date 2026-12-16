@@ -15,6 +15,7 @@
 
 /* section: headers (project) */
 #include "../network.h"
+#include "../route/candidates.h"
 
 /* section: types */
 typedef enum {
@@ -36,10 +37,16 @@ typedef enum {
 } connection_relay_outcome;
 typedef struct {
 	uint32_t family;
-	uint32_t connect;
+	uint32_t outcome;
+	uint64_t elapsed_us;
+} connection_attempt;
+typedef struct {
+	connection_attempt attempts[ROUTE_CANDIDATE_LIMIT];
+	uint32_t count;
+	uint16_t budget_limited;
+	uint16_t client_cancelled;
 	uint32_t relay;
 	uint32_t local_reply_sent;
-	uint64_t connect_us;
 	uint64_t relay_us;
 	net_relay_bytes bytes;
 } connection_result;

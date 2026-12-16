@@ -88,11 +88,12 @@ CONNECT_OUTCOMES = ("ok", "refused", "timeout", "error", "cancelled")
 RELAY_OUTCOMES = ("relay_closed", "relay_idle", "relay_error", "relay_interrupted")
 SESSION_FIELDS = (tuple("connect_{}_{}".format(family, key) for family in ("ipv4", "ipv6") for key in CONNECT_OUTCOMES + ("samples", "sum_us"))
                   + RELAY_OUTCOMES + ("relay_samples", "relay_sum_us", "relay_to_client_bytes", "relay_to_upstream_bytes"))
+DIAL_FIELDS = ("dial_multiple", "dial_fallback_ok", "dial_budget_limited")
 OPTIONAL_FIELDS = {
     **{("histogram", "route_ms", mode): CONNECT_BUCKETS["ipv4"] + CONNECT_BUCKETS["ipv6"] for mode in ("short", "worker")},
     ("listener",): ("worker_reports_received_total", "worker_reports_missing_total", "worker_reports_invalid_total", "worker_reports_unfinished_total"),
-    ("route", "short"): SESSION_FIELDS + ("local_replies_sent",),
-    ("route", "worker"): SESSION_FIELDS,
+    ("route", "short"): SESSION_FIELDS + ("local_replies_sent",) + DIAL_FIELDS,
+    ("route", "worker"): SESSION_FIELDS + DIAL_FIELDS,
 }
 
 HISTOGRAM_FIELDS = {
@@ -421,6 +422,8 @@ class Report(Diagnostics):
         }
         for mode in ("short", "worker"):
             row = rows[("route", mode)]
+            if "dial_multiple" in row and "dial_fallback_ok" in row:
+                checks["dial_fallback_" + mode] = row["dial_fallback_ok"] <= row["dial_multiple"]
             settled = [v for k, v in row.items() if k.startswith("outcome_")]
             if max(settled + [row["requests_started"], row["pending_current"]]) < MAX_U64:
                 checks["route_settlement_" + mode] = row["requests_started"] == sum(settled) + row["pending_current"]

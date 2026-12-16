@@ -111,6 +111,9 @@ typedef struct {
 	uint64_t relay_sum_us;
 	net_relay_bytes bytes;
 	uint64_t local_replies_sent;
+	uint64_t dial_multiple;
+	uint64_t dial_fallback_ok;
+	uint64_t dial_budget_limited;
 } listener_metrics_session;
 typedef enum {
 	LISTENER_WORKER_REPORT_RECEIVED,
