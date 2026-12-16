@@ -120,7 +120,14 @@
        */
       "pheader": false,
       // Optional number, 1 or 2 (default 1). Selected per route and validated even when pheader is false.
-      "pheader_version": 1
+      "pheader_version": 1,
+      /*
+       * Optional boolean, default true. Omitted fields enable retries even in existing configurations.
+       * Try up to four IPs at the same target and port, alternating families when possible.
+       * Only the winner receives the PROXY header and Minecraft data. If the backend is sensitive
+       * to empty TCP connections, set false and reload with SIGUSR1 to try only the first IP.
+       */
+      "happy_eyeballs": true
     },
     {
       "vhost": [
@@ -130,7 +137,8 @@
       "address": "mc.example2.com",
       "rewrite": false,
       "pheader": false,
-      "pheader_version": 1
+      "pheader_version": 1,
+      "happy_eyeballs": true
     },
     {
       "vhost": "hypixel.example.com",
@@ -138,7 +146,8 @@
       "port": 25565,
       "rewrite": true,
       "pheader": false,
-      "pheader_version": 1
+      "pheader_version": 1,
+      "happy_eyeballs": true
     }
   ]
 }

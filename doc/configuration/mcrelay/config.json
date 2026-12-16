@@ -27,7 +27,8 @@
       "port": 25565,
       "rewrite": false,
       "pheader": false,
-      "pheader_version": 1
+      "pheader_version": 1,
+      "happy_eyeballs": true
     },
     {
       "vhost": [
@@ -37,7 +38,8 @@
       "address": "mc.example2.com",
       "rewrite": false,
       "pheader": false,
-      "pheader_version": 1
+      "pheader_version": 1,
+      "happy_eyeballs": true
     },
     {
       "vhost": "hypixel.example.com",
@@ -45,7 +47,8 @@
       "port": 25565,
       "rewrite": true,
       "pheader": false,
-      "pheader_version": 1
+      "pheader_version": 1,
+      "happy_eyeballs": true
     }
   ]
 }
