@@ -27,7 +27,7 @@ add_custom_target(version_header ALL
 	VERBATIM)
 set(RESOLVER_DNS_SOURCES src/resolver/dns.c src/resolver/dns_address.c src/resolver/dns_srv.c)
 add_executable(mcrelay${EXEC_SUFFIX}
-	src/basic.c src/config.c src/connection/observation.c src/connection/setup.c src/connection/setup_long.c src/connection/setup_short.c
+	src/basic.c src/config.c src/connection/dial.c src/connection/observation.c src/connection/setup.c src/connection/setup_long.c src/connection/setup_short.c
 	src/listener/admission.c src/listener/connection.c src/listener/connection_route.c src/listener/dispatch.c src/listener/events.c src/listener/generation.c
 	src/listener/metrics.c src/listener/metrics_runtime.c src/listener/reload.c src/listener/runtime.c src/listener/short.c src/listener/socket.c src/listener/worker_results.c src/listener/workers.c
 	src/log.c src/main.c src/metrics.c src/network.c src/process.c src/timeutil.c src/version_info.c
@@ -192,6 +192,12 @@ if(BUILD_TESTING)
 	target_include_directories(protocol_proxy_test PRIVATE src)
 	target_compile_definitions(protocol_proxy_test PRIVATE _GNU_SOURCE)
 	add_test(NAME protocol_proxy COMMAND protocol_proxy_test)
+	set(CONNECTION_DIAL_TEST_SOURCES tests/connection_dial.c src/connection/dial.c src/connection/observation.c src/timeutil.c)
+	add_executable(connection_dial_test ${CONNECTION_DIAL_TEST_SOURCES})
+	target_include_directories(connection_dial_test PRIVATE src)
+	target_compile_definitions(connection_dial_test PRIVATE _GNU_SOURCE)
+	set_target_properties(connection_dial_test PROPERTIES LINK_FLAGS "-Wl,--wrap=clock_gettime")
+	add_test(NAME connection_dial COMMAND connection_dial_test)
 	add_executable(connection_setup_short_test
 		tests/connection_setup_short.c src/basic.c src/connection/setup.c src/connection/setup_short.c src/log.c
 		src/network.c src/protocol/common.c src/protocol/handshake.c src/protocol/handshake_legacy.c src/protocol/proxy.c)
@@ -393,6 +399,14 @@ if(BUILD_TESTING)
 		target_link_libraries(protocol_proxy_ubsan_test -fsanitize=undefined -fno-sanitize-recover=all)
 		add_test(NAME protocol_proxy_ubsan COMMAND protocol_proxy_ubsan_test)
 		set_tests_properties(protocol_proxy_ubsan PROPERTIES ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
+		add_executable(connection_dial_ubsan_test ${CONNECTION_DIAL_TEST_SOURCES})
+		target_include_directories(connection_dial_ubsan_test PRIVATE src)
+		target_compile_definitions(connection_dial_ubsan_test PRIVATE _GNU_SOURCE)
+		target_compile_options(connection_dial_ubsan_test PRIVATE -fsanitize=undefined -fno-sanitize-recover=all)
+		target_link_libraries(connection_dial_ubsan_test -fsanitize=undefined)
+		set_target_properties(connection_dial_ubsan_test PROPERTIES LINK_FLAGS "-Wl,--wrap=clock_gettime")
+		add_test(NAME connection_dial_ubsan COMMAND connection_dial_ubsan_test)
+		set_tests_properties(connection_dial_ubsan PROPERTIES ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 		add_executable(connection_setup_short_ubsan_test
 			tests/connection_setup_short.c src/basic.c src/connection/setup.c src/connection/setup_short.c src/log.c
 			src/network.c src/protocol/common.c src/protocol/handshake.c src/protocol/handshake_legacy.c src/protocol/proxy.c)
