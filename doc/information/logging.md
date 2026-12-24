@@ -145,7 +145,9 @@ From a source checkout, use `tools/redact-accept-log.py` to convert a saved plai
 python3 tools/redact-accept-log.py access.log.gz > access.redacted.log
 ```
 
-The script masks `src`, `peer`, `dst`, `dst_ip`, `vhost` and `username` where present on `accept`, `reject_seedoverflow` and `reject_rewritefailed` records. It masks the `src` and `peer` addresses on `disconnect`, `worker_exit` and `abort_short`, including aborts logged before a short connection reaches the backend. On `reject_dstnoconnect` it masks the attempted IP in `dst_ip` or the numeric `dst`. Each record can be redacted on its own, so a missing or rotated `accept` does not affect its ending. The script accepts both separate and combined address and port fields. It preserves ports, address families, `dst_candidates`, `attempts`, `connect_ms`, timestamps, log levels, request types, PROXY results, worker identities and ending details.
+The default `--scope accepted` masks `src`, `peer`, `dst`, `dst_ip`, `vhost` and `username` where present on `accept`, `reject_seedoverflow` and `reject_rewritefailed` records. It masks the `src` and `peer` addresses on `disconnect`, `worker_exit` and `abort_short`, including aborts logged before a short connection reaches the backend. On `reject_dstnoconnect` it masks the attempted IP in `dst_ip` or the numeric `dst`. Each record can be redacted on its own, so a missing or rotated `accept` does not affect its ending. Use `--scope all` to cover the same six fields on every access record, including pre-connection rejections and PROXY errors.
+
+The script accepts both separate and combined address and port fields. It preserves ports, address families, `dst_candidates`, `attempts`, `connect_ms`, timestamps, log levels, request types, PROXY results, worker identities and ending details.
 
 The script also collects the IP addresses in `src` on valid `accept` records and masks those IP literals throughout the input, including in records that precede an `accept`. Equivalent IPv6 spellings and IPv4-mapped IPv6 addresses match the same address. This pass preserves endpoint ports and leaves unrelated addresses and fields intact. Supply the relevant rotations as one input stream to match across files.
 
@@ -155,7 +157,58 @@ For a mix of compressed and plain rotations, use `gzip -cdf` to produce one plai
 gzip -cdf -- access.log.2.gz access.log.1 access.log | python3 tools/redact-accept-log.py - > access.redacted.log
 ```
 
-When an access line contains a status selected for redaction, the script checks the record structure and log level first. It reads and checks the input into a temporary file before writing the resulting log to stdout. Other records may still contain original addresses or names that fall outside the redaction rules.
+### Keep selected fields
+Combine the options below to retain the fields needed for a particular investigation. For example, to compare backend names across sessions while hiding numeric destinations and client information, use `python3 tools/redact-accept-log.py --scope all --keep-backend-names access.log`.
+
+| Option | Values retained |
+| --- | --- |
+| `--keep-client-ips` | Client addresses in `src`. Also disables automatic matching of accepted clients elsewhere. |
+| `--keep-peer-ips` | Proxy addresses in `peer`. |
+| `--keep-vhosts` | Requested virtual hosts in `vhost`. |
+| `--keep-backend-names` | Names in `dst`, including selected SRV targets. |
+| `--keep-backend-ips` | Numeric `dst` and resolved `dst_ip` addresses. |
+| `--keep-backends` | Both backend names and backend IPs. |
+| `--keep-usernames` | Player names in `username`. |
+
+By default, an accepted client IP is masked even in a field selected for retention. Use `--no-global-client-mask` to disable this cross-record rule while continuing to mask the selected `src` fields.
+
+### Numbered aliases
+The default `--mask fixed` replaces masked values with `[REDACTED]`. Use `--mask indexed` to correlate records by client, peer, virtual host, backend name, backend IP or player name. Each category has its own sequence, for example `[CLIENT-1]`, `[PEER-1]`, `[VHOST-1]`, `[BACKEND-1]`, `[IP-1]` and `[USER-1]`. Equivalent IP spellings share a number. Global client matches use the client alias wherever they appear.
+
+The mapping exists only in memory for one invocation. Supply all relevant rotations together. The script reserves existing aliases anywhere in the input, including diagnostics and rejected connections, before assigning new numbers. It cannot tell whether identical aliases from separate runs represent the same entity. Numbered output reveals repeated activity and relationships between records. Use fixed masks when sharing those relationships would be inappropriate.
+
+### Force specific values to be hidden
+Explicit rules always use `[REDACTED]`, even with numbered aliases, retained fields or global client matching disabled. Each option can be repeated.
+
+| Option | Matches |
+| --- | --- |
+| `--redact-ip IP_OR_CIDR` | An individual IP or network anywhere in the log, including startup messages and diagnostics. |
+| `--redact-network CIDR` | The same network rule with a required prefix length. |
+| `--redact-file PATH` | One address or CIDR per line. Blank lines and text after `#` are ignored. |
+| `--redact-domain NAME` | A complete `vhost` or backend name in `dst`. A final dot is ignored. Subdomains require separate rules. |
+| `--redact-username NAME` | A complete `username` on an access record. |
+
+Name rules ignore ASCII case and apply to rejected requests as well as accepted ones. They only match the named fields. Supply the original name or copy its escaped spelling from the log. For example, both `--redact-username 'Änne'` and `--redact-username '\xc3\x84nne'` match the logged UTF-8 name `\xc3\x84nne`.
+
+CIDRs must specify the network address with host bits clear. IPv4 rules and IPv4-mapped prefixes of length 96 or longer match both plain IPv4 and its mapped IPv6 form. A broader IPv6 network also matches any mapped IPv6 literals it contains. For example, `::/0` masks `::ffff:192.0.2.14` and leaves the plain IPv4 literal `192.0.2.14` untouched unless another rule applies.
+
+For example, a local `private-ips.txt` might contain these entries.
+
+```text
+192.0.2.14
+198.51.100.0/24  # Private backend pool
+2001:db8:1::/48
+```
+
+```sh
+python3 tools/redact-accept-log.py --scope all --mask indexed \
+    --keep-backends --keep-usernames --redact-file private-ips.txt \
+    --redact-domain private.example --redact-username Alex access.log.gz > access.redacted.log
+```
+
+The script validates rules and selected records before writing to stdout. It stages the decompressed input in a private temporary file. Allow space for the original log and use a separate output path. Invalid rules, unresolved ambiguity in fields requiring redaction or a damaged gzip input stop processing before output. Check the result before sharing. Other records may still contain original addresses or names outside these rules.
+
+Client text can resemble a status field. If every interpretation of a rejected login falls outside the default scope, the script still applies global IP rules. When `--scope all` or an explicit name rule requires those fields, a unique worker PID boundary can identify the rejection in logs with separate address and port fields. The script rejects conflicting interpretations involving an accepted connection, a post-connect failure or a failed dial with a recorded IP.
 
 ## Runtime records
 Startup and runtime diagnostics share the configured file with access records. `Starting mcrelay <full-version> on PID <pid>...` identifies the running build. `Binding on <IP> port <PORT>` and `Bind Successful.` track socket binding. Reload diagnostics also separate the listening address from its port, for example `Listening endpoint changed to ::1 port 25565.` The listener logs an INFO record when initial route warm-up completes and it begins accepting clients. When the warm-up deadline expires first, it accepts clients with a WARN and continues prewarming. A pause caused by local resolver capacity or memory pressure is WARN, and resumption is INFO.

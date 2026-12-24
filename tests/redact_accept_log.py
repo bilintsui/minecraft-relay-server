@@ -21,11 +21,98 @@ WORKER = b", worker_pid: 18432, session: 2a9b84f4-7a50-46e9-bf59-25000a52651a/37
 
 
 class RedactAcceptLogTests(unittest.TestCase):
-    def run_tool(self, data=None, source="-", expected=0):
-        result = subprocess.run([sys.executable, str(TOOL), str(source)], input=data, capture_output=True, timeout=5)
+    def run_tool(self, data=None, source="-", expected=0, options=()):
+        result = subprocess.run([sys.executable, str(TOOL), *options, str(source)], input=data, capture_output=True, timeout=5)
         self.assertEqual(result.returncode, expected, result.stderr)
         self.assertEqual(bool(result.stderr), bool(expected), result.stderr)
         return result
+
+    def test_independent_keep_options(self):
+        peer = b"peer: 2001:db8::1, peer_port: 41234, peer_family: ipv6, proxy: accepted_trusted, "
+        route = b"src: 192.0.2.14, src_port: 51024, src_family: ipv4, type: transfer, vhost: play.example"
+        target = b", dst: backend.example, dst_port: 64104, dst_ip: 2001:db8::20, dst_family: ipv6, dst_candidates: dual, attempts: 1, connect_ms: 31"
+        raw = INFO + peer + route + target + WORKER + ACCEPT
+        fields = {
+            "--keep-client-ips": b"192.0.2.14",
+            "--keep-peer-ips": b"2001:db8::1",
+            "--keep-vhosts": b"play.example",
+            "--keep-backend-names": b"backend.example",
+            "--keep-backend-ips": b"2001:db8::20",
+            "--keep-usernames": b"Player",
+        }
+        for option in fields:
+            with self.subTest(option=option):
+                expected = raw
+                for other, value in fields.items():
+                    if other != option:
+                        expected = expected.replace(value, b"[REDACTED]")
+                self.assertEqual(self.run_tool(raw, options=(option,)).stdout, expected)
+        self.assertEqual(self.run_tool(raw, options=tuple(fields)).stdout, raw)
+
+    def test_keep_backend_names_and_ips_across_formats(self):
+        source = b"src: 192.0.2.14, src_port: 51024, src_family: ipv4, type: motd, vhost: play.example"
+        hostname = b", dst: upstream.example, dst_port: 64104, dst_ip: 2001:db8::20, dst_family: ipv6"
+        numeric = b", dst: 2001:db8::20, dst_port: 25565, dst_family: ipv6"
+        raw = INFO + source + hostname + b", status: accept\n" + INFO + source + numeric + b", status: accept\n"
+        for value in (b"upstream.example", b"198.51.100.8", b"[2001:db8::20]", b"2001:db8::20"):
+            raw += INFO + ROUTE.replace(b"upstream.example", value) + ACCEPT
+        kept = raw.replace(b"192.0.2.14", b"[REDACTED]").replace(b"play.example", b"[REDACTED]").replace(b"Player", b"[REDACTED]")
+        names = kept.replace(b"198.51.100.8", b"[REDACTED]").replace(b"[2001:db8::20]", b"[REDACTED]").replace(b"2001:db8::20", b"[REDACTED]")
+        self.assertEqual(self.run_tool(raw, options=("--keep-backend-names",)).stdout, names)
+        self.assertEqual(self.run_tool(raw, options=("--keep-backend-ips",)).stdout, kept.replace(b"upstream.example", b"[REDACTED]"))
+        self.assertEqual(self.run_tool(raw, options=("--keep-backends",)).stdout, kept)
+
+    def test_keep_options_cover_unpaired_endings_and_setup_failures(self):
+        peer = b"peer: [2001:db8::1]:41234, proxy: accepted_trusted, "
+        source = WARN + peer + b"src: 192.0.2.14:51024"
+        raw = source + b", status: abort_short\n" + source + WORKER + b", status: worker_exit, signal: SIGKILL\n"
+        raw += source + b", type: game" + WORKER + b", status: disconnect, reason: error\n"
+        raw += WARN + peer + ROUTE + WORKER + b", status: reject_seedoverflow, username: Player\n"
+        raw += source + b", type: game, dst: upstream.example:25565" + WORKER + b", status: reject_rewritefailed, username: Player\n"
+        options = ("--keep-peer-ips", "--keep-usernames", "--keep-backend-names")
+        expected = raw.replace(b"192.0.2.14", b"[REDACTED]").replace(b"play.example", b"[REDACTED]")
+        self.assertEqual(self.run_tool(raw, options=options).stdout, expected)
+
+    def test_global_client_mask_takes_precedence_over_retained_fields(self):
+        peer = b"peer: [::ffff:c000:20e]:41234, proxy: accepted_trusted, "
+        before = INFO + peer + ROUTE.replace(b"192.0.2.14", b"192.0.2.30").replace(b"upstream.example", b"192.0.2.14") + ACCEPT
+        raw = before + INFO + ROUTE + ACCEPT
+        options = ("--keep-peer-ips", "--keep-backends", "--keep-usernames", "--keep-vhosts")
+        local = raw.replace(b"src: 192.0.2.30", b"src: [REDACTED]").replace(b"src: 192.0.2.14", b"src: [REDACTED]")
+        expected = local.replace(b"[::ffff:c000:20e]", b"[REDACTED]").replace(b"192.0.2.14", b"[REDACTED]")
+        self.assertEqual(self.run_tool(raw, options=options).stdout, expected)
+        self.assertEqual(self.run_tool(raw, options=(*options, "--no-global-client-mask")).stdout, local)
+        self.assertEqual(self.run_tool(raw, options=(*options, "--keep-client-ips")).stdout, raw)
+
+    def test_scope_all_includes_rejections_and_aborts(self):
+        src = WARN + b"src: 192.0.2.14:51024"
+        proxy = WARN + b"peer: 198.51.100.8:41234, status: reject_proxy_exception, exception: untrusted_source\n"
+        raw = proxy + src + b", status: abort_init\n" + src + b", status: reject_invalid_protocol, received: unknown, expected: minecraft\n"
+        raw += src + b", type: motd, vhost: play.example, status: reject_vhostinvalid\n"
+        raw += WARN + ROUTE + WORKER + b", status: reject_dstnoresolve, username: Player\n"
+        raw += WARN + ROUTE + WORKER + b", status: reject_dstnoconnect, username: Player\n"
+        self.assertEqual(self.run_tool(raw, options=("--scope", "accepted")).stdout, raw)
+        expected = raw.replace(b"192.0.2.14", b"[REDACTED]").replace(b"198.51.100.8", b"[REDACTED]").replace(b"play.example", b"[REDACTED]")
+        self.assertEqual(self.run_tool(raw, options=("--scope", "all", "--keep-backends", "--keep-usernames")).stdout, expected)
+        expected = expected.replace(b"upstream.example", b"[REDACTED]").replace(b"Player", b"[REDACTED]")
+        self.assertEqual(self.run_tool(raw, options=("--scope", "all")).stdout, expected)
+
+    def test_keep_backends_includes_failed_dials(self):
+        setup = WARN + b"src: 192.0.2.30, src_port: 51024, src_family: ipv4, type: motd, vhost: play.example"
+        raw = setup + b", dst: upstream.example, dst_port: 64104, dst_ip: 2001:db8::20, dst_family: ipv6, status: reject_dstnoconnect\n"
+        raw += WARN + ROUTE.replace(b"upstream.example", b"198.51.100.8") + b", status: reject_dstnoconnect, username: Player\n"
+        self.assertEqual(self.run_tool(raw, options=("--keep-backends",)).stdout, raw)
+        expected = raw.replace(b"198.51.100.8", b"[REDACTED]").replace(b"2001:db8::20", b"[REDACTED]")
+        self.assertEqual(self.run_tool(raw, options=("--keep-backend-names",)).stdout, expected)
+
+    def test_keep_flags_require_exact_names_and_valid_records(self):
+        good = INFO + ROUTE + WORKER + ACCEPT
+        self.assertEqual(self.run_tool(good, options=("--keep-user",), expected=2).stdout, b"")
+        options = ("--keep-usernames", "--keep-vhosts", "--keep-backends")
+        ambiguous = good.rstrip(b"\n") + b", dst: extra.example:25566" + WORKER + ACCEPT
+        for bad in (ambiguous, WARN + ROUTE + ACCEPT):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.run_tool(good + bad, options=options, expected=1).stdout, b"")
 
     def test_legacy_login_and_server_list_records(self):
         login = INFO + ROUTE + b", status: accept, username: \n"
@@ -211,6 +298,44 @@ class RedactAcceptLogTests(unittest.TestCase):
                 rejection = WARN + vhost + worker + b", status: reject_vhostinvalid, username: Player" + status_text
                 self.assertEqual(self.run_tool(rejection).stdout, rejection)
 
+    def test_unselected_rejection_boundaries_still_apply_global_masks(self):
+        text = b", type: game, vhost: x, status: abort_short, status: reject_vhostinvalid, username: y"
+        legacy = WARN + b"src: 192.0.2.14:51024" + text + b", status: reject_vhostinvalid, username: Player\n"
+        split = WARN + b"src: 192.0.2.15, src_port: 51024, src_family: ipv4" + text + WORKER + b", status: reject_vhostinvalid, username: Player\n"
+        self.assertEqual(self.run_tool(legacy + split).stdout, legacy + split)
+        expected = legacy.replace(b"192.0.2.14", b"[REDACTED]") + split.replace(b"192.0.2.15", b"[REDACTED]")
+        result = self.run_tool(legacy + split + INFO + ROUTE + ACCEPT, options=("--redact-ip", "192.0.2.15"))
+        self.assertEqual(result.stdout, expected + INFO + REDACTED_ROUTE + REDACTED_ACCEPT)
+
+    def test_split_worker_disambiguates_rejection_fields(self):
+        source = WARN + b"src: 192.0.2.30, src_port: 51024, src_family: ipv4, type: transfer, vhost: "
+        host = b"x, status: abort_short, status: reject_vhostinvalid, username: y"
+        ending = b", status: reject_vhostinvalid, username: Player\n"
+        for worker in (b", worker_pid: 18432", WORKER):
+            with self.subTest(worker=worker):
+                raw = source + host + worker + ending
+                expected = source.replace(b"192.0.2.30", b"[REDACTED]") + b"[REDACTED]" + worker + ending.replace(b"Player", b"[REDACTED]")
+                self.assertEqual(self.run_tool(raw, options=("--scope", "all")).stdout, expected)
+                self.assertEqual(self.run_tool(raw, options=("--redact-username", "Player")).stdout, raw.replace(b"Player", b"[REDACTED]"))
+        two_workers = source + host.replace(b", status: reject", WORKER + b", status: reject") + WORKER + ending
+        self.assertEqual(self.run_tool(two_workers).stdout, two_workers)
+        self.assertEqual(self.run_tool(two_workers, options=("--scope", "all"), expected=1).stdout, b"")
+
+    def test_ambiguous_rejections_require_safe_interpretations(self):
+        start = WARN + b"src: 192.0.2.30:51024, type: game, vhost: x, status: abort_short"
+        boundary = b", status: reject_vhostinvalid, username: Player"
+        ambiguous = start + boundary + boundary
+        for options in (("--scope", "all"), ("--redact-domain", "x"), ("--redact-username", "Player")):
+            with self.subTest(options=options):
+                self.assertEqual(self.run_tool(ambiguous + b"\n", options=options, expected=1).stdout, b"")
+        split = ambiguous.replace(b"192.0.2.30:51024", b"192.0.2.30, src_port: 51024, src_family: ipv4")
+        for line in (ambiguous + b", dst: 198.51.100.2:25565, status: reject_dstnoconnect, username: Player\n",
+                     split + b", dst: upstream.example, dst_port: 25565, dst_family: ipv4" + WORKER + b", status: reject_seedoverflow, username: Player\n"):
+            with self.subTest(line=line):
+                result = self.run_tool(INFO + ROUTE + ACCEPT + line, expected=1)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"line 2: ambiguous access record", result.stderr)
+
     def test_refuses_ambiguous_accept_without_writing_the_record(self):
         for port, worker in ((b"25565", WORKER.replace(b"/37", b"/38")), (b"25566", WORKER)):
             with self.subTest(port=port, worker=worker):
@@ -320,6 +445,151 @@ class RedactAcceptLogTests(unittest.TestCase):
             output, diagnostics = process.communicate(compressed[1:], timeout=5)
         self.assertEqual(process.returncode, 0, diagnostics)
         self.assertEqual(output, INFO + REDACTED_ROUTE + REDACTED_ACCEPT)
+
+    def test_forced_ips_and_networks_without_accept(self):
+        raw = (INFO + b"Binding on 2001:DB8:1::1 port 25565\n"
+               + WARN + b"src: 192.0.2.14:45000, status: abort_init\n"
+               + INFO + b"address:192.0.2.140 [::ffff:c000:20e]:45000 2001:db8:2::1 2001:db8::192.0.2.14\n"
+               + INFO + b"198.51.100.0 198.51.100.3 198.51.100.4 203.0.113.7\n")
+        expected = (INFO + b"Binding on [REDACTED] port 25565\n"
+                    + WARN + b"src: [REDACTED]:45000, status: abort_init\n"
+                    + INFO + b"address:192.0.2.140 [REDACTED]:45000 2001:db8:2::1 2001:db8::192.0.2.14\n"
+                    + INFO + b"[REDACTED] [REDACTED] 198.51.100.4 [REDACTED]\n")
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / "first"
+            second = Path(directory) / "second"
+            first.write_bytes(b"# Local addresses\r\n\r\n198.51.100.0/30  # LAN\r\n")
+            second.write_bytes(b"::ffff:203.0.113.7\n")
+            options = ("--redact-ip", "192.0.2.14", "--redact-file", first, "--redact-ip", "2001:db8:1::/64", "--redact-file", second)
+            self.assertEqual(self.run_tool(raw, options=options).stdout, expected)
+
+    def test_forced_rule_overrides_indexing_and_keep_options(self):
+        raw = (INFO + b"peer: 192.0.2.1:41234, proxy: accepted_trusted, src: 192.0.2.2:51024, type: game, "
+               b"vhost: 192.0.2.3, dst: 192.0.2.4:25565, status: accept, username: 192.0.2.5\n")
+        expected = INFO + b"peer: [REDACTED]:41234, proxy: accepted_trusted, " + REDACTED_ROUTE + REDACTED_ACCEPT
+        options = ("--redact-ip", "192.0.2.0/24", "--mask", "indexed")
+        keep = ("--keep-client-ips", "--keep-peer-ips", "--keep-backends", "--keep-vhosts", "--keep-usernames", "--no-global-client-mask")
+        for extra in ((), keep):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.run_tool(raw, options=options + extra).stdout, expected)
+
+    def test_invalid_rules_never_disclose_input_or_rule_contents(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rules"
+            path.write_bytes(b"192.0.2.0/24\n192.0.2.14/99\n")
+            for options in (("--redact-ip", "192.0.2.14/24"), ("--redact-ip", "192.0.2.14:443"), ("--redact-file", path), ("--redact-file", path.with_name("missing"))):
+                with self.subTest(options=options):
+                    result = self.run_tool(INFO + ROUTE + ACCEPT, options=options, expected=1)
+                    self.assertEqual(result.stdout, b"")
+                    self.assertNotIn(b"192.0.2.14", result.stderr)
+
+    def test_forced_name_rules_match_whole_fields_even_on_rejections(self):
+        rejected = WARN + ROUTE + WORKER + b", status: reject_dstnoresolve, username: Player\n"
+        accept = INFO + ROUTE + WORKER + ACCEPT
+        other = accept.replace(b"play.example", b"other.play.example").replace(b"upstream.example", b"upstream.example.org").replace(b"Player", b"Player2")
+        diagnostic = INFO + b"Player play.example upstream.example\n"
+        raw = rejected + accept + other + diagnostic
+        expected = (rejected + accept).replace(b"play.example", b"[REDACTED]").replace(b"upstream.example", b"[REDACTED]").replace(b"Player", b"[REDACTED]")
+        options = ("--keep-client-ips", "--keep-vhosts", "--keep-backends", "--keep-usernames", "--mask", "indexed",
+                   "--redact-domain", "PLAY.EXAMPLE.", "--redact-domain", "upstream.example", "--redact-username", "player")
+        self.assertEqual(self.run_tool(raw, options=options).stdout, expected + other + diagnostic)
+
+    def test_forced_names_match_daemon_escapes_and_copied_fields(self):
+        route = ROUTE.replace(b"play.example", br"\xc3\xa4.example").replace(b"upstream.example", br"edge\\1.example")
+        raw = INFO + route + WORKER + ACCEPT.replace(b"Player", br"\xc3\x84nne")
+        keep = ("--keep-usernames", "--keep-vhosts", "--keep-backend-names")
+        for user, host, backend in (("Änne", "ä.EXAMPLE.", r"edge\1.example"), (r"\xc3\x84nne", r"\xc3\xa4.example", r"edge\\1.example")):
+            with self.subTest(user=user):
+                options = keep + ("--redact-username", user, "--redact-domain", host, "--redact-domain", backend)
+                self.assertEqual(self.run_tool(raw, options=options).stdout, INFO + REDACTED_ROUTE + WORKER + REDACTED_ACCEPT)
+
+    def test_forced_usernames_match_control_bytes_and_raw_input(self):
+        for name, logged in (("Änne", "Änne".encode()), (r"Bob\1", br"Bob\\1"), (b"x\t\r\n\x1f\x7f\xff", br"x\t\r\n\x1f\x7f\xff")):
+            with self.subTest(name=name):
+                accept = INFO + ROUTE + WORKER + ACCEPT.replace(b"Player", logged)
+                result = self.run_tool(accept, options=("--keep-usernames", "--redact-username", name))
+                self.assertEqual(result.stdout, INFO + REDACTED_ROUTE + WORKER + REDACTED_ACCEPT)
+
+    def test_explicit_network_accepts_mapped_cidr_and_preserves_boundaries(self):
+        raw = INFO + b"192.0.2.0 [::ffff:192.0.2.255]:80 192.0.3.0 2001:db8::1 2001:db8::2\n"
+        options = ("--redact-network", "::ffff:192.0.2.0/120", "--redact-network", "2001:db8::/127")
+        self.assertEqual(self.run_tool(raw, options=options).stdout, INFO + b"[REDACTED] [REDACTED]:80 192.0.3.0 [REDACTED] 2001:db8::2\n")
+        for option, value in (("--redact-network", "192.0.2.1"), ("--redact-username", ""), ("--redact-domain", ".")):
+            self.assertEqual(self.run_tool(raw, options=(option, value), expected=1).stdout, b"")
+
+    def test_covering_ipv6_networks_mask_mapped_literals_but_not_plain_ipv4(self):
+        raw = WARN + b"src: [::ffff:192.0.2.14]:51111, status: abort_init\n"
+        raw += INFO + b"Addresses 192.0.2.14 127.0.0.1 ::FFFF:c000:20e 2001:db8::1\n"
+        mapped = raw.replace(b"[::ffff:192.0.2.14]", b"[REDACTED]").replace(b"::FFFF:c000:20e", b"[REDACTED]")
+        for cidr, expected in (("::/0", mapped.replace(b"2001:db8::1", b"[REDACTED]")), ("::/64", mapped), ("::/80", mapped),
+                               ("::fffe:0:0/95", mapped), ("::/95", raw), ("::ffff:0:0/96", mapped.replace(b"192.0.2.14", b"[REDACTED]").replace(b"127.0.0.1", b"[REDACTED]"))):
+            with self.subTest(cidr=cidr):
+                self.assertEqual(self.run_tool(raw, options=("--redact-network", cidr)).stdout, expected)
+
+    def test_covering_ipv6_rule_precedes_indexed_aliases_and_keep_flags(self):
+        raw = INFO + b"src: ::ffff:c000:20e, src_port: 51024, src_family: ipv6, type: game, vhost: play.example, "
+        raw += b"dst: upstream.example, dst_port: 25565, dst_ip: ::ffff:192.0.2.14, dst_family: ipv6" + WORKER + ACCEPT
+        expected = raw.replace(b"::ffff:c000:20e", b"[REDACTED]").replace(b"::ffff:192.0.2.14", b"[REDACTED]")
+        options = ("--mask", "indexed", "--keep-backends", "--keep-usernames", "--keep-vhosts", "--redact-ip", "::/80")
+        for extra in ((), ("--keep-client-ips",)):
+            with self.subTest(extra=extra):
+                self.assertEqual(self.run_tool(raw, options=options + extra).stdout, expected)
+
+    def test_forced_ip_distinguishes_legacy_port_from_ipv6_in_diagnostics(self):
+        diagnostic = INFO + b"probe, dst: 2001:db8::20, next, dst: 2001:db8::20:443, end\n"
+        old = WARN + ROUTE.replace(b"upstream.example:25565", b"2001:db8::20:443") + b", status: reject_dstnoresolve, username: Player\n"
+        expected = diagnostic.replace(b"2001:db8::20,", b"[REDACTED],") + old.replace(b"2001:db8::20:", b"[REDACTED]:")
+        self.assertEqual(self.run_tool(diagnostic + old, options=("--redact-ip", "2001:db8::20")).stdout, expected)
+
+    def test_global_rules_never_publish_a_truncated_gzip(self):
+        truncated = gzip.compress(INFO + ROUTE + ACCEPT)[:-3]
+        self.assertEqual(self.run_tool(truncated, options=("--scope", "all", "--mask", "indexed", "--redact-ip", "192.0.2.14"), expected=1).stdout, b"")
+
+    def test_indexed_masks_reserve_existing_numbers(self):
+        old = INFO + REDACTED_ROUTE.replace(b"[REDACTED]:51024", b"[CLIENT-1]:51024") + ACCEPT.replace(b"Player", b"[USER-2]")
+        first = INFO + ROUTE + ACCEPT
+        second = first.replace(b"192.0.2.14", b"192.0.2.15").replace(b"Player", b"Other")
+        result = self.run_tool(first + old + second, options=("--mask", "indexed")).stdout.splitlines(keepends=True)
+        self.assertEqual(result[1], old)
+        self.assertIn(b"[CLIENT-2]:51024", result[0])
+        self.assertIn(b"[USER-1]", result[0])
+        self.assertIn(b"[CLIENT-3]:51024", result[2])
+        self.assertIn(b"[USER-3]", result[2])
+
+    def test_indexed_masks_reserve_aliases_outside_selected_fields(self):
+        earlier = WARN + b"src: [CLIENT-1]:51111, status: abort_init\n"
+        later = INFO + b"Connections from [CLIENT-2]:57200 for [USER-1] via [BACKEND-1] and [BACKEND-3]\n"
+        current = INFO + ROUTE + WORKER + ACCEPT
+        expected = INFO + b"src: [CLIENT-3]:51024, type: game, vhost: [VHOST-1], dst: [BACKEND-2]:25565" + WORKER + ACCEPT.replace(b"Player", b"[USER-2]")
+        for scope in ("accepted", "all"):
+            with self.subTest(scope=scope):
+                raw = gzip.compress(earlier + current) + gzip.compress(later)
+                result = self.run_tool(raw, options=("--scope", scope, "--mask", "indexed"))
+                self.assertEqual(result.stdout, earlier + expected + later)
+
+    def test_indexed_masks_reuse_values_across_formats_and_rotations(self):
+        legacy = INFO + b"peer: [2001:db8::1]:41234, proxy: accepted_trusted, " + ROUTE + ACCEPT
+        split = (INFO + b"peer: 2001:0db8::1, peer_port: 41234, peer_family: ipv6, proxy: accepted_trusted, "
+                 b"src: ::ffff:c000:20e, src_port: 51025, src_family: ipv6, type: game, vhost: play.example, "
+                 b"dst: upstream.example, dst_port: 25565, dst_ip: 2001:db8::20, dst_family: ipv6" + WORKER + ACCEPT)
+        other = INFO + b"src: 192.0.2.15:51024, type: game, vhost: other.example, dst: 2001:db8::20:25565, status: accept, username: Pat\n"
+        expected = (legacy + split + other).replace(b"[2001:db8::1]", b"[PEER-1]").replace(b"2001:0db8::1", b"[PEER-1]")
+        expected = expected.replace(b"192.0.2.14", b"[CLIENT-1]").replace(b"::ffff:c000:20e", b"[CLIENT-1]").replace(b"192.0.2.15", b"[CLIENT-2]")
+        expected = expected.replace(b"play.example", b"[VHOST-1]").replace(b"other.example", b"[VHOST-2]").replace(b"upstream.example", b"[BACKEND-1]")
+        expected = expected.replace(b"2001:db8::20", b"[IP-1]").replace(b"Player", b"[USER-1]").replace(b"Pat", b"[USER-2]")
+        options = ("--mask", "indexed")
+        result = self.run_tool(gzip.compress(legacy) + gzip.compress(split + other), options=options).stdout
+        self.assertEqual(result, expected)
+        self.assertEqual(self.run_tool(result, options=options).stdout, expected)
+
+    def test_indexed_client_mask_wins_over_retained_fields(self):
+        before = WARN + b"src: 192.0.2.14:51023, status: abort_init\n"
+        accept = INFO + b"peer: [::ffff:c000:20e]:51024, proxy: accepted_trusted, " + ROUTE.replace(b"upstream.example", b"192.0.2.14") + ACCEPT
+        diagnostic = INFO + b"address:192.0.2.14\n"
+        raw = before + accept + diagnostic
+        expected = raw.replace(b"192.0.2.14", b"[CLIENT-1]").replace(b"[::ffff:c000:20e]", b"[CLIENT-1]")
+        options = ("--mask", "indexed", "--keep-peer-ips", "--keep-backends", "--keep-vhosts", "--keep-usernames")
+        self.assertEqual(self.run_tool(raw, options=options).stdout, expected)
 
 
 if __name__ == "__main__":

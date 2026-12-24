@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Copy an mcrelay log with accepted connections and their endings redacted."""
+"""Copy an mcrelay log with selected access fields and matching IP addresses redacted."""
 
 import argparse
 from contextlib import ExitStack
 import gzip
 import io
 import ipaddress
+import os
 import re
 import sys
 import tempfile
@@ -22,7 +23,7 @@ ACCESS_HEADER = re.compile(
     rb"(?:peer: (?P<peer>" + ENDPOINT + rb")(?P<peer_fields>" + PEER_FIELDS + rb")?, proxy: (?P<proxy>accepted_trusted|accepted_untrusted|ignored_untrusted|unknown), )?"
     rb"src: (?P<src>" + ENDPOINT + rb")(?P<src_fields>, src_port: " + PORT + rb", src_family: " + FAMILY + rb")?(?=, )")
 PROXY_REJECTION = re.compile(
-    rb"peer: " + ENDPOINT + rb"(?:" + PEER_FIELDS + rb")?, status: reject_proxy_exception, exception: "
+    rb"peer: (?P<peer>" + ENDPOINT + rb")(?P<peer_fields>" + PEER_FIELDS + rb")?, status: reject_proxy_exception, exception: "
     rb"(?:untrusted_source|malformed_header|header_too_long|header_eof|header_timeout|read_error|socket_endpoints_unavailable)(?:, error: .+)?")
 REQUEST_TYPE = re.compile(rb", type: (motd|game|transfer)(?=, )")
 REDACTED_STATUS = re.compile(
@@ -44,7 +45,7 @@ TERMINAL_FIELDS = {
     b"worker_exit": rb", (?:signal: (?P<signal>SIG[A-Z0-9]+|[1-9][0-9]{0,2})|exit_code: (?P<exit_code>[0-9]{1,3})|reason: unknown)",
 }
 ROUTE_STATUSES = {b"accept", b"reject_dstnoresolve", b"reject_dstnoconnect", b"reject_seedoverflow"}
-REDACTED_SETUPS = {b"accept", b"reject_seedoverflow", b"reject_rewritefailed"}
+REDACTED_STATUSES = {b"accept", b"reject_seedoverflow", b"reject_rewritefailed", b"disconnect", b"worker_exit", b"abort_short"}
 DESTINATION_PORT = re.compile(rb":" + PORT + rb"$")
 DESTINATION_FIELDS = re.compile(
     rb"(?P<name>" + ENDPOINT + rb")(?:, dst_port: (?P<port>" + PORT + rb")(?:, dst_ip: (?P<ip>" + ENDPOINT + rb"))?"
@@ -59,152 +60,131 @@ ADDRESS_TOKEN = re.compile(
     rb"(?:(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?![A-Za-z0-9_]|\.[A-Za-z0-9_])"
     rb"|(?=[0-9a-fA-F.]*:)[0-9a-fA-F:.]+(?![A-Za-z0-9_:]|\.[A-Za-z0-9_]))")
 MASK = b"[REDACTED]"
-
-
-def redact_destination(setup, status, split):
-    route, separator, destination = setup.rpartition(b", dst: ")
-    unresolved = status == b"reject_dstnoresolve"
-    if not separator:
-        return (setup, b"") if split and unresolved and setup.startswith(b", vhost: ") else None
-    valid_route = not route if status == b"reject_rewritefailed" else route.startswith(b", vhost: ")
-    if not valid_route:
-        return None
-    full = status in REDACTED_SETUPS
-    if not split:
-        port = DESTINATION_PORT.search(destination)
-        if port is None:
-            return None
-        if full or (status == b"reject_dstnoconnect" and parse_address(destination[:port.start()]) is not None):
-            destination = MASK + port[0]
-        return route, separator + destination
-    if unresolved and not destination:
-        return route, separator
-    fields = DESTINATION_FIELDS.fullmatch(destination)
-    if (fields is None or not fields["name"] or (not unresolved and (fields["port"] is None or fields["family"] is None))
-            or (fields["port"] is not None and int(fields["port"]) > 65535) or (fields["ip"] is not None and fields["family"] is None)):
-        return None
-    name = fields["name"]
-    if full or (status == b"reject_dstnoconnect" and parse_address(name) is not None):
-        name = MASK
-    destination = separator + name
-    if fields["port"] is not None:
-        destination += b", dst_port: " + fields["port"]
-    if fields["ip"] is not None:
-        destination += b", dst_ip: " + MASK
-    if fields["family"] is not None:
-        destination += b", dst_family: " + fields["family"]
-    if fields["candidates"] is not None:
-        if fields["candidates"].endswith(b"_only") and fields["candidates"] != fields["family"] + b"_only":
-            return None
-        destination += b", dst_candidates: " + fields["candidates"]
-    if fields["dial"] is not None:
-        if unresolved or int(fields["ms"]) >= 1 << 64:
-            return None
-        destination += fields["dial"]
-    return route, destination
-
-
-def redact_login_setup(details, level, split):
-    candidates = set()
-    for match in LOGIN_STATUS.finditer(details):
-        status = match["status"]
-        if level != (b"INFO" if status == b"accept" else b"WARN"):
-            continue
-        setup = details[:match.start()]
-        if status == b"reject_vhostinvalid" and setup.startswith(b", vhost: "):
-            candidates.add((status, None))
-        if status not in ROUTE_STATUSES and status != b"reject_rewritefailed":
-            continue
-        fields = redact_destination(setup, status, split)
-        if fields is None:
-            continue
-        route, destination = fields
-        if status in REDACTED_SETUPS:
-            vhost = b"" if status == b"reject_rewritefailed" else b", vhost: " + MASK
-            candidate = vhost + destination + match[0] + MASK
-        elif status == b"reject_dstnoconnect" and route + destination != setup:
-            candidate = route + destination + details[match.start():]
-        else:
-            candidate = None
-        candidates.add((status, candidate))
-    if not candidates:
-        raise ValueError("unrecognized access record")
-    redacted = {candidate for candidate in candidates if candidate[1] is not None}
-    if not redacted:
-        return None
-    if len(candidates) != 1:
-        # A delimiter in a field can obscure which status, identity or port to keep.
-        raise ValueError("ambiguous access record")
-    return redacted.pop()
-
-
-def redact_source(endpoint):
-    match = SOURCE_ENDPOINT.fullmatch(endpoint)
-    return MASK + (match[1] if match else b"")
+INDEXED_MASK = re.compile(rb"\[(?:CLIENT|PEER|VHOST|BACKEND|IP|USER)-[1-9][0-9]*\]")
+LOG_ESCAPES = {ord("\n"): br"\n", ord("\r"): br"\r", ord("\t"): br"\t", ord("\\"): br"\\"}
 
 
 def parse_address(text):
     if text.startswith(b"[") and text.endswith(b"]"):
         text = text[1:-1]
     try:
-        address = ipaddress.ip_address(text.decode("ascii"))
+        return ipaddress.ip_address(text.decode("ascii"))
     except ValueError:
         return None
+
+
+def address_key(address):
+    """Share client identities and aliases across equivalent IPv4 spellings."""
     if isinstance(address, ipaddress.IPv6Address):
         return address.ipv4_mapped or address
     return address
 
 
-def source_address(endpoint):
-    match = SOURCE_ENDPOINT.fullmatch(endpoint)
-    return parse_address(endpoint[:match.start(1)] if match else endpoint)
+def endpoint_field(line, header, name, kind):
+    start, end = header.span(name)
+    if header[name + "_fields"] is None:
+        legacy = SOURCE_ENDPOINT.fullmatch(line, start, end)
+        if legacy:
+            end = legacy.start(1)
+    return kind, start, end
 
 
-def redact_accepted_addresses(line, accepted_addresses):
-    header = None
-    if b", dst: " in line and b", src_port: " in line:
-        prefix = LOG_PREFIX.match(line)
-        if prefix:
-            header = ACCESS_HEADER.match(line, prefix.end())
-    split = header is not None and header["src_fields"] is not None
-
-    def replace_address(match):
-        original = match[0]
-        if match["dst_field"] is not None:
-            address, port = match["dst_address"], match["dst_port"]
-            if split:
-                # An unresolved destination may have a bare IPv6 address and no port.
-                address, port = address + port, b""
-            if parse_address(address) in accepted_addresses:
-                return match["dst_field"] + MASK + port
-            return original
-        text = original.rstrip(b".")
-        address = parse_address(text)
-        if address in accepted_addresses:
-            return MASK + original[len(text):]
-        label = match["label"]
-        # An apparent label can be the first hextet of a complete IPv6 address.
-        if address is None and label is not None and parse_address(text[len(label):]) in accepted_addresses:
-            return label + MASK + original[len(text):]
-        return original
-
-    return ADDRESS_TOKEN.sub(replace_address, line)
-
-
-def redact_status_setup(details, level, split):
-    setup, separator, status = details.rpartition(b", status: ")
-    if separator:
-        if status == b"accept" and level == b"INFO" or status == b"reject_dstnoconnect" and level == b"WARN":
-            fields = redact_destination(setup, status, split)
-            if fields is not None:
-                route, destination = fields
-                if status == b"accept":
-                    route = b", vhost: " + MASK
-                return status, route + destination + separator + status
-        if level == b"WARN" and (
-                status in (b"reject_vhostinvalid", b"reject_dstnoresolve") and setup.startswith(b", vhost: ")
-                or status in (b"reject_motdrelay_oldclient", b"reject_motdrelay_13w41*") and not setup):
+def destination_fields(line, start, end, status, split):
+    """Return sensitive spans only. Preserve all other bytes, including legacy ports."""
+    fields = []
+    unresolved = status == b"reject_dstnoresolve"
+    boundary = line.rfind(b", dst: ", start, end)
+    if status == b"reject_rewritefailed":
+        if boundary != start:
             return None
+    else:
+        if not line.startswith(b", vhost: ", start, end):
+            return None
+        if status == b"reject_vhostinvalid" or (boundary < 0 and split and unresolved):
+            return [(b"VHOST", start + len(b", vhost: "), end)]
+        if boundary < 0:
+            return None
+        fields.append((b"VHOST", start + len(b", vhost: "), boundary))
+
+    start = boundary + len(b", dst: ")
+    match = None
+    if not split:
+        port = DESTINATION_PORT.search(line, start, end)
+        if port is None:
+            return None
+        end = port.start()
+    elif unresolved and start == end:
+        return fields
+    else:
+        match = DESTINATION_FIELDS.fullmatch(line, start, end)
+        if (match is None or not match["name"] or (not unresolved and (match["port"] is None or match["family"] is None))
+                or (match["port"] is not None and int(match["port"]) > 65535) or (match["ip"] is not None and match["family"] is None)):
+            return None
+        candidates = match["candidates"]
+        if candidates and candidates.endswith(b"_only") and candidates != match["family"] + b"_only":
+            return None
+        if match["dial"] and (unresolved or int(match["ms"]) >= 1 << 64):
+            return None
+        end = match.end("name")
+    kind = b"IP" if parse_address(line[start:end]) is not None else b"BACKEND"
+    fields.append((kind, start, end))
+    if match and match["ip"] is not None:
+        fields.append((b"IP", *match.span("ip")))
+    return fields
+
+
+def selected_by_default(status, kind):
+    return status in REDACTED_STATUSES or (status == b"reject_dstnoconnect" and kind == b"IP")
+
+
+def login_fields(line, start, level, split, inspect_all):
+    candidate = worker = None
+    count = worker_count = 0
+    sensitive = False
+    for match in LOGIN_STATUS.finditer(line, start):
+        status = match["status"]
+        if level != (b"INFO" if status == b"accept" else b"WARN"):
+            continue
+        if status not in ROUTE_STATUSES and status not in (b"reject_rewritefailed", b"reject_vhostinvalid"):
+            continue
+        fields = destination_fields(line, start, match.start(), status, split)
+        if fields is None:
+            continue
+        # A later candidate can still require masking after several harmless rejections.
+        count += 1
+        sensitive = sensitive or any(selected_by_default(status, kind) for kind, _, _ in fields)
+        if count > 1 and sensitive:
+            raise ValueError("ambiguous access record")
+        fields.append((b"USER", match.end(), len(line)))
+        candidate = status, fields
+        if split and match["worker"] is not None:
+            worker_count += 1
+            worker = candidate
+    if candidate is None:
+        raise ValueError("unrecognized access record")
+    if count == 1:
+        return candidate
+    if not inspect_all:
+        # Every interpretation is outside the default scope. Global IP rules still apply.
+        return b"reject", []
+    # Split endpoints postdate worker PIDs. Legacy records have no such discriminator.
+    if worker_count == 1:
+        return worker
+    raise ValueError("ambiguous access record")
+
+
+def status_fields(line, start, level, split):
+    end = line.rfind(b", status: ", start)
+    if end >= 0:
+        status = line[end + len(b", status: "):]
+        if level == b"WARN" and status in (b"reject_motdrelay_oldclient", b"reject_motdrelay_13w41*") and start == end:
+            return status, []
+        if (level == b"INFO" and status == b"accept") or (level == b"WARN" and status in (b"reject_vhostinvalid", b"reject_dstnoresolve", b"reject_dstnoconnect")):
+            if status == b"reject_dstnoresolve" and line.startswith(b", vhost: ", start, end):
+                return status, [(b"VHOST", start + len(b", vhost: "), end)]
+            fields = destination_fields(line, start, end, status, split)
+            if fields is not None:
+                return status, fields
     raise ValueError("unrecognized access record")
 
 
@@ -220,69 +200,226 @@ def valid_ending_level(level, status, fields):
     return exit_code <= 255 and level == (b"INFO" if exit_code == 0 else b"WARN")
 
 
-def redact_details(details, level, split):
-    terminal = TERMINAL_STATUS.match(details)
+def access_details(line, start, level, split, inspect_all):
+    terminal = TERMINAL_STATUS.match(line, start)
     if terminal:
         status = terminal["status"]
         has_type = terminal["kind"] is not None
-        fields = re.fullmatch(TERMINAL_FIELDS[status], details[terminal.end():])
+        fields = re.fullmatch(TERMINAL_FIELDS[status], line[terminal.end():])
         if (has_type != (status == b"disconnect") or re.fullmatch(WORKER_IDENTITY, terminal["identity"]) is None
                 or fields is None or not valid_ending_level(level, status, fields)):
             raise ValueError("unrecognized session ending")
-        return status, details
+        return status, []
     if level == b"WARN":
-        if details == b", status: abort_short":
-            return b"abort_short", details
-        if LISTENER_REJECTION.fullmatch(details) or WORKER_REJECTION.fullmatch(details):
-            return None
-    kind = REQUEST_TYPE.match(details)
+        if line[start:] == b", status: abort_short":
+            return b"abort_short", []
+        if LISTENER_REJECTION.fullmatch(line, start) or WORKER_REJECTION.fullmatch(line, start):
+            return b"reject", []
+    kind = REQUEST_TYPE.match(line, start)
     if kind is None:
         raise ValueError("unrecognized access record")
-    setup = details[kind.end():]
     if kind[1] == b"motd":
-        redacted = redact_status_setup(setup, level, split)
-    elif kind[1] == b"game" and level == b"WARN" and LOGIN_REJECTION.fullmatch(setup):
-        return None
-    else:
-        redacted = redact_login_setup(setup, level, split)
-    return (redacted[0], kind[0] + redacted[1]) if redacted is not None else None
+        return status_fields(line, kind.end(), level, split)
+    if kind[1] == b"game" and level == b"WARN" and LOGIN_REJECTION.fullmatch(line, kind.end()):
+        return b"reject", []
+    return login_fields(line, kind.end(), level, split, inspect_all)
 
 
-def redact_record(raw, accepted_addresses):
+def access_fields(raw, inspect_all):
+    if b"src:" not in raw and b"peer:" not in raw:
+        return None, []
     line = raw.rstrip(b"\r\n")
-    if REDACTED_STATUS.search(line) is None:
-        return raw
+    if not inspect_all and REDACTED_STATUS.search(line) is None:
+        return None, []
     prefix = LOG_PREFIX.match(line)
     if prefix is None:
         if ACCESS_PREFIX.match(line):
             raise ValueError("invalid access log prefix")
-        return raw
+        return None, []
     if not line.startswith((b"src:", b"peer:"), prefix.end()):
-        return raw
+        return None, []
     level = prefix["level"]
     header = ACCESS_HEADER.match(line, prefix.end())
     if header is None:
-        if level == b"WARN" and PROXY_REJECTION.fullmatch(line, prefix.end()):
-            return raw
+        rejection = PROXY_REJECTION.fullmatch(line, prefix.end())
+        if level == b"WARN" and rejection:
+            return b"reject_proxy_exception", [endpoint_field(line, rejection, "peer", b"PEER")]
         raise ValueError("unrecognized access record")
-    src_fields = header["src_fields"]
-    redacted = redact_details(line[header.end():], level, src_fields is not None)
-    if redacted is None:
-        return raw
-    status, details = redacted
-    if status == b"reject_dstnoconnect":
-        return raw[:header.end()] + details + raw[len(line):]
-    if status == b"accept":
-        address = parse_address(header["src"]) if src_fields else source_address(header["src"])
-        if address is not None:
-            accepted_addresses.add(address)
-    proxy = b""
+    fields = []
     if header["proxy"]:
-        peer_fields = header["peer_fields"]
-        peer = MASK + peer_fields if peer_fields else redact_source(header["peer"])
-        proxy = b"peer: " + peer + b", proxy: " + header["proxy"] + b", "
-    source = MASK + src_fields if src_fields else redact_source(header["src"])
-    return prefix[0] + proxy + b"src: " + source + details + raw[len(line):]
+        fields.append(endpoint_field(line, header, "peer", b"PEER"))
+    fields.append(endpoint_field(line, header, "src", b"CLIENT"))
+    status, details = access_details(line, header.end(), level, header["src_fields"] is not None, inspect_all)
+    return status, fields + details
+
+
+class AddressRules:
+    """Group networks by prefix length so lookups do not scan the whole rules file."""
+
+    def __init__(self, args):
+        self.prefixes = {}
+        for value in args.redact_ip:
+            self.add(value, "--redact-ip")
+        for value in args.redact_network:
+            if "/" not in value:
+                raise ValueError("--redact-network requires a CIDR prefix")
+            self.add(value, "--redact-network")
+        for path in args.redact_file:
+            with open(path, "rb") as source:
+                for number, line in enumerate(source, 1):
+                    value = line.partition(b"#")[0].strip()
+                    if value:
+                        self.add(value.decode("ascii", "replace"), "{} line {}".format(path, number))
+
+    def add(self, value, location):
+        try:
+            if "%" in value or ("/" in value and not re.fullmatch(r"[0-9]{1,3}", value.partition("/")[2])):
+                raise ValueError
+            network = ipaddress.ip_network(value, strict=True)
+        except ValueError:
+            raise ValueError("invalid IP address or CIDR in {}".format(location)) from None
+        address = network.network_address
+        if network.version == 6 and address.ipv4_mapped is not None:
+            network = ipaddress.ip_network((address.ipv4_mapped, network.prefixlen - 96))
+        masks = self.prefixes.setdefault(network.version, {})
+        masks.setdefault(int(network.netmask), set()).add(int(network.network_address))
+
+    def __contains__(self, address):
+        masks = self.prefixes.get(address.version, {})
+        value = int(address)
+        return any((value & mask) in networks for mask, networks in masks.items())
+
+
+def name_key(value):
+    return value.lower().rstrip(b".")
+
+
+def name_rules(names, normalize):
+    """Accept both copied log text and names rendered by escape_default() in src/basic.c."""
+    rules = set()
+    for name in names:
+        raw = os.fsencode(name)
+        escaped = bytearray()
+        for byte in raw:
+            if byte in LOG_ESCAPES:
+                escaped.extend(LOG_ESCAPES[byte])
+            elif byte < 0x20 or byte >= 0x7f:
+                escaped.extend(b"\\x%02x" % byte)
+            else:
+                escaped.append(byte)
+        rules.add(normalize(raw))
+        rules.add(normalize(bytes(escaped)))
+    return rules
+
+
+class Redactor:
+    def __init__(self, args):
+        self.rules = AddressRules(args)
+        self.domains = name_rules(args.redact_domain, name_key)
+        self.users = name_rules(args.redact_username, bytes.lower)
+        if b"" in self.domains or b"" in self.users:
+            raise ValueError("empty domain or username rule")
+        self.keep = set(args.keep)
+        self.all_access = args.scope == "all"
+        self.inspect_all = self.all_access or bool(self.domains or self.users)
+        self.indexed = args.mask == "indexed"
+        self.collect_clients = b"CLIENT" not in self.keep and not args.no_global_client_mask
+        self.clients = set()
+        self.aliases = {}
+        self.reserved = set()
+        self.next_index = {}
+
+    def mask(self, kind, key):
+        if not self.indexed:
+            return MASK
+        if isinstance(key, bytes) and (key == MASK or INDEXED_MASK.fullmatch(key)):
+            return key
+        aliases = self.aliases.setdefault(kind, {})
+        if key not in aliases:
+            index = self.next_index.get(kind, 1)
+            while b"[%s-%d]" % (kind, index) in self.reserved:
+                index += 1
+            aliases[key] = b"[%s-%d]" % (kind, index)
+            self.next_index[kind] = index + 1
+        return aliases[key]
+
+    def global_mask(self, address):
+        if address is not None:
+            key = address_key(address)
+            # A broad IPv6 prefix can cover a mapped literal without covering native IPv4.
+            if address in self.rules or (key != address and key in self.rules):
+                return MASK
+            if key in self.clients:
+                return self.mask(b"CLIENT", key)
+        return None
+
+    def field(self, status, kind, value):
+        if ((kind == b"USER" and value.lower() in self.users)
+                or (kind in (b"VHOST", b"BACKEND") and name_key(value) in self.domains)):
+            return MASK
+        address = parse_address(value)
+        replacement = self.global_mask(address)
+        if replacement is not None:
+            return replacement
+        selected = self.all_access or selected_by_default(status, kind)
+        if not selected or kind in self.keep:
+            return value
+        return self.mask(kind, address_key(address) or value)
+
+    def collect(self, raw):
+        status, fields = access_fields(raw, self.inspect_all)
+        if self.indexed:
+            # Previous runs may have left aliases in diagnostics and out-of-scope records.
+            self.reserved.update(INDEXED_MASK.findall(raw))
+        for kind, start, end in fields:
+            if self.collect_clients and status == b"accept" and kind == b"CLIENT":
+                address = parse_address(raw[start:end])
+                if address is not None:
+                    self.clients.add(address_key(address))
+
+    def redact(self, raw):
+        status, fields = access_fields(raw, self.inspect_all)
+        if fields:
+            chunks = []
+            offset = 0
+            for kind, start, end in fields:
+                chunks.append(raw[offset:start])
+                chunks.append(self.field(status, kind, raw[start:end]))
+                offset = end
+            chunks.append(raw[offset:])
+            raw = b"".join(chunks)
+        if self.clients or self.rules.prefixes:
+            raw = self.redact_addresses(raw)
+        return raw
+
+    def redact_addresses(self, line):
+        header = None
+        if b", dst: " in line:
+            prefix = LOG_PREFIX.match(line)
+            if prefix:
+                header = ACCESS_HEADER.match(line, prefix.end())
+        legacy = header is not None and header["src_fields"] is None
+
+        def replace_address(match):
+            original = match[0]
+            if match["dst_field"] is not None:
+                address, port = match["dst_address"], match["dst_port"]
+                if not legacy and parse_address(address + port) is not None:
+                    # Only legacy access records unconditionally end dst with a port.
+                    address, port = address + port, b""
+                mask = self.global_mask(parse_address(address))
+                return match["dst_field"] + mask + port if mask else original
+            text = original.rstrip(b".")
+            address = parse_address(text)
+            label = b""
+            # An apparent label can be the first hextet of a complete IPv6 address.
+            if address is None and match["label"] is not None:
+                label = match["label"]
+                address = parse_address(text[len(label):])
+            mask = self.global_mask(address)
+            return label + mask + original[len(text):] if mask else original
+
+        return ADDRESS_TOKEN.sub(replace_address, line)
 
 
 class PrefixReader(io.RawIOBase):
@@ -305,27 +442,48 @@ class PrefixReader(io.RawIOBase):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("input", help="plain or gzip log, or '-' for stdin. The redacted log is written to stdout.")
+    parser.add_argument("--scope", choices=("accepted", "all"), default="accepted", help="mask accepted connections and related records (default) or all access records")
+    parser.add_argument("--mask", choices=("fixed", "indexed"), default="fixed", help="use [REDACTED] (default) or per-run numbered aliases")
+    parser.add_argument("--no-global-client-mask", action="store_true", help="mask client IPs only in selected source fields, without matching them throughout the log")
+    keep = parser.add_argument_group("keep selected fields", "Explicit redaction rules always take precedence.")
+    parser.set_defaults(keep=[])
+    for option, kind, description in (
+            ("client-ips", b"CLIENT", "client addresses (also disables global client matching)"),
+            ("peer-ips", b"PEER", "proxy peer addresses"),
+            ("vhosts", b"VHOST", "requested virtual hosts"),
+            ("backend-names", b"BACKEND", "backend names, including selected SRV targets"),
+            ("backend-ips", b"IP", "numeric destinations and resolved backend addresses"),
+            ("usernames", b"USER", "player names")):
+        keep.add_argument("--keep-" + option, dest="keep", action="append_const", const=kind, help="keep " + description)
+    keep.add_argument("--keep-backends", action="store_true", help="keep both backend names and IPs")
+    force = parser.add_argument_group("always replace with [REDACTED]", "Each rule can be repeated.")
+    force.add_argument("--redact-ip", action="append", default=[], metavar="IP_OR_CIDR", help="match IP literals throughout the log")
+    force.add_argument("--redact-network", action="append", default=[], metavar="CIDR", help="match an IP network throughout the log")
+    force.add_argument("--redact-file", action="append", default=[], metavar="PATH", help="read one IP or CIDR per line with optional # comments")
+    force.add_argument("--redact-domain", action="append", default=[], metavar="NAME", help="match a full vhost or backend name")
+    force.add_argument("--redact-username", action="append", default=[], metavar="NAME", help="match a full player name")
     args = parser.parse_args(argv)
+    if args.keep_backends:
+        args.keep.extend((b"BACKEND", b"IP"))
     number = 0
     try:
+        redactor = Redactor(args)
         with ExitStack() as inputs:
             raw = sys.stdin.buffer if args.input == "-" else inputs.enter_context(open(args.input, "rb"))
             prefix = raw.read(2)
             source = inputs.enter_context(io.BufferedReader(PrefixReader(raw, prefix)))
             if prefix == b"\x1f\x8b":
                 source = inputs.enter_context(gzip.GzipFile(fileobj=source))
-            # Stage one copy so later accepts can also redact earlier records from files and stdin.
+            # Validate before output. Later accepts can change the alias of an earlier peer or destination.
             staged = inputs.enter_context(tempfile.TemporaryFile())
-            accepted_addresses = set()
             for number, raw in enumerate(source, 1):
-                staged.write(redact_record(raw, accepted_addresses))
+                redactor.collect(raw)
+                staged.write(raw)
             staged.seek(0)
             for number, line in enumerate(staged, 1):
-                if accepted_addresses:
-                    line = redact_accepted_addresses(line, accepted_addresses)
-                sys.stdout.buffer.write(line)
+                sys.stdout.buffer.write(redactor.redact(line))
             sys.stdout.buffer.flush()
     except (OSError, EOFError, ValueError, zlib.error) as error:
         location = " at line {}".format(number) if number else ""
