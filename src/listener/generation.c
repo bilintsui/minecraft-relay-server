@@ -180,6 +180,7 @@ listener_route_prepare_status listener_generation_prepare(listener_context *cont
 		route_table_destroy(routes);
 		return LISTENER_ROUTE_PREPARE_CANDIDATE_ERROR;
 	}
+	route_table_activity_inherit(routes, context->routes);
 	listener_route_prepare_status status = listener_route_resolution_prepare(context, bindings, *hosts, failure_level, failure_action, &resolution);
 	if (status == LISTENER_ROUTE_PREPARE_OK && !listener_generation_create(context, *config, *hosts, routes, bindings, resolution, failure_level, failure_action, result)) {
 		status = LISTENER_ROUTE_PREPARE_CANDIDATE_ERROR;

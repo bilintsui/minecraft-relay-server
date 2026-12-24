@@ -491,8 +491,8 @@ static exit_code listener_loop(listener_context *context, listener_socket *liste
 			reload_processed = true;
 			route_runtime.pressure_logged = false;
 		}
-		bool route_activity = requests.accept_ready || requests.ready_count > 0 || requests.reload || requests.resolver_ready || requests.route_timer_ready || reload_processed;
-		if (route_activity) {
+		bool has_route_activity = requests.accept_ready || requests.ready_count > 0 || requests.reload || requests.resolver_ready || requests.route_timer_ready || reload_processed;
+		if (has_route_activity) {
 			if (clock_gettime(CLOCK_MONOTONIC, &route_now) == -1 || listener_route_runtime_schedule(context, &route_runtime, &events, listener, &route_now) == -1) {
 				LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Proxy route prewarming failed: %s", strerror(errno));
 				exitcode = EXITCODE_INTERNAL;

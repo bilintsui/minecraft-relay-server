@@ -12,12 +12,22 @@
 /* section: headers (library) */
 #include <stdbool.h>
 #include <stddef.h>
+#include <time.h>
 
 /* section: headers (project) */
 #include "../config.h"
 #include "../network.h"
 
 /* section: types */
+/* Listener-only activity is shared by unchanged routes and worker slots. It owns no generation references. */
+typedef struct {
+	struct timespec last_active_at;
+	size_t tables;
+	size_t workers;
+	bool observed;
+	bool refresh_active;
+	bool tracks_activity; /* Effective mode in the published generation, including for workers attached before a reload. */
+} route_activity;
 typedef struct {
 	bool numeric;
 	net_addr numeric_address;
@@ -33,6 +43,7 @@ typedef enum {
 	ROUTE_TABLE_BUILD_MEMORY
 } route_table_build_status;
 typedef struct {
+	route_activity *activity;
 	const char *configured_address;
 	size_t destination_index;
 	conf_refresh_mode dns_refresh;
@@ -43,6 +54,9 @@ typedef struct {
 } route_view;
 
 /* section: functions (exported) */
+void route_activity_worker_add(route_activity *activity);
+void route_activity_worker_remove(route_activity *activity, const struct timespec *now);
+void route_table_activity_inherit(route_table *candidate, const route_table *active);
 route_table_build_status route_table_build(const conf *source, route_table **result);
 size_t route_table_destination_count(const route_table *table);
 bool route_table_destination_get(const route_table *table, size_t destination_index, route_destination_view *result);

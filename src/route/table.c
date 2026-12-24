@@ -7,6 +7,7 @@
 
 /* section: headers (library) */
 #include <cjson/cJSON.h>
+#include <ctype.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -40,6 +41,8 @@ typedef struct {
 	bool srv;
 } route_destination;
 typedef struct {
+	route_activity *activity;
+	size_t hash_next;
 	char *configured_address;
 	size_t destination_index;
 	conf_refresh_mode dns_refresh;
@@ -51,11 +54,18 @@ typedef struct {
 struct route_table {
 	route_destination *destinations;
 	size_t destination_count;
+	size_t *vhost_buckets;
 	route_entry *routes;
 	size_t route_count;
 };
 
 /* section: functions (local) */
+static void route_activity_table_remove(route_activity *activity) {
+	if (--activity->tables == 0 && activity->workers == 0) {
+		free(activity);
+	}
+}
+
 static bool route_bool_read(const cJSON *value) {
 	if (cJSON_IsBool(value)) {
 		return cJSON_IsTrue(value);
@@ -102,6 +112,14 @@ static uint64_t route_hash_destination(const route_destination *destination) {
 		hash = route_hash_byte(hash, address[index]);
 	}
 	return hash;
+}
+
+static size_t route_hash_vhost(const route_table *table, const char *vhost, size_t length) {
+	uint64_t hash = ROUTE_TABLE_FNV_OFFSET;
+	for (size_t i = 0; i < length; i++) {
+		hash = route_hash_byte(hash, (uint8_t)tolower((unsigned char)vhost[i]));
+	}
+	return (size_t)(hash % table->route_count);
 }
 
 static char *route_name_create(const char *source, bool srv) {
@@ -212,16 +230,56 @@ static void route_table_destination_add(route_table *table, size_t *buckets, siz
 	*result = table->destination_count++;
 }
 
-static bool route_vhost_matches(const char *configured, const char *received) {
-	size_t configured_size = strlen(configured);
-	size_t received_size = strlen(received);
-	if (received_size > 0 && received[received_size - 1] == '.') {
-		received_size--;
+static size_t route_vhost_lookup(const route_table *table, const char *vhost, size_t length) {
+	if (table == NULL || table->route_count == 0) {
+		return SIZE_MAX;
 	}
-	return configured_size == received_size && strncasecmp(configured, received, received_size) == 0;
+	size_t bucket = route_hash_vhost(table, vhost, length);
+	for (size_t i = table->vhost_buckets[bucket]; i != SIZE_MAX; i = table->routes[i].hash_next) {
+		const char *configured = table->routes[i].vhost;
+		if (strlen(configured) == length && strncasecmp(configured, vhost, length) == 0) {
+			return i;
+		}
+	}
+	return SIZE_MAX;
 }
 
 /* section: functions (exported) */
+void route_activity_worker_add(route_activity *activity) {
+	if (activity != NULL) {
+		activity->workers++;
+	}
+}
+
+void route_activity_worker_remove(route_activity *activity, const struct timespec *now) {
+	if (activity == NULL) {
+		return;
+	}
+	if (now != NULL) {
+		activity->last_active_at = *now;
+		activity->observed = true;
+	}
+	if (--activity->workers == 0 && activity->tables == 0) {
+		free(activity);
+	}
+}
+
+void route_table_activity_inherit(route_table *candidate, const route_table *active) {
+	for (size_t i = 0; i < candidate->route_count; i++) {
+		route_entry *route = &candidate->routes[i];
+		size_t previous = route_vhost_lookup(active, route->vhost, strlen(route->vhost));
+		if (previous == SIZE_MAX) {
+			continue;
+		}
+		const route_entry *old = &active->routes[previous];
+		if (route_destination_equal(&candidate->destinations[route->destination_index], &active->destinations[old->destination_index])) {
+			old->activity->tables++;
+			route_activity_table_remove(route->activity);
+			route->activity = old->activity;
+		}
+	}
+}
+
 route_table_build_status route_table_build(const conf *source, route_table **result) {
 	if (source == NULL || result == NULL || *result != NULL) {
 		return ROUTE_TABLE_BUILD_BAD_ARGUMENT;
@@ -254,7 +312,8 @@ route_table_build_status route_table_build(const conf *source, route_table **res
 	}
 	if (route_count > 0) {
 		table->routes = calloc(route_count, sizeof(*table->routes));
-		if (table->routes == NULL) {
+		table->vhost_buckets = malloc(route_count * sizeof(*table->vhost_buckets));
+		if (table->routes == NULL || table->vhost_buckets == NULL) {
 			route_table_destroy(table);
 			free(buckets);
 			return ROUTE_TABLE_BUILD_MEMORY;
@@ -298,7 +357,9 @@ route_table_build_status route_table_build(const conf *source, route_table **res
 			route_entry *route = &table->routes[table->route_count];
 			route->configured_address = strdup(cJSON_GetObjectItemCaseSensitive(proxy, "address")->valuestring);
 			route->vhost = strdup(vhost->valuestring);
-			if (route->configured_address == NULL || route->vhost == NULL) {
+			route->activity = calloc(1, sizeof(*route->activity));
+			if (route->configured_address == NULL || route->vhost == NULL || route->activity == NULL) {
+				free(route->activity);
 				free(route->configured_address);
 				free(route->vhost);
 				memset(route, 0, sizeof(*route));
@@ -306,6 +367,7 @@ route_table_build_status route_table_build(const conf *source, route_table **res
 				free(buckets);
 				return ROUTE_TABLE_BUILD_MEMORY;
 			}
+			route->activity->tables = 1;
 			route->destination_index = destination_index;
 			route->dns_refresh = refresh;
 			route->happy_eyeballs = !cJSON_IsFalse(racing);
@@ -315,6 +377,15 @@ route_table_build_status route_table_build(const conf *source, route_table **res
 		}
 	}
 	free(buckets);
+	for (size_t i = 0; i < table->route_count; i++) {
+		table->vhost_buckets[i] = SIZE_MAX;
+	}
+	for (size_t i = table->route_count; i > 0; i--) {
+		route_entry *route = &table->routes[i - 1];
+		size_t bucket = route_hash_vhost(table, route->vhost, strlen(route->vhost));
+		route->hash_next = table->vhost_buckets[bucket];
+		table->vhost_buckets[bucket] = i - 1;
+	}
 	*result = table;
 	return ROUTE_TABLE_BUILD_OK;
 }
@@ -344,10 +415,12 @@ void route_table_destroy(route_table *table) {
 		free(table->destinations[destination_index].query_name);
 	}
 	for (size_t route_index = 0; route_index < table->route_count; route_index++) {
+		route_activity_table_remove(table->routes[route_index].activity);
 		free(table->routes[route_index].configured_address);
 		free(table->routes[route_index].vhost);
 	}
 	free(table->destinations);
+	free(table->vhost_buckets);
 	free(table->routes);
 	free(table);
 }
@@ -356,12 +429,11 @@ bool route_table_find(const route_table *table, const char *vhost, route_view *r
 	if (table == NULL || vhost == NULL || result == NULL) {
 		return false;
 	}
-	for (size_t route_index = 0; route_index < table->route_count; route_index++) {
-		if (route_vhost_matches(table->routes[route_index].vhost, vhost)) {
-			return route_table_route_get(table, route_index, result);
-		}
+	size_t length = strlen(vhost);
+	if (length > 0 && vhost[length - 1] == '.') {
+		length--;
 	}
-	return false;
+	return route_table_route_get(table, route_vhost_lookup(table, vhost, length), result);
 }
 
 bool route_table_route_get(const route_table *table, size_t route_index, route_view *result) {
@@ -369,6 +441,7 @@ bool route_table_route_get(const route_table *table, size_t route_index, route_v
 		return false;
 	}
 	const route_entry *route = &table->routes[route_index];
+	result->activity = route->activity;
 	result->configured_address = route->configured_address;
 	result->destination_index = route->destination_index;
 	result->dns_refresh = route->dns_refresh;

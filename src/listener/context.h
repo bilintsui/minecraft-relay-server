@@ -65,6 +65,7 @@ typedef struct listener_context {
 	char log_filename[PATH_MAX];
 	listener_metrics_state metrics;
 	listener_metrics_runtime metrics_runtime;
+	bool refresh_dirty;
 	resolver_supervisor *resolver;
 	route_bindings *route_bindings;
 	route_resolution *route_resolution;

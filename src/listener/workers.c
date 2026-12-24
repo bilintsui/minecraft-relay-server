@@ -183,6 +183,9 @@ static exit_code listener_worker_run(int client_fd, net_addrbundle client, const
 	resolver_supervisor_dispose_in_child(context->resolver);
 	context->resolver = NULL;
 	listener_worker_parent_status parent = listener_worker_parent_attach(listener_pid, &events->previous_signal_mask, snapshot);
+	for (size_t i = 0; i < context->workers.count; i++) {
+		route_activity_worker_remove(context->workers.slots[i].activity, NULL);
+	}
 	listener_generation_dispose_in_child(context);
 	resolver_cache_destroy(context->dns_cache);
 	context->dns_cache = NULL;
@@ -215,6 +218,7 @@ static exit_code listener_worker_run(int client_fd, net_addrbundle client, const
 void listener_workers_destroy(listener_context *context) {
 	listener_workers *workers = &context->workers;
 	for (size_t i = 0; i < workers->count; i++) {
+		route_activity_worker_remove(workers->slots[i].activity, NULL);
 		free(workers->slots[i].log_filename);
 	}
 	for (size_t i = 0; i < 2; i++) {
@@ -237,6 +241,8 @@ listener_connection_progress listener_workers_dispatch(listener_connection *conn
 		connection->closing = true;
 		return LISTENER_CONNECTION_PENDING;
 	}
+	/* The registry retains the active or retired table through this dispatch, including route release. */
+	route_activity *activity = connection->activity;
 	if (!listener_connection_route_release(connection, &context->metrics, context->resolver, now)) {
 		return LISTENER_CONNECTION_FATAL;
 	}
@@ -253,7 +259,10 @@ listener_connection_progress listener_workers_dispatch(listener_connection *conn
 	net_addrbundle client = listener_connection_client(connection);
 	pid_t worker_pid = fork();
 	if (worker_pid > 0) {
+		/* The handshake already activated this route. Its inactivity timer will observe any live workers. */
+		route_activity_worker_add(activity);
 		context->workers.slots[context->workers.count] = (listener_worker_slot){
+			.activity = activity,
 			.pid = worker_pid,
 			.id = id,
 			.client = client,
@@ -323,6 +332,18 @@ int listener_workers_reap(listener_context *context, bool stopping) {
 		}
 		if (!slot->received) {
 			listener_metrics_worker_report_record(&context->metrics, LISTENER_WORKER_REPORT_MISSING);
+		}
+		if (slot->activity != NULL) {
+			if (slot->activity->tracks_activity && slot->activity->workers == 1) {
+				context->refresh_dirty = true;
+			}
+			struct timespec now;
+			if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
+				error = errno;
+				route_activity_worker_remove(slot->activity, NULL);
+			} else {
+				route_activity_worker_remove(slot->activity, &now);
+			}
 		}
 		free(slot->log_filename);
 		workers->count--;

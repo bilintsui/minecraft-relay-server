@@ -128,6 +128,17 @@ int listener_dispatch_batch(const listener_requests *requests, listener_connecti
 			}
 			if (progress == LISTENER_CONNECTION_READY && connection->state == LISTENER_CONNECTION_INITIAL) {
 				progress = listener_connection_route_start(connection, events, &context->metrics, context->resolver, now);
+				route_view matched;
+				if ((progress == LISTENER_CONNECTION_PENDING || progress == LISTENER_CONNECTION_READY)
+					&& (connection->dispatch == LISTENER_CONNECTION_ROUTE_SHORT_WAIT || connection->dispatch == LISTENER_CONNECTION_ROUTE_WORKER_WAIT)
+					&& route_table_find(route_generation_routes(connection->generation), connection->vhost, &matched)) {
+					connection->activity = matched.activity;
+					if (matched.activity->tracks_activity && !matched.activity->refresh_active) {
+						context->refresh_dirty = true;
+					}
+					matched.activity->last_active_at = *now;
+					matched.activity->observed = true;
+				}
 			}
 			if (progress == LISTENER_CONNECTION_PENDING && listener_connection_route_cancelled(connection, kind, ready->flags)) {
 				progress = LISTENER_CONNECTION_CLOSED;

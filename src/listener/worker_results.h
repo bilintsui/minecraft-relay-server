@@ -19,6 +19,7 @@
 /* section: headers (project) */
 #include "../connection/observation.h"
 #include "../connection/setup_long.h"
+#include "../route/table.h"
 #include "metrics.h"
 
 /* section: types */
@@ -29,6 +30,7 @@ typedef struct {
 	uint32_t setup;
 } listener_worker_result;
 typedef struct {
+	route_activity *activity;
 	pid_t pid;
 	uint64_t id;
 	net_addrbundle client;

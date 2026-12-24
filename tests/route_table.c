@@ -29,6 +29,43 @@
 	} while (0)
 
 /* section: functions (local) */
+static bool route_test_activity(void) {
+	bool test_result = false;
+	conf config = { 0 };
+	route_table *first = NULL;
+	route_table *second = NULL;
+	route_view old, updated, other;
+	route_activity *worker = NULL;
+	struct timespec now = { .tv_sec = 500 };
+	config.proxy = cJSON_Parse("[{\"vhost\":[\"One\",\"two\",\"three\"],\"address\":\"dns.example.\"}]");
+	CHECK(config.proxy && route_table_build(&config, &first) == ROUTE_TABLE_BUILD_OK && route_table_find(first, "one.", &old), "activity fixture failed");
+	cJSON_Delete(config.proxy);
+	worker = old.activity;
+	route_activity_worker_add(worker);
+	config.proxy = cJSON_Parse("[{\"vhost\":[\"two\"],\"address\":\"dns.example\",\"port\":25565},{\"vhost\":[\"ONE\"],\"address\":\"DNS.example\",\"dns_refresh\":\"active\"}]");
+	CHECK(config.proxy && route_table_build(&config, &second) == ROUTE_TABLE_BUILD_OK, "replacement fixture failed");
+	route_table_activity_inherit(second, first);
+	CHECK(route_table_find(second, "one", &updated) && updated.activity == worker && updated.activity->workers == 1 && updated.dns_refresh == CONF_REFRESH_ACTIVE,
+		"unchanged route lost its worker");
+	CHECK(route_table_find(first, "two", &old) && route_table_find(second, "two", &other) && other.activity != old.activity && !other.activity->observed,
+		"retargeted route inherited activity");
+	route_table_destroy(first);
+	first = NULL;
+	route_activity_worker_add(worker);
+	route_activity_worker_remove(worker, &now);
+	CHECK(updated.activity->observed && updated.activity->last_active_at.tv_sec == 500 && updated.activity->workers == 1, "overlapping worker activity lost");
+	route_table_destroy(second);
+	second = NULL;
+	CHECK(worker->tables == 0 && worker->workers == 1, "worker pinned a generation or lost its identity");
+	test_result = true;
+cleanup:
+	route_activity_worker_remove(worker, NULL);
+	route_table_destroy(first);
+	route_table_destroy(second);
+	cJSON_Delete(config.proxy);
+	return test_result;
+}
+
 static bool route_test_arguments(void) {
 	bool test_result = false;
 	conf config;
@@ -162,6 +199,7 @@ cleanup:
 /* section: functions (entry point) */
 int main(void) {
 	int result = EXIT_FAILURE;
+	CHECK(route_test_activity(), "route activity tests failed");
 	CHECK(route_test_arguments(), "route argument tests failed");
 	CHECK(route_test_invalid(), "route invalid-input tests failed");
 	CHECK(route_test_names(), "route name tests failed");

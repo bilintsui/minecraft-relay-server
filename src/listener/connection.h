@@ -27,6 +27,7 @@
 #include "../resolver/supervisor.h"
 #include "../route/endpoint.h"
 #include "../route/generation.h"
+#include "../route/table.h"
 #include "../route/waiter.h"
 #include "events.h"
 #include "metrics.h"
@@ -86,6 +87,7 @@ typedef struct listener_connection {
 	listener_event_source dial_sources[ROUTE_CANDIDATE_LIMIT];
 	listener_connection_route dispatch;
 	route_endpoint_snapshot endpoint;
+	route_activity *activity;
 	route_generation *generation;
 	uint8_t inbound[BUFSIZ];
 	size_t inbound_size;
