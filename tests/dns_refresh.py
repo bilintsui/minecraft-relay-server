@@ -28,6 +28,8 @@ class DNS:
         self.sock.settimeout(0.1)
         self.count = Counter()
         self.target = "first.invalid"
+        self.backup = None
+        self.release = threading.Event()
         self.fail_srv = False
         self.done = threading.Event()
         self.error = None
@@ -45,6 +47,11 @@ class DNS:
         assert cls == 1 and name.endswith(".invalid") and query in (1, 28, 33), (name, query)
         self.count[name, query] += 1
         ttl = 0 if name == "zero.invalid" else 2
+        if self.backup is not None:
+            if name != "backup.invalid":
+                ttl = 60
+            elif self.count[name, query] == 2:
+                assert self.release.wait(5), "client waited for backup DNS"
         if query == 33:
             if self.fail_srv:
                 return data[:2] + struct.pack("!5H", 0x8582, 1, 0, 0, 0) + data[12:offset + 5]
@@ -55,7 +62,15 @@ class DNS:
             # Authoritative NODATA with a cacheable SOA, except for the zero-TTL control.
             payload = b"\0\0" + struct.pack("!5I", 1, 60, 60, 60, ttl)
         record = b"\xc0\x0c" + struct.pack("!HHIH", 6 if query == 28 else query, 1, ttl, len(payload)) + payload
-        return data[:2] + struct.pack("!5H", 0x8580, 1, query != 28, query == 28, 0) + data[12:offset + 5] + record
+        answers = int(query != 28)
+        if query == 33 and self.backup is not None:
+            payload = struct.pack("!HHH", 1, 1, self.backup) + wire_name("backup.invalid")
+            record += b"\xc0\x0c" + struct.pack("!HHIH", query, 1, ttl, len(payload)) + payload
+            answers += 1
+        return data[:2] + struct.pack("!5H", 0x8580, 1, answers, query == 28, 0) + data[12:offset + 5] + record
+
+    def reply(self, data, addr):
+        self.sock.sendto(self.respond(data), addr)
 
     def serve(self):
         try:
@@ -64,7 +79,7 @@ class DNS:
                     data, addr = self.sock.recvfrom(4096)
                 except socket.timeout:
                     continue
-                self.sock.sendto(self.respond(data), addr)
+                self.reply(data, addr)
         except Exception as error:
             self.error = error
 
@@ -213,8 +228,44 @@ def exercise(binary, hosts):
                 assert stats[key] == 0, stats
 
 
+def supplement(binary):
+    # Keep the primary port bound without listening. Only the backup can serve the second request.
+    with socket.socket() as primary, backend_socket() as backup:
+        primary.bind(("127.0.0.1", 0))
+        port = primary.getsockname()[1]
+        with DNS(port) as dns, patch.dict(os.environ, MCRELAY_BENCH_DNS_PORT=str(dns.sock.getsockname()[1])), relay(binary, {}, port, pheader=False) as server:
+            dns.backup = backup.getsockname()[1]
+            server.settings["metrics"] = {"interval": 300}
+            server.settings["proxy"] = [{"vhost": ["game.example", "alias.example"], "address": "srv.invalid", "srv_failover": True}]
+            server.reload({})
+            wait_for(lambda: len(dns.count) == 5, "prewarm primary and backup")
+            time.sleep(5.3)  # Expire only backup addresses and pass the minimum background interval.
+            assert all(count == 1 for count in dns.count.values()), dns.count
+            try:
+                with server.connect() as client:
+                    client.sendall(game_request(1))
+                    wait_for(lambda: dns.count["backup.invalid", 1] == 2, "one-time lookup of expired backup", 2)
+                    assert client.recv(2048), "missing refusal while backup DNS was blocked"
+                assert any("srv_targets: 1," in line and "status: reject_dstnoconnect" in line for line in server.lines()), server.lines()
+            finally:
+                dns.release.set()
+            # A precedes AAAA in the scheduler. The second pure query proves that the first completion has arrived.
+            wait_for(lambda: dns.count["backup.invalid", 28] == 2, "backup A publication")
+            with server.connect() as client:
+                exchange(client, backup, b"", b"", 1)
+            assert any("srv_targets: 2," in line and "status: accept" in line for line in server.lines()), server.lines()
+            before = dns.count.copy()
+            time.sleep(5.3)
+            assert before == dns.count, (before, dns.count)
+            stats = finish(server)["capacity", "supervisor"]
+            assert stats["refresh_completed_total"] == 2 and stats["refresh_failed_total"] == 0, stats
+            timing = next(line for line in reversed(server.lines()) if "name=route_ms request_mode=short" in line)
+            assert "srv_failover_started=1 srv_failover_ok=1 srv_failover_unavailable=1 srv_failover_limited=0" in timing, timing
+
+
 if __name__ == "__main__":
     with host_file(Path(sys.argv[2])) as hosts_path:
         activity(sys.argv[1])
         exercise(sys.argv[1], hosts_path)
         failed_owner(sys.argv[1])
+        supplement(sys.argv[1])

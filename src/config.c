@@ -273,11 +273,6 @@ static cJSON *config_proxy_parse(cJSON *src, const conf_validation_log *log) {
 			errno = CONF_ECFIELD;
 			return NULL;
 		}
-		if (cJSON_IsTrue(failover)) {
-			MKSYS_LOG(log->filename, log->maxlevel, log->level, "Invalid configuration entry \"proxy[%d].srv_failover\". SRV failover is unavailable in this build%s", index, log->suffix);
-			errno = CONF_ECFIELD;
-			return NULL;
-		}
 		if (config_proxy_version(cJSON_GetObjectItemCaseSensitive(single, "pheader_version")) == PROXY_PREFIX_OTHER) {
 			MKSYS_LOG(log->filename, log->maxlevel, log->level, "Invalid configuration entry \"proxy[%d].pheader_version\". Expected the number 1 or 2%s", index, log->suffix);
 			errno = CONF_ECFIELD;

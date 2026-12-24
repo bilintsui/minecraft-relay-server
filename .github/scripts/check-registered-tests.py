@@ -27,6 +27,7 @@ REQUIRED_TESTS = {
     "proxy_v2",
     "redact_accept_log",
     "session_logging",
+    "srv_failover",
     "version",
     "version_log",
     "version_log_report",

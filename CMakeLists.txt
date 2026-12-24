@@ -627,7 +627,9 @@ if(BUILD_TESTING)
 			$<TARGET_FILE:listener_short_runtime_daemon> "${LISTENER_SHORT_RUNTIME_HOSTS_FILENAME}")
 		add_test(NAME dns_refresh_failures COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/dns_refresh_failures.py"
 			$<TARGET_FILE:listener_short_runtime_daemon> "${LISTENER_SHORT_RUNTIME_HOSTS_FILENAME}")
-		set_tests_properties(dns_refresh dns_refresh_failures PROPERTIES RESOURCE_LOCK short_runtime_hosts TIMEOUT 60)
+		add_test(NAME srv_failover COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/srv_failover.py"
+			$<TARGET_FILE:listener_short_runtime_daemon> "${LISTENER_SHORT_RUNTIME_HOSTS_FILENAME}")
+		set_tests_properties(dns_refresh dns_refresh_failures srv_failover PROPERTIES RESOURCE_LOCK short_runtime_hosts TIMEOUT 60)
 		add_test(NAME proxy_short_abort COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/inbound_proxy.py" $<TARGET_FILE:listener_short_runtime_daemon> short-abort)
 		set_tests_properties(proxy_short_abort PROPERTIES ENVIRONMENT "MCRELAY_TEST_SHORT_SETUP_ABORT=1;MCRELAY_TEST_DNS_FIXED=1")
 		add_test(NAME proxy_socket_errors COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/inbound_proxy.py" $<TARGET_FILE:listener_short_runtime_daemon> socket-errors)
