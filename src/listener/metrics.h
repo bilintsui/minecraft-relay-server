@@ -21,6 +21,7 @@
 #include "../metrics.h"
 #include "../resolver/cache.h"
 #include "../resolver/ipc_assembly.h"
+#include "../resolver/refresh.h"
 #include "../resolver/supervisor.h"
 
 /* section: defines */
@@ -155,6 +156,7 @@ typedef struct {
 	resolver_ipc_assembly_metrics_snapshot assembly;
 	resolver_cache_metrics_snapshot cache;
 	listener_metrics_snapshot listener;
+	resolver_refresh_metrics refresh;
 	resolver_supervisor_metrics_snapshot supervisor;
 } listener_metrics_aggregate_snapshot;
 typedef struct {

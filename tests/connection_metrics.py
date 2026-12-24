@@ -31,7 +31,7 @@ def finish(server):
         if start["family"] == "route":
             for key in ("connect_ipv4_ok", "connect_ipv4_refused", "connect_ipv4_timeout", "relay_to_upstream_bytes"):
                 assert delta["route/" + end["request_mode"] + "." + key] == int(end[key]) - int(start[key])
-    return {(r["family"], r.get("request_mode")): {k: int(v) for k, v in r.items() if v.isdecimal()} for r in rows[48:]}
+    return {(r["family"], r.get("request_mode", r.get("scope"))): {k: int(v) for k, v in r.items() if v.isdecimal()} for r in rows[48:]}
 
 
 def workers(server):

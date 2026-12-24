@@ -198,6 +198,45 @@ class MetricsReportTests(unittest.TestCase):
             saturated = self.run_tool(extend_row(BATCHES[2], *row, **outcomes, relay_samples=REPORT.MAX_U64))
             self.assertEqual(saturated["warnings"]["counter_saturated"], 1)
 
+    def test_dns_refresh_extensions(self):
+        background = b" priority=background qtype=srv started="
+        interactive = b" priority=interactive qtype=srv started="
+
+        def frame(index, count, pending):
+            batch = extend_row(BATCHES[index], b" scope=supervisor ", interests_refresh_current=1, refresh_entries_current=5, refresh_pending_current=pending,
+                               refresh_backoff_current=1, refresh_completed_total=count, refresh_failed_total=0)
+            for selector in (background, interactive):
+                batch = replace_fields(batch, selector, started=count + 2, coalesced=count + 1)
+                jobs = count if selector == background else 0
+                batch = extend_row(batch, selector, refresh_started=jobs, refresh_coalesced=jobs, refresh_joined=count - jobs)
+            return batch
+
+        first, last = frame(2, 3, 3), frame(3, 5, 0)
+        data = first + last
+        result = self.run_tool(data)
+        instance, = result["instances"]
+        gauge = "capacity/supervisor.refresh_pending_current"
+        self.assertEqual((instance["current"][gauge], instance["sampled_gauge_peaks"][gauge]), (0, 3))
+        self.assertNotIn(gauge, instance["counter_deltas"])
+        for key in ("capacity/supervisor.refresh_completed_total", "schedule/background/srv.refresh_started", "schedule/background/srv.refresh_coalesced", "schedule/interactive/srv.refresh_joined"):
+            self.assertEqual(result["aggregate_counter_deltas"][key], 2)
+        text = self.run_tool(data, format="text").stdout
+        self.assertIn(b"interactive srv DNS refresh schedule: refresh_joined=2", text)
+        row, = csv.DictReader(io.StringIO(self.run_tool(data, format="csv").stdout.decode()))
+        self.assertEqual((row["capacity_supervisor_refresh_pending_current"], row["schedule_background_srv_refresh_started"]), ("0", "2"))
+        legacy = re.sub(rb" (?:interests_refresh_current|refresh_[a-z_]+)=\d+", b"", last)
+        for mixed in (BATCHES[2] + last, first + legacy, BATCHES[0] + data):
+            result = self.run_tool(mixed)
+            self.assertIsNone(result["aggregate_counter_deltas"]["schedule/background/srv.refresh_started"])
+            self.assertNotIn(gauge, result["aggregate_counter_deltas"])
+        for selector, key in ((background, "refresh_started"), (background, "refresh_coalesced"), (interactive, "refresh_joined")):
+            invalid = replace_fields(last, selector, **{key: 8})
+            self.assertEqual(self.run_tool(invalid, expected=1)["errors"]["invariant_violation"], 1)
+            invalid = replace_fields(last, selector, **{key: 6})
+            self.assertEqual(self.run_tool(first + invalid, expected=1)["errors"]["invalid_refresh_delta"], 1)
+        for selector, key in ((background, "refresh_joined"), (interactive, "refresh_started"), (interactive, "refresh_coalesced"), (b" scope=supervisor ", "refresh_entries_current")):
+            self.assertEqual(self.run_tool(replace_fields(last, selector, **{key: 1}), expected=1)["errors"]["invariant_violation"], 1)
+
     def test_multiple_address_results(self):
         for mode in ("short", "worker"):
             def batch(index, attempts, wins):

@@ -12,7 +12,7 @@ import threading
 import time
 from unittest.mock import patch
 
-from connection_metrics import workers
+from connection_metrics import finish, workers
 from inbound_proxy import backend_socket, exchange, game_request, read_exact, relay, require_close, wait_for
 
 
@@ -191,7 +191,7 @@ def exercise(binary, hosts):
                     server.settings["dns_refresh"]["active_seconds"] = 59
                     server.reload({}, error=("dns_refresh.active_seconds", "an integer from 60 to 86400"))
                     server.settings["dns_refresh"]["active_seconds"] = 60
-                    server.settings["metrics"] = {"interval": 1}
+                    server.settings["metrics"] = {"interval": 300}
                     server.reload({})
                     reload_hosts(server, hosts, "127.0.0.1 localhost active.invalid\n")
                     client.shutdown(socket.SHUT_WR)
@@ -206,6 +206,11 @@ def exercise(binary, hosts):
             before = dns.count.copy()
             time.sleep(5.4)
             assert before == dns.count, (before, dns.count)
+            rows = finish(server)
+            stats = rows["capacity", "supervisor"]
+            assert stats["refresh_completed_total"] >= 5 and stats["refresh_failed_total"] == 0, stats
+            for key in ("interests_refresh_current", "refresh_entries_current", "refresh_pending_current", "refresh_backoff_current"):
+                assert stats[key] == 0, stats
 
 
 if __name__ == "__main__":

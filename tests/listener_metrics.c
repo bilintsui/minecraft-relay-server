@@ -60,7 +60,8 @@ static const char listener_metrics_capacity_storage_keys[] =
 static const char listener_metrics_capacity_supervisor_keys[] =
 	"schema seq family instance scope jobs_current jobs_high_water job_limit interactive_reserve jobs_queued jobs_sending jobs_dispatched jobs_retry_wait"
 	" jobs_complete jobs_background jobs_interactive orphaned_dispatched_current queue_background_current queue_background_high_water queue_interactive_current"
-	" queue_interactive_high_water interests_background_current interests_interactive_current helper_limit supervisor_saturation_total";
+	" queue_interactive_high_water interests_background_current interests_interactive_current helper_limit supervisor_saturation_total"
+	" interests_refresh_current refresh_entries_current refresh_pending_current refresh_backoff_current refresh_completed_total refresh_failed_total";
 static const char listener_metrics_connect_bucket_keys[] =
 	"connect_ipv4_le_10 connect_ipv4_le_50 connect_ipv4_le_250 connect_ipv4_le_1000 connect_ipv6_le_10 connect_ipv6_le_50 connect_ipv6_le_250 connect_ipv6_le_1000";
 static const char listener_metrics_dispatch_wait_keys[] =
@@ -90,7 +91,7 @@ static const char listener_metrics_route_keys[] =
 	" outcome_shutdown outcome_internal_error pending_current pending_high_water release_failure selected_ipv4 selected_ipv6";
 static const char listener_metrics_schedule_keys[] =
 	"schema seq family instance priority qtype started coalesced complete fresh bad_argument io limit memory time limit_interest_count limit_background_admission"
-	" limit_total_admission limit_entry_reference";
+	" limit_total_admission limit_entry_reference refresh_started refresh_coalesced refresh_joined";
 static const char listener_metrics_session_keys[] =
 	"connect_ipv4_ok connect_ipv4_refused connect_ipv4_timeout connect_ipv4_error connect_ipv4_cancelled connect_ipv4_samples connect_ipv4_sum_us"
 	" connect_ipv6_ok connect_ipv6_refused connect_ipv6_timeout connect_ipv6_error connect_ipv6_cancelled connect_ipv6_samples connect_ipv6_sum_us"

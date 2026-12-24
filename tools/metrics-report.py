@@ -89,11 +89,17 @@ RELAY_OUTCOMES = ("relay_closed", "relay_idle", "relay_error", "relay_interrupte
 SESSION_FIELDS = (tuple("connect_{}_{}".format(family, key) for family in ("ipv4", "ipv6") for key in CONNECT_OUTCOMES + ("samples", "sum_us"))
                   + RELAY_OUTCOMES + ("relay_samples", "relay_sum_us", "relay_to_client_bytes", "relay_to_upstream_bytes"))
 DIAL_FIELDS = ("dial_multiple", "dial_fallback_ok", "dial_budget_limited")
+REFRESH_GAUGES = ("interests_refresh_current", "refresh_entries_current", "refresh_pending_current", "refresh_backoff_current")
+REFRESH_COUNTERS = ("refresh_completed_total", "refresh_failed_total")
+REFRESH_SCHEDULE = ("refresh_started", "refresh_coalesced", "refresh_joined")
+REFRESH_SUBSETS = {"background": {"refresh_started": "started", "refresh_coalesced": "coalesced"}, "interactive": {"refresh_joined": "coalesced"}}
 OPTIONAL_FIELDS = {
     **{("histogram", "route_ms", mode): CONNECT_BUCKETS["ipv4"] + CONNECT_BUCKETS["ipv6"] for mode in ("short", "worker")},
     ("listener",): ("worker_reports_received_total", "worker_reports_missing_total", "worker_reports_invalid_total", "worker_reports_unfinished_total"),
     ("route", "short"): SESSION_FIELDS + ("local_replies_sent",) + DIAL_FIELDS,
     ("route", "worker"): SESSION_FIELDS + DIAL_FIELDS,
+    ("capacity", "supervisor"): REFRESH_GAUGES + REFRESH_COUNTERS,
+    **{("schedule", priority, qtype): REFRESH_SCHEDULE for priority in REFRESH_SUBSETS for qtype in ("a", "aaaa", "srv", "other")},
 }
 
 HISTOGRAM_FIELDS = {
@@ -421,6 +427,8 @@ class Report(Diagnostics):
             "resident_subset": sum(rows[("cache", q)]["resident_" + kind] for q in ("a", "aaaa", "srv", "other")
                                    for kind in ("positive", "nxdomain", "nodata")) <= storage["cache_entries_current"],
         }
+        if all(key in jobs for key in REFRESH_GAUGES):
+            checks["refresh_ownership"] = sum(jobs[key] for key in REFRESH_GAUGES if key != "refresh_entries_current") <= jobs["refresh_entries_current"]
         for mode in ("short", "worker"):
             row = rows[("route", mode)]
             if "dial_multiple" in row and "dial_fallback_ok" in row:
@@ -441,6 +449,11 @@ class Report(Diagnostics):
                     bounds.append(row[prefix + "samples"])
                 checks[prefix + "buckets_" + mode] = bounds == sorted(bounds)
         for identity, row in rows.items():
+            if identity[0] == "schedule":
+                subset = REFRESH_SUBSETS[identity[1]]
+                for key in REFRESH_SCHEDULE:
+                    if key in row:
+                        checks["/".join(identity) + "." + key] = row[key] <= row[subset[key]] if key in subset else row[key] == 0
             if identity[0] == "histogram" and all(row[k] < MAX_U64 for k in ROWS[identity][1]):
                 buckets = [value for key, value in row.items() if key.startswith("le_")]
                 checks["histogram/" + "/".join(identity[1:])] = buckets == sorted(buckets) and row["le_inf"] == row["count"]
@@ -499,6 +512,12 @@ class Report(Diagnostics):
                     state.unknown.add(label)
                 if state.last is not None and capacity_limit(identity, key) and value != state.last.rows[identity][key]:
                     self.issue("limit_changed", batch.location, label)
+            if identity[0] == "schedule" and state.last is not None:
+                for key, total in REFRESH_SUBSETS[identity[1]].items():
+                    if key in row and key in previous and max(row[total], previous[total]) < MAX_U64 and row[key] - previous[key] > row[total] - previous[total]:
+                        label = "/".join(identity) + "." + key
+                        self.issue("invalid_refresh_delta", batch.location, label)
+                        state.unknown.add(label)
             if identity[0] == "histogram" and state.last is not None:
                 old = state.last.rows[identity]
                 if all(max(row[k], old[k]) < MAX_U64 for k in ROWS[identity][1]):
@@ -537,7 +556,7 @@ class Report(Diagnostics):
             deltas, current, limits = {}, {}, {}
             for identity, row in state.last.rows.items():
                 for key in OPTIONAL_FIELDS.get(identity, ()):
-                    if key not in row:
+                    if key not in row and counter(identity, key):
                         label = "/".join(identity) + "." + key
                         aggregate[label] = deltas[label] = None
                 for key, value in row.items():
@@ -935,6 +954,11 @@ def read_inputs(paths, report):
                 report.consume(line, {"input": name, "line": number}, byte_count)
 
 
+def optional_value(item, identity, key):
+    values = item["counter_deltas"] if counter(identity, key) else item["current"]
+    return values.get("/".join(identity) + "." + key)
+
+
 def compact_rows(report):
     for item in report["instances"]:
         delta = item["counter_deltas"]
@@ -948,7 +972,7 @@ def compact_rows(report):
                **{key: delta["meta." + key] for key in DELIVERY},
                "complete_snapshot_bytes": item["complete_snapshot_bytes"], "mean_snapshot_bytes": item["mean_snapshot_bytes"],
                "periodic_spacing_min_ms": item["periodic_spacing_ms"]["min"], "periodic_spacing_max_ms": item["periodic_spacing_ms"]["max"],
-               **{"{}_{}".format("_".join(identity), key): delta["/".join(identity) + "." + key] for identity, fields in OPTIONAL_FIELDS.items() for key in fields}}
+               **{"{}_{}".format("_".join(identity), key): optional_value(item, identity, key) for identity, fields in OPTIONAL_FIELDS.items() for key in fields}}
 
 
 def session_csv_rows(result):
@@ -1052,13 +1076,18 @@ def main(argv=None):
                 prefix = "/".join(identity) + "."
                 if not any(prefix + key in observed for key in fields):
                     continue
-                values = {key: item["counter_deltas"][prefix + key] for key in fields}
+                values = {key: optional_value(item, identity, key) for key in fields}
+                if identity[0] == "schedule" and all(value == 0 for value in values.values()):
+                    continue
                 if any(value is not None for value in values.values()):
                     summary = " ".join("{}={}".format(k, "unknown" if v is None else v) for k, v in values.items() if v != 0) or "no change"
                 else:
                     summary = "unknown"
-                title = {"listener": "worker reports", "route": "connection results", "histogram": "connect latency buckets (ms)"}[identity[0]]
-                if len(identity) > 1:
+                title = {"listener": "worker reports", "route": "connection results", "histogram": "connect latency buckets (ms)",
+                         "capacity": "DNS refresh", "schedule": "DNS refresh schedule"}[identity[0]]
+                if identity[0] == "schedule":
+                    title = " ".join(identity[1:]) + " " + title
+                elif len(identity) > 1:
                     title = identity[-1] + " " + title
                 print("  {} {}: {}".format(item["instance"], title, summary))
             for name, histogram in item["histograms"].items():

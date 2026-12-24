@@ -502,6 +502,12 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 		supervisor->interests_current[RESOLVER_SUPERVISOR_PRIORITY_INTERACTIVE], RESOLVER_SUPERVISOR_HELPER_COUNT,
 		supervisor->saturation_total
 	);
+	(void)listener_metrics_line_append(&builder,
+		" interests_refresh_current=%" PRIu64 " refresh_entries_current=%" PRIu64 " refresh_pending_current=%" PRIu64
+		" refresh_backoff_current=%" PRIu64 " refresh_completed_total=%" PRIu64 " refresh_failed_total=%" PRIu64,
+		supervisor->interests_refresh_current, snapshot->refresh.entries_current, snapshot->refresh.pending_current,
+		snapshot->refresh.backoff_current, snapshot->refresh.completed_total, snapshot->refresh.failed_total
+	);
 	listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 
 	for (size_t priority = 0; priority < RESOLVER_SUPERVISOR_PRIORITY_COUNT; priority++) {
@@ -522,6 +528,10 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 				" limit_interest_count=%" PRIu64 " limit_background_admission=%" PRIu64 " limit_total_admission=%" PRIu64 " limit_entry_reference=%" PRIu64,
 				schedule->limit_interest_count, schedule->limit_background_admission,
 				schedule->limit_total_admission, schedule->limit_entry_reference
+			);
+			(void)listener_metrics_line_append(&builder,
+				" refresh_started=%" PRIu64 " refresh_coalesced=%" PRIu64 " refresh_joined=%" PRIu64,
+				schedule->refresh_started, schedule->refresh_coalesced, schedule->refresh_joined
 			);
 			listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 		}

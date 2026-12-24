@@ -15,6 +15,7 @@
 /* section: headers (project) */
 #include "../log.h"
 #include "../resolver/cache.h"
+#include "../resolver/refresh.h"
 #include "../resolver/supervisor.h"
 #include "../timeutil.h"
 #include "context.h"
@@ -53,6 +54,9 @@ void listener_metrics_snapshot_output(listener_context *context, listener_metric
 	int saved_errno = errno;
 	listener_metrics_aggregate_snapshot snapshot;
 	if (listener_metrics_aggregate_snapshot_get(context, &snapshot)) {
+		resolver_refresh_metrics_get(context->refresh, now, &snapshot.refresh);
+		uint64_t saturated = snapshot.supervisor.saturation_total;
+		snapshot.supervisor.saturation_total = UINT64_MAX - saturated < snapshot.refresh.saturation_total ? UINT64_MAX : saturated + snapshot.refresh.saturation_total;
 		listener_metrics_output(&context->metrics_runtime, reason, &snapshot, log_filename, log_level, now);
 	} else {
 		listener_metrics_format_drop_record(&context->metrics_runtime);
