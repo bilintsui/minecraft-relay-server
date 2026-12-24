@@ -822,9 +822,13 @@ static bool waiter_test_srv_failover(const hosts_table *hosts, bool replace_owne
 	struct timespec deadline;
 	CHECK(route_waiter_deadline(waiter, &deadline) && deadline.tv_sec == start.tv_sec + LISTENER_ROUTE_WAIT_TIMEOUT_SEC && supervisor_mock.schedule_count == 5,
 		"SRV failover extended the deadline or scheduled extra lookups");
+	CHECK(route_waiter_supplements(waiter) == NULL, "backup DNS work became visible before snapshot extraction");
 	CHECK(route_waiter_snapshot_take(waiter, &snapshot) && !route_waiter_snapshot_take(waiter, &snapshot) && snapshot.srv_failover && snapshot.backup_count == 1
 		&& snapshot.srv_position == (replace_owner ? 0U : 3U) && snapshot.port == (replace_owner ? 25569 : 25568) && snapshot.backups[0].port == (replace_owner ? 25568 : 25569)
 		&& snapshot.srv_missing == replace_owner, "waiter lost the ordered plan or retried a transiently unavailable name on another port");
+	const route_endpoint_progress *missing = route_waiter_supplements(waiter);
+	CHECK(replace_owner ? missing && missing->supplement_count == 2 && missing->supplements[0] == 1 && missing->supplements[1] == 2 : missing == NULL,
+		"waiter exposed obsolete or missing supplement positions");
 	test_result = true;
 
 cleanup:

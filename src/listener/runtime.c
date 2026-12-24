@@ -446,6 +446,12 @@ static exit_code listener_loop(listener_context *context, listener_socket *liste
 			}
 #endif
 		}
+		/* Retire obsolete SRV reservations before a woken waiter can fill the new window. Dispatch refresh work after interactive requests. */
+		if (requests.resolver_ready && route_runtime.ready && context->refresh_enabled && !listener_refresh_reconcile(context, &route_now)) {
+			LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot reconcile DNS refresh demand: %s", strerror(errno));
+			exitcode = EXITCODE_INTERNAL;
+			break;
+		}
 		if (requests.resolver_ready && listener_dispatch_route_waiters(connections, listener, &events, listener_pid, context, &route_now) == -1) {
 			LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Connection route resolution failed: %s", strerror(errno));
 			exitcode = EXITCODE_INTERNAL;

@@ -18,12 +18,14 @@
 
 /* section: headers (project) */
 #include "../log.h"
+#include "../route/waiter.h"
 #include "../timeutil.h"
 #include "admission.h"
 #include "connection.h"
 #include "connection_route.h"
 #include "context.h"
 #include "events.h"
+#include "refresh.h"
 #ifdef LISTENER_TIMER_REARM_TEST
 #include "runtime_hooks.h"
 #endif
@@ -38,6 +40,10 @@
 static int listener_connection_apply_progress(listener_connection *connections, listener_connection *connection, listener_connection_progress progress, listener_socket *listener,
 	listener_events *events, pid_t listener_pid, listener_context *context, const struct timespec *now) {
 	if (progress == LISTENER_CONNECTION_READY) {
+		if (connection->waiter_status == ROUTE_WAITER_READY && connection->endpoint.srv_failover
+			&& !listener_refresh_supplement(context, &connection->endpoint, route_waiter_supplements(connection->waiter), now)) {
+			return -1;
+		}
 		switch (connection->dispatch) {
 			case LISTENER_CONNECTION_ROUTE_SHORT_LOCAL:
 			case LISTENER_CONNECTION_ROUTE_SHORT_WAIT:

@@ -476,3 +476,10 @@ bool route_waiter_snapshot_take(route_waiter *waiter, route_endpoint_snapshot *r
 	waiter->snapshot_taken = true;
 	return true;
 }
+
+const route_endpoint_progress *route_waiter_supplements(const route_waiter *waiter) {
+	if (waiter == NULL || waiter->status != ROUTE_WAITER_READY || !waiter->snapshot_taken || waiter->progress.supplement_count == 0) {
+		return NULL;
+	}
+	return &waiter->progress;
+}

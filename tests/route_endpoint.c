@@ -714,6 +714,50 @@ cleanup:
 	return test_result;
 }
 
+static bool endpoint_test_srv_lookups(const hosts_table *hosts) {
+	dns_srv_record records[] = {
+		{ .target = "host.target", .port = 25565 },
+		{ .target = "backup.example", .port = 25566 },
+		{ .target = "backup.example", .port = 25567 },
+		{ .target = "192.0.2.52", .port = 25568 }
+	};
+	const char *const ipv4[] = { "192.0.2.53" };
+	const struct timespec now = { .tv_sec = 370 };
+	const struct timespec expired = { .tv_sec = 375 };
+	p_proxy inbound = endpoint_proxy(AF_INET);
+	route_endpoint_snapshot snapshot = { 0 };
+	route_endpoint_progress progress = { 0 };
+	route_endpoint_requirements requirements;
+	endpoint_fixture fixture = { 0 };
+	route_binding_view binding;
+	route_resolution_target_view backup;
+	size_t destination;
+	bool test_result = false;
+	CHECK(endpoint_fixture_build(&fixture, hosts, &now) && endpoint_binding_get(&fixture, "failover", &binding, &destination)
+		&& endpoint_srv_publish(&fixture, binding.srv_entry, destination, records, 4, 30, &now)
+		&& endpoint_target_get(&fixture, destination, "backup.example", &backup) && endpoint_address_publish(backup.ipv4_entry, ipv4, 1, 30, &now), "cannot prepare partial backup");
+	CHECK(route_endpoint_evaluate((route_generation *)&fixture, "failover", &now, &inbound, NULL, &progress, &requirements, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+		&& snapshot.backup_count == 3 && !snapshot.srv_missing && progress.supplement_count == 1 && progress.supplements[0] == 1, "one missing family should register once across both ports");
+	route_endpoint_snapshot_destroy(&snapshot);
+	CHECK(endpoint_negative_publish(backup.ipv6_entry, &now, DNS_ADDRESS_LOOKUP_NODATA)
+		&& route_endpoint_evaluate((route_generation *)&fixture, "failover", &now, &inbound, NULL, &progress, &requirements, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+		&& progress.supplement_count == 0 && snapshot.backup_count == 3, "fresh NODATA still queued a supplement");
+	route_endpoint_snapshot_destroy(&snapshot);
+	CHECK(endpoint_address_publish(backup.ipv4_entry, ipv4, 1, 5, &now)
+		&& route_endpoint_evaluate((route_generation *)&fixture, "failover", &expired, &inbound, NULL, &progress, &requirements, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+		&& progress.supplement_count == 1 && progress.supplements[0] == 1 && snapshot.srv_missing && snapshot.backup_count == 1, "expired backup was skipped or duplicated");
+	route_endpoint_snapshot_destroy(&snapshot);
+	route_endpoint_overlay overlay = { .entry = backup.ipv4_entry, .status = ROUTE_ENDPOINT_OVERLAY_UNAVAILABLE };
+	CHECK(route_endpoint_evaluate((route_generation *)&fixture, "failover", &expired, &inbound, &overlay, &progress, &requirements, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+		&& progress.supplement_count == 1 && !snapshot.srv_missing, "transient negative suppressed a missing shared address");
+	test_result = true;
+
+cleanup:
+	route_endpoint_snapshot_destroy(&snapshot);
+	endpoint_fixture_destroy(&fixture);
+	return test_result;
+}
+
 /* section: functions (exported) */
 void *__real_calloc(size_t count, size_t size);
 
@@ -780,6 +824,7 @@ int main(void) {
 	CHECK(endpoint_test_srv_failover(hosts), "route-endpoint SRV failover tests failed");
 	CHECK(endpoint_test_srv_index(hosts), "route-endpoint SRV index tests failed");
 	CHECK(endpoint_test_srv_limit(hosts), "route-endpoint SRV limit tests failed");
+	CHECK(endpoint_test_srv_lookups(hosts), "route-endpoint SRV supplement tests failed");
 	test_result = EXIT_SUCCESS;
 
 cleanup:

@@ -62,6 +62,9 @@ typedef struct route_endpoint_overlay {
 typedef struct {
 	uint64_t order;
 	bool skipped[DNS_SRV_RECORD_LIMIT];
+	/* Ordered backup positions with missing DNS data. They stay with the waiter and never enter the dial snapshot. */
+	uint8_t supplement_count;
+	uint8_t supplements[DNS_SRV_RECORD_LIMIT];
 } route_endpoint_progress;
 typedef struct {
 	resolver_cache_entry *entry;

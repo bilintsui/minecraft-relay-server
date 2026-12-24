@@ -317,6 +317,24 @@ static route_endpoint_select_status route_endpoint_select_status_from_address(ro
 	}
 }
 
+static bool route_endpoint_srv_needs_address(const route_resolution_target_view *target, route_endpoint_address_status status, const route_endpoint_snapshot *candidate,
+	const route_endpoint_overlay *overlays, const struct timespec *now) {
+	if (target->source != ROUTE_RESOLUTION_TARGET_DNS) {
+		return false;
+	}
+	/* Without overlays, selection already proved both families fresh for a dual or positive/NODATA pair. */
+	if (overlays == NULL && status != ROUTE_ENDPOINT_ADDRESS_UNAVAILABLE) {
+		if (status == ROUTE_ENDPOINT_ADDRESS_PENDING) {
+			return true;
+		}
+		if (status != ROUTE_ENDPOINT_ADDRESS_OK || candidate->candidates != ROUTE_ENDPOINT_CANDIDATES_UNKNOWN) {
+			return false;
+		}
+	}
+	/* Event-local answers and unknown family evidence do not describe the shared cache. */
+	return resolver_cache_entry_fresh_status(target->ipv4_entry, now) == RESOLVER_CACHE_VIEW_EMPTY || resolver_cache_entry_fresh_status(target->ipv6_entry, now) == RESOLVER_CACHE_VIEW_EMPTY;
+}
+
 static route_endpoint_select_status route_endpoint_srv_record_select(const dns_srv_record *records, size_t record_count, const dns_srv_record **result) {
 	if (records == NULL || record_count == 0 || record_count > DNS_SRV_RECORD_LIMIT) {
 		return ROUTE_ENDPOINT_SELECT_BAD_ARGUMENT;
@@ -372,13 +390,15 @@ static route_endpoint_select_status route_endpoint_srv_select(const route_resolu
 		memset(progress, 0, sizeof(*progress));
 		progress->order = order->identity;
 	}
+	bool listed[DNS_SRV_RECORD_LIMIT] = { false };
 	bool selected = false;
+	progress->supplement_count = 0;
 	size_t backup_count = 0;
 	route_endpoint_backup backups[DNS_SRV_RECORD_LIMIT - 1];
 	route_endpoint_snapshot backup = { 0 };
 	for (size_t i = 0; i < order->count; i++) {
 		const route_srv_item *item = &order->items[i];
-		if (progress->skipped[item->name_position]) {
+		if (!selected && progress->skipped[item->name_position]) {
 			continue;
 		}
 		const dns_srv_record *record = &view->srv_records[item->record_index];
@@ -399,7 +419,12 @@ static route_endpoint_select_status route_endpoint_srv_select(const route_resolu
 			continue;
 		}
 		route_endpoint_snapshot *candidate = selected ? &backup : result;
-		route_endpoint_address_status status = route_endpoint_target_select(&target, family, now, overlays, selected ? NULL : requirements, candidate);
+		bool skipped = progress->skipped[item->name_position];
+		route_endpoint_address_status status = skipped ? ROUTE_ENDPOINT_ADDRESS_UNAVAILABLE : route_endpoint_target_select(&target, family, now, overlays, selected ? NULL : requirements, candidate);
+		if (selected && !listed[item->name_position] && route_endpoint_srv_needs_address(&target, status, candidate, overlays, now)) {
+			progress->supplements[progress->supplement_count++] = (uint8_t)i;
+			listed[item->name_position] = true;
+		}
 		if (status == ROUTE_ENDPOINT_ADDRESS_UNAVAILABLE) {
 			if (!selected) {
 				route_endpoint_select_status failure = route_endpoint_local_failure(overlays, target.ipv4_entry, target.ipv6_entry);

@@ -1124,8 +1124,7 @@ static bool supervisor_test_refresh_window(void) {
 		resolver_refresh_metrics_get(state, &now, &metrics);
 		CHECK(metrics.entries_current == 7 - i, "partially active name released or window filled without demand");
 	}
-	CHECK(resolver_refresh_supplement(state, owners[0], entries[8], entries[9], &now)
-		&& resolver_refresh_supplement(state, owners[1], entries[2], entries[3], &now), "window did not advance");
+	CHECK(resolver_refresh_supplement(state, owners[0], entries[8], entries[9], &now) && resolver_refresh_supplement(state, owners[1], entries[2], entries[3], &now), "window did not advance");
 	resolver_refresh_metrics_get(state, &now, &metrics);
 	CHECK(metrics.entries_current == 8 && metrics.pending_current == 7, "owners failed to share a key");
 	resolver_refresh_preserve(state, owners[1], entries[2]);
