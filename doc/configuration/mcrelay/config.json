@@ -6,6 +6,10 @@
   "metrics": {
     "interval": 0
   },
+  "dns_refresh": {
+    "mode": "off",
+    "active_seconds": 1800
+  },
   "listen": {
     "address": "::",
     "port": 25565,
@@ -36,6 +40,7 @@
         "mc2.example.com"
       ],
       "address": "mc.example2.com",
+      "dns_refresh": "off",
       "rewrite": false,
       "pheader": false,
       "pheader_version": 1,

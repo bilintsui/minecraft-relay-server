@@ -36,6 +36,20 @@
      */
     "interval": 0
   },
+  // Optional. Only mode and active_seconds are accepted. Both are optional and validated even in "off" mode.
+  "dns_refresh": {
+    /*
+     * Case-sensitive string, default "off". Initial warm-up and lookups for clients run in all modes.
+     * "active" refreshes DNS records for recently used routes and routes with live workers.
+     * "always" also refreshes idle routes. This increases DNS traffic even without clients.
+     * Refresh starts at or after expiry. Clients can still wait for DNS. Expired data is never served.
+     * Numeric addresses and hosts-file results need no DNS refresh.
+     */
+    "mode": "off",
+
+    // Integer seconds (60-86400, default 1800). The last worker's exit restarts the active window.
+    "active_seconds": 1800
+  },
   // Optional, bind settings
   "listen": {
     /*
@@ -135,6 +149,9 @@
         "mc2.example.com"
       ],
       "address": "mc.example2.com",
+      // Optional override for this route. Omit to inherit dns_refresh.mode.
+      // Use "always" here to keep just this SRV route refreshed when the global mode is "off".
+      "dns_refresh": "off",
       "rewrite": false,
       "pheader": false,
       "pheader_version": 1,

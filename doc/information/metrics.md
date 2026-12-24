@@ -160,6 +160,25 @@ route.requests_started = sum(route.outcome_*) + route.pending_current
 
 The last route identity is evaluated separately for `request_mode=short` and `request_mode=worker`. There is deliberately no corresponding identity between `requests_started` and `resolution_*`: failures before waiter creation have an outcome but no resolution classification.
 
+## DNS refresh
+The optional [DNS refresh settings](../configuration/mcrelay/config.jsonc) work independently of Metrics. The listener prewarms new routes and resolves client requests in all modes. The default `off` adds no proactive queries. `active` keeps a route eligible for `active_seconds` after a matching backend request or the last worker exit, and throughout a live session. `always` keeps it eligible even after long idle periods. Aliases and routes can share DNS records. One eligible route suffices to refresh a shared key.
+
+The listener schedules each stored SRV, A and AAAA answer at its own expiry, at least five seconds after completion. The same rule covers cacheable negative answers. An uncacheable answer such as TTL zero suspends repeated background lookups until new demand or reload. Failures back off for 5–300 seconds. Client requests can query immediately or join work in progress. They still have to wait when fresh data is unavailable.
+
+Pure refresh has lower priority than client lookups and generation warm-up. It requires two idle helpers and uses one, with a burst of eight dispatches and four more per second. A backlog waits outside supervisor job counts and dispatch-wait timings. Admitted pure refresh jobs count toward `jobs_background`. A client joining such a job promotes it to interactive priority.
+
+The following optional fields appear in order at the end of the existing schema-1 rows. The batch still contains 48 rows.
+
+| Row | Fields | Meaning |
+|---|---|---|
+| `capacity scope=supervisor` | `interests_refresh_current` | Outstanding refresh interests in supervisor jobs, at most one per key |
+| Same | `refresh_entries_current` | Distinct tracked DNS keys, including suspended keys |
+| Same | `refresh_pending_current`, `refresh_backoff_current` | Due keys awaiting admission and keys still waiting after failure, respectively |
+| Same | `refresh_completed_total`, `refresh_failed_total` | Completed refreshes with stored or transient results and failed refreshes, counted once per outcome. Deferral before dispatch adds neither. |
+| `schedule` | `refresh_started`, `refresh_coalesced`, `refresh_joined` | Background refresh creates a job, background refresh joins one, or an interactive request joins a job carrying refresh interest |
+
+For each query type, background `refresh_started` and `refresh_coalesced` are subsets of `started` and `coalesced`. Interactive `refresh_joined` is a subset of `coalesced`. The remaining combinations are zero. A join can involve a prewarm job as well. Use route wait durations and DNS attempt counts to evaluate the effect on clients.
+
 ## Connection results
 The existing Metrics configuration includes these optional schema-1 fields in the same 48 rows. Counters accumulate across reloads, including intervals with output disabled. Dimensions are limited to short STATUS/ping or long LOGIN/TRANSFER and the backend socket family. Clients, vhosts and individual destinations have no labels.
 
