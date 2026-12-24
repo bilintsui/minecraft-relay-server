@@ -19,6 +19,7 @@
 #include "../resolver/hosts.h"
 #include "../resolver/supervisor.h"
 #include "bindings.h"
+#include "srv.h"
 
 /* section: types */
 typedef struct route_resolution route_resolution;
@@ -93,6 +94,8 @@ route_resolution_completion_status route_resolution_completion_observe_with_supe
 size_t route_resolution_destination_count(const route_resolution *resolution);
 /* first_terminal is monotonic for READY gating; result and targets describe the generation's current route-level resolution state. */
 bool route_resolution_destination_get(const route_resolution *resolution, size_t destination_index, route_resolution_destination_view *result);
+/* Borrow the current answer's indices or rebuild in scratch for transient and unobserved answers. Valid until the next coordinator update. */
+const route_srv_order *route_resolution_destination_srv_order(const route_resolution *resolution, size_t destination_index, const dns_srv_record *records, size_t count, route_srv_order *scratch);
 /* Target views and all pointed-to data are borrowed until the coordinator is updated or destroyed. */
 bool route_resolution_destination_target_get(const route_resolution *resolution, size_t destination_index, size_t target_index, route_resolution_target_view *result);
 void route_resolution_destroy(route_resolution *resolution);

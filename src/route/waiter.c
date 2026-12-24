@@ -44,6 +44,7 @@ struct route_waiter {
 	route_waiter_entry entries[ROUTE_ENDPOINT_REQUIREMENT_LIMIT];
 	route_generation *generation;
 	p_proxy inbound_proxy;
+	route_endpoint_progress progress;
 	route_endpoint_snapshot snapshot;
 	bool snapshot_taken;
 	route_waiter_status status;
@@ -148,7 +149,7 @@ static route_waiter_completion_status route_waiter_entry_overlay_records_copy(ro
 	}
 	void *records = malloc(record_count * record_size);
 	if (records == NULL) {
-		entry->overlay.status = ROUTE_ENDPOINT_OVERLAY_UNAVAILABLE;
+		entry->overlay.status = ROUTE_ENDPOINT_OVERLAY_MEMORY;
 		return ROUTE_WAITER_COMPLETION_MEMORY;
 	}
 	memcpy(records, source, record_count * record_size);
@@ -164,6 +165,7 @@ static const route_endpoint_overlay *route_waiter_entry_overlays_link(route_wait
 			continue;
 		}
 		entry->overlay.entry = entry->entry;
+		entry->overlay.deadline = waiter->snapshot.srv_failover ? &waiter->deadline : NULL;
 		entry->overlay.next = head;
 		head = &entry->overlay;
 	}
@@ -225,6 +227,8 @@ static route_waiter_status route_waiter_status_from_endpoint(route_endpoint_sele
 			return ROUTE_WAITER_CONTRADICTORY;
 		case ROUTE_ENDPOINT_SELECT_LIMIT:
 			return ROUTE_WAITER_LIMIT;
+		case ROUTE_ENDPOINT_SELECT_MEMORY:
+			return ROUTE_WAITER_MEMORY;
 		case ROUTE_ENDPOINT_SELECT_NO_ROUTE:
 			return ROUTE_WAITER_NO_ROUTE;
 		case ROUTE_ENDPOINT_SELECT_PENDING:
@@ -274,10 +278,22 @@ route_waiter_completion_status route_waiter_completion_observe(route_waiter *wai
 	entry->completion_pending = false;
 	entry->interest = false;
 	route_waiter_entry_overlay_clear(entry);
-	if (timeutil_compare(&completion->response.completed_at, &waiter->deadline) > 0 || completion->publication != RESOLVER_CACHE_PUBLISH_TRANSIENT
-		|| completion->response.status != RESOLVER_IPC_LOOKUP_OK) {
-		entry->overlay.status = completion->publication == RESOLVER_CACHE_PUBLISH_STORED
-			&& timeutil_compare(&completion->response.completed_at, &waiter->deadline) <= 0 ? ROUTE_ENDPOINT_OVERLAY_NONE : ROUTE_ENDPOINT_OVERLAY_UNAVAILABLE;
+	bool late = timeutil_compare(&completion->response.completed_at, &waiter->deadline) > 0;
+	if (waiter->snapshot.srv_failover && late) {
+		/* A late answer cannot act as a terminal negative and authorize another target. */
+		entry->overlay.status = ROUTE_ENDPOINT_OVERLAY_LATE;
+		return ROUTE_WAITER_COMPLETION_OK;
+	}
+	if (waiter->snapshot.srv_failover && (completion->publication == RESOLVER_CACHE_PUBLISH_LIMIT || completion->response.status == RESOLVER_IPC_LOOKUP_LIMIT)) {
+		entry->overlay.status = ROUTE_ENDPOINT_OVERLAY_LIMIT;
+		return ROUTE_WAITER_COMPLETION_OK;
+	}
+	if (waiter->snapshot.srv_failover && (completion->publication == RESOLVER_CACHE_PUBLISH_MEMORY || completion->response.status == RESOLVER_IPC_LOOKUP_MEMORY)) {
+		entry->overlay.status = ROUTE_ENDPOINT_OVERLAY_MEMORY;
+		return ROUTE_WAITER_COMPLETION_OK;
+	}
+	if (late || completion->publication != RESOLVER_CACHE_PUBLISH_TRANSIENT || completion->response.status != RESOLVER_IPC_LOOKUP_OK) {
+		entry->overlay.status = completion->publication == RESOLVER_CACHE_PUBLISH_STORED && !late ? ROUTE_ENDPOINT_OVERLAY_NONE : ROUTE_ENDPOINT_OVERLAY_UNAVAILABLE;
 		return ROUTE_WAITER_COMPLETION_OK;
 	}
 	uint16_t query_type = completion->response.query_type;
@@ -358,6 +374,7 @@ route_waiter_destroy_status route_waiter_destroy(route_waiter *waiter, resolver_
 		route_waiter_destroy_status status = route_waiter_entry_clear(&waiter->entries[entry_index], supervisor, now);
 		result = route_waiter_destroy_status_merge(result, status);
 	}
+	route_endpoint_snapshot_destroy(&waiter->snapshot);
 	route_generation_release(waiter->generation);
 	free(waiter);
 	return result;
@@ -370,6 +387,7 @@ void route_waiter_dispose(route_waiter *waiter) {
 	for (size_t entry_index = 0; entry_index < ROUTE_ENDPOINT_REQUIREMENT_LIMIT; entry_index++) {
 		route_waiter_entry_dispose(&waiter->entries[entry_index]);
 	}
+	route_endpoint_snapshot_destroy(&waiter->snapshot);
 	route_generation_release(waiter->generation);
 	free(waiter);
 }
@@ -387,7 +405,8 @@ route_waiter_status route_waiter_progress(route_waiter *waiter, resolver_supervi
 	for (size_t iteration = 0; iteration < ROUTE_WAITER_PROGRESS_ITERATION_LIMIT; iteration++) {
 		route_endpoint_requirements requirements;
 		const route_endpoint_overlay *overlays = route_waiter_entry_overlays_link(waiter);
-		route_endpoint_select_status endpoint_status = route_endpoint_evaluate(waiter->generation, waiter->vhost, now, &waiter->inbound_proxy, overlays, &requirements, &waiter->snapshot);
+		route_endpoint_select_status endpoint_status = route_endpoint_evaluate(waiter->generation, waiter->vhost, now, &waiter->inbound_proxy, overlays, &waiter->progress, &requirements,
+			&waiter->snapshot);
 		route_waiter_status status = route_waiter_status_from_endpoint(endpoint_status);
 		if (status != ROUTE_WAITER_PENDING) {
 			return route_waiter_terminal_set(waiter, status, supervisor, now);
@@ -425,7 +444,11 @@ route_waiter_status route_waiter_progress(route_waiter *waiter, resolver_supervi
 					break;
 				case RESOLVER_SUPERVISOR_SCHEDULE_LIMIT:
 				case RESOLVER_SUPERVISOR_SCHEDULE_MEMORY:
-					entry->overlay.status = ROUTE_ENDPOINT_OVERLAY_UNAVAILABLE;
+					if (waiter->snapshot.srv_failover) {
+						entry->overlay.status = schedule_status == RESOLVER_SUPERVISOR_SCHEDULE_LIMIT ? ROUTE_ENDPOINT_OVERLAY_LIMIT : ROUTE_ENDPOINT_OVERLAY_MEMORY;
+					} else {
+						entry->overlay.status = ROUTE_ENDPOINT_OVERLAY_UNAVAILABLE;
+					}
 					reevaluate = true;
 					break;
 				case RESOLVER_SUPERVISOR_SCHEDULE_IO:
@@ -445,15 +468,11 @@ route_waiter_status route_waiter_progress(route_waiter *waiter, resolver_supervi
 }
 
 bool route_waiter_snapshot_take(route_waiter *waiter, route_endpoint_snapshot *result) {
-	if (result != NULL) {
-		memset(result, 0, sizeof(*result));
-	}
 	if (waiter == NULL || result == NULL || waiter->status == ROUTE_WAITER_PENDING || waiter->snapshot_taken
 		|| (waiter->status != ROUTE_WAITER_READY && waiter->snapshot.configured_address[0] == '\0' && waiter->snapshot.target_name[0] == '\0')) {
 		return false;
 	}
-	*result = waiter->snapshot;
-	memset(&waiter->snapshot, 0, sizeof(waiter->snapshot));
+	route_endpoint_snapshot_move(result, &waiter->snapshot);
 	waiter->snapshot_taken = true;
 	return true;
 }

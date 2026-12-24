@@ -23,6 +23,7 @@
 #include "../timeutil.h"
 #include "bindings.h"
 #include "prewarmer.h"
+#include "srv.h"
 
 /* section: headers (self) */
 #include "resolution.h"
@@ -70,6 +71,10 @@ typedef enum {
 	ROUTE_RESOLUTION_OPERATION_IO,
 	ROUTE_RESOLUTION_OPERATION_TIME
 } route_resolution_operation_status;
+typedef struct {
+	route_srv_order order;
+	dns_srv_record records[];
+} route_resolution_srv_answer;
 typedef struct route_resolution_target {
 	uint64_t hash;
 	struct route_resolution_target *hash_next;
@@ -101,7 +106,7 @@ typedef struct {
 	size_t immediate_positive_count;
 	size_t pending_count;
 	size_t positive_count;
-	dns_srv_record *records;
+	route_resolution_srv_answer *answer;
 	size_t record_count;
 	route_resolution_target **targets;
 	size_t target_count;
@@ -373,6 +378,20 @@ static route_prewarm_status route_resolution_schedule_status(resolver_supervisor
 	}
 }
 
+/* Cache replacement can occur before its observer runs. Compare order inputs, never borrowed pointers, timestamps or TTLs. */
+static bool route_resolution_srv_matches(const route_resolution_target_set *targets, const dns_srv_record *records, size_t count) {
+	if (targets->answer == NULL || targets->record_count != count) {
+		return false;
+	}
+	for (size_t i = 0; i < count; i++) {
+		const dns_srv_record *saved = &targets->answer->records[i];
+		if (saved->priority != records[i].priority || saved->weight != records[i].weight || saved->port != records[i].port || strcmp(saved->target, records[i].target) != 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
 static size_t route_resolution_target_bucket(const route_resolution *resolution, uint64_t hash) {
 	return (size_t)(hash % (uint64_t)resolution->bucket_count);
 }
@@ -499,22 +518,23 @@ static void route_resolution_target_set_destroy_data(route_resolution_target_set
 		return;
 	}
 	free(targets->dependencies);
-	free(targets->records);
+	free(targets->answer);
 	free(targets->targets);
 	memset(targets, 0, sizeof(*targets));
 }
 
-static bool route_resolution_target_set_name_add(route_resolution *resolution, route_resolution_target_set *targets, const char *name, route_resolution_target **result, bool *created) {
+static bool route_resolution_target_set_name_add(route_resolution *resolution, route_resolution_target_set *targets, const char *name, uint8_t *index, bool *created) {
 	route_resolution_target *target = route_resolution_target_create(resolution, name, created);
 	if (target == NULL) {
 		return false;
 	}
 	for (size_t target_index = 0; target_index < targets->target_count; target_index++) {
 		if (targets->targets[target_index] == target) {
-			*result = NULL;
+			*index = (uint8_t)target_index;
 			return true;
 		}
 	}
+	*index = (uint8_t)targets->target_count;
 	targets->targets[targets->target_count++] = target;
 	if (target->source == ROUTE_RESOLUTION_TARGET_DNS) {
 		route_resolution_dependency *ipv4_dependency = &targets->dependencies[targets->dependency_count++];
@@ -524,7 +544,6 @@ static bool route_resolution_target_set_name_add(route_resolution *resolution, r
 	} else {
 		targets->immediate_positive_count++;
 	}
-	*result = target;
 	return true;
 }
 
@@ -547,7 +566,7 @@ static bool route_resolution_target_set_build(route_resolution *resolution, cons
 	}
 	if (record_count == 0 || record_count > DNS_SRV_RECORD_LIMIT || record_count > SIZE_MAX / sizeof(*result->targets)
 		|| record_count > SIZE_MAX / 2U || record_count * 2U > SIZE_MAX / sizeof(*result->dependencies)
-		|| record_count > SIZE_MAX / sizeof(*result->records) || record_count > SIZE_MAX / sizeof(route_resolution_target *)) {
+		|| record_count > (SIZE_MAX - sizeof(*result->answer)) / sizeof(*records) || record_count > SIZE_MAX / sizeof(route_resolution_target *)) {
 		*failure_result = ROUTE_RESOLUTION_DESTINATION_UNAVAILABLE;
 		return false;
 	}
@@ -555,28 +574,31 @@ static bool route_resolution_target_set_build(route_resolution *resolution, cons
 	result->dependencies = calloc(record_count * 2U, sizeof(*result->dependencies));
 	route_resolution_target **new_targets = calloc(record_count, sizeof(*new_targets));
 	if (retain_records) {
-		result->records = calloc(record_count, sizeof(*result->records));
+		result->answer = calloc(1, sizeof(*result->answer) + record_count * sizeof(*records));
 	}
-	if (result->targets == NULL || result->dependencies == NULL || new_targets == NULL || (retain_records && result->records == NULL)) {
+	if (result->targets == NULL || result->dependencies == NULL || new_targets == NULL || (retain_records && result->answer == NULL)) {
 		free(new_targets);
 		route_resolution_target_set_destroy_data(result);
 		*failure_result = ROUTE_RESOLUTION_DESTINATION_UNAVAILABLE;
 		return false;
 	}
-	if (retain_records) {
-		memcpy(result->records, records, record_count * sizeof(*result->records));
-		result->record_count = record_count;
-	}
+	uint8_t mapping[DNS_SRV_RECORD_LIMIT];
 	size_t new_target_count = 0;
 	for (size_t record_index = 0; record_index < record_count; record_index++) {
-		route_resolution_target *target = NULL;
 		bool created = false;
-		if (!route_resolution_target_set_name_add(resolution, result, records[record_index].target, &target, &created)) {
+		if (!route_resolution_target_set_name_add(resolution, result, records[record_index].target, &mapping[record_index], &created)) {
 			goto fail;
 		}
 		if (created) {
-			new_targets[new_target_count++] = target;
+			new_targets[new_target_count++] = result->targets[mapping[record_index]];
 		}
+	}
+	if (retain_records) {
+		if (!route_srv_order_build(records, record_count, mapping, &result->answer->order)) {
+			goto fail;
+		}
+		memcpy(result->answer->records, records, record_count * sizeof(*records));
+		result->record_count = record_count;
 	}
 	*new_targets_result = new_targets;
 	*new_target_count_result = new_target_count;
@@ -931,10 +953,35 @@ bool route_resolution_destination_get(const route_resolution *resolution, size_t
 	result->first_terminal = destination->first_terminal;
 	result->pending_entry_count = destination->pending_entry_count;
 	result->result = destination->result;
-	result->srv_records = destination->targets.records;
+	result->srv_records = destination->targets.answer == NULL ? NULL : destination->targets.answer->records;
 	result->srv_record_count = destination->targets.record_count;
 	result->target_count = destination->targets.target_count;
 	return true;
+}
+
+const route_srv_order *route_resolution_destination_srv_order(const route_resolution *resolution, size_t destination_index, const dns_srv_record *records, size_t count, route_srv_order *scratch) {
+	if (resolution == NULL || destination_index >= resolution->destination_count || records == NULL) {
+		return NULL;
+	}
+	const route_resolution_target_set *targets = &resolution->destinations[destination_index].targets;
+	if (route_resolution_srv_matches(targets, records, count)) {
+		return &targets->answer->order;
+	}
+	if (!route_srv_order_build(records, count, NULL, scratch)) {
+		return NULL;
+	}
+	/* An overlay may be older than the current target set. Only resolve names that still belong to this destination. */
+	for (size_t i = 0; i < scratch->count; i++) {
+		route_srv_item *item = &scratch->items[i];
+		const char *name = records[item->record_index].target;
+		for (size_t j = 0; j < targets->target_count; j++) {
+			if (strcmp(targets->targets[j]->name, name) == 0) {
+				item->target_index = (uint8_t)j;
+				break;
+			}
+		}
+	}
+	return scratch;
 }
 
 bool route_resolution_destination_target_get(const route_resolution *resolution, size_t destination_index, size_t target_index, route_resolution_target_view *result) {

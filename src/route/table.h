@@ -50,6 +50,7 @@ typedef struct {
 	bool happy_eyeballs;
 	proxy_prefix pheader_version;
 	bool rewrite;
+	bool srv_failover;
 	const char *vhost;
 } route_view;
 

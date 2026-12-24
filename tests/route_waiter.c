@@ -171,13 +171,14 @@ static bool waiter_completion_srv(resolver_cache_entry *entry, const struct time
 
 static route_endpoint_select_status waiter_endpoint_select(route_generation *generation, const char *vhost, const struct timespec *now, const p_proxy *inbound_proxy, route_endpoint_snapshot *result) {
 	route_endpoint_requirements requirements;
-	return route_endpoint_evaluate(generation, vhost, now, inbound_proxy, NULL, &requirements, result);
+	return route_endpoint_evaluate(generation, vhost, now, inbound_proxy, NULL, NULL, &requirements, result);
 }
 
 static bool waiter_fixture_build(waiter_fixture *fixture, const hosts_table *hosts, const struct timespec *now) {
 	static const char json[] = "["
 		"{\"vhost\":[\"numeric\"],\"address\":\"192.0.2.10\",\"port\":25560,\"rewrite\":true,\"pheader\":true},"
 		"{\"vhost\":[\"dns\"],\"address\":\"dns.example\",\"port\":25562,\"rewrite\":true},"
+		"{\"vhost\":[\"failover\"],\"address\":\"service.example\",\"srv_failover\":true},"
 		"{\"vhost\":[\"srv\"],\"address\":\"service.example\",\"rewrite\":true}"
 	"]";
 	if (fixture == NULL || hosts == NULL || now == NULL) {
@@ -280,9 +281,8 @@ static bool waiter_test_arguments(const hosts_table *hosts) {
 		&& fixture.reference_count == 2, "valid waiter was not created or did not retain its generation");
 	struct timespec deadline;
 	CHECK(route_waiter_deadline(waiter, &deadline) && deadline.tv_sec == now.tv_sec + LISTENER_ROUTE_WAIT_TIMEOUT_SEC && deadline.tv_nsec == now.tv_nsec, "waiter absolute deadline was incorrect");
-	route_endpoint_snapshot snapshot;
-	memset(&snapshot, 0xA5, sizeof(snapshot));
-	CHECK(!route_waiter_snapshot_take(waiter, &snapshot) && snapshot.generation_identity == 0, "pending waiter exposed a snapshot");
+	route_endpoint_snapshot snapshot = { .generation_identity = 23 };
+	CHECK(!route_waiter_snapshot_take(waiter, &snapshot) && snapshot.generation_identity == 23, "pending waiter modified the snapshot destination");
 	CHECK(route_waiter_completion_observe(NULL, NULL) == ROUTE_WAITER_COMPLETION_BAD_ARGUMENT, "invalid completion-observe arguments were accepted");
 	CHECK(route_waiter_destroy(waiter, NULL, NULL) == ROUTE_WAITER_DESTROY_OK && fixture.reference_count == 1
 		&& route_waiter_destroy(NULL, NULL, NULL) == ROUTE_WAITER_DESTROY_OK,
@@ -380,7 +380,7 @@ static bool waiter_test_dns(const hosts_table *hosts) {
 	CHECK(route_waiter_progress(waiter, supervisor, &completed_at) == ROUTE_WAITER_READY && supervisor_mock.release_count == 1
 		&& supervisor_mock.released[0] == binding.ipv6_entry, "alternate-family success did not release the pending preferred-family interest");
 	route_endpoint_snapshot snapshot;
-	route_endpoint_snapshot duplicate;
+	route_endpoint_snapshot duplicate = { 0 };
 	CHECK(route_waiter_snapshot_take(waiter, &snapshot) && !route_waiter_snapshot_take(waiter, &duplicate)
 		&& duplicate.generation_identity == 0 && waiter_address_equal(&snapshot.address, AF_INET, "192.0.2.41"),
 		"waiter transient overlay was not copied into a one-shot endpoint snapshot");
@@ -416,6 +416,16 @@ static bool waiter_test_errors(const hosts_table *hosts) {
 		&& route_waiter_progress(waiter, supervisor, &now) == ROUTE_WAITER_UNAVAILABLE
 		&& route_waiter_destroy(waiter, supervisor, &now) == ROUTE_WAITER_DESTROY_OK,
 		"local interactive memory failure did not make only the route unavailable");
+	waiter = NULL;
+	waiter_mock_reset(RESOLVER_SUPERVISOR_SCHEDULE_LIMIT);
+	CHECK(route_waiter_create((route_generation *)&fixture, "failover", &inbound, &now, &waiter) == ROUTE_WAITER_CREATE_OK
+		&& route_waiter_progress(waiter, supervisor, &now) == ROUTE_WAITER_LIMIT && route_waiter_destroy(waiter, supervisor, &now) == ROUTE_WAITER_DESTROY_OK,
+		"local SRV admission failure was treated as a DNS negative");
+	waiter = NULL;
+	waiter_mock_reset(RESOLVER_SUPERVISOR_SCHEDULE_MEMORY);
+	CHECK(route_waiter_create((route_generation *)&fixture, "failover", &inbound, &now, &waiter) == ROUTE_WAITER_CREATE_OK
+		&& route_waiter_progress(waiter, supervisor, &now) == ROUTE_WAITER_MEMORY && route_waiter_destroy(waiter, supervisor, &now) == ROUTE_WAITER_DESTROY_OK,
+		"local SRV memory pressure was treated as a DNS negative");
 	waiter = NULL;
 	waiter_mock_reset(RESOLVER_SUPERVISOR_SCHEDULE_IO);
 	CHECK(route_waiter_create((route_generation *)&fixture, "dns", &inbound, &now, &waiter) == ROUTE_WAITER_CREATE_OK
@@ -757,6 +767,73 @@ cleanup:
 	return test_result;
 }
 
+static bool waiter_test_srv_failover(const hosts_table *hosts, bool replace_owner, route_waiter_status expected) {
+	dns_srv_record records[] = {
+		{ .target = "first.example", .port = 25565 },
+		{ .target = "second.example", .port = 25566 },
+		{ .target = "first.example", .port = 25567 },
+		{ .target = "192.0.2.80", .port = 25568 },
+		{ .target = "192.0.2.81", .port = 25569 }
+	};
+	bool test_result = false;
+	waiter_fixture fixture;
+	const struct timespec start = { .tv_sec = 100 };
+	const struct timespec now = { .tv_sec = 105 };
+	const struct timespec late = { .tv_sec = 111 };
+	p_proxy inbound = waiter_proxy(AF_INET6);
+	route_waiter *waiter = NULL;
+	route_endpoint_snapshot snapshot = { 0 };
+	route_binding_view binding;
+	size_t destination;
+	resolver_supervisor *supervisor = (resolver_supervisor *)&supervisor_mock;
+	resolver_supervisor_completion completion;
+	waiter_mock_reset(RESOLVER_SUPERVISOR_SCHEDULE_STARTED);
+	CHECK(waiter_fixture_build(&fixture, hosts, &start) && waiter_binding_get(&fixture, "failover", &binding, &destination)
+		&& route_waiter_create((route_generation *)&fixture, "failover", &inbound, &start, &waiter) == ROUTE_WAITER_CREATE_OK
+		&& route_waiter_progress(waiter, supervisor, &start) == ROUTE_WAITER_PENDING && supervisor_mock.schedule_count == 1, "cannot start failover waiter");
+	CHECK(waiter_completion_srv(binding.srv_entry, &now, records, 5, &completion) && waiter_completion_observe(&fixture, waiter, &completion, &now)
+		&& route_waiter_progress(waiter, supervisor, &now) == ROUTE_WAITER_PENDING && supervisor_mock.schedule_count == 3, "SRV waiter eagerly queried backup addresses");
+	for (size_t i = 0; i < (replace_owner ? 1U : 2U); i++) {
+		route_resolution_target_view target;
+		dns_address_record record;
+		CHECK(waiter_target_get(&fixture, destination, records[i].target, &target)
+			&& waiter_completion_address(target.ipv6_entry, RESOLVER_CACHE_PUBLISH_TRANSIENT, RESOLVER_IPC_LOOKUP_NODATA, &now, NULL, &record, &completion)
+			&& waiter_completion_observe(&fixture, waiter, &completion, &now) && route_waiter_progress(waiter, supervisor, &now) == ROUTE_WAITER_PENDING
+			&& supervisor_mock.schedule_count == 3 + 2 * i, "SRV waiter skipped a target while one family was pending");
+		if (i == 1 && expected != ROUTE_WAITER_READY) {
+			const struct timespec *completed_at = expected == ROUTE_WAITER_TIMEOUT ? &late : &now;
+			resolver_cache_publish_status publication = expected == ROUTE_WAITER_MEMORY ? RESOLVER_CACHE_PUBLISH_MEMORY : RESOLVER_CACHE_PUBLISH_TRANSIENT;
+			CHECK(waiter_completion_address(target.ipv4_entry, publication, RESOLVER_IPC_LOOKUP_NODATA, completed_at, NULL, &record, &completion)
+				&& waiter_completion_observe(&fixture, waiter, &completion, completed_at) && route_waiter_progress(waiter, supervisor, completed_at) == expected
+				&& supervisor_mock.schedule_count == 5, "late or locally failed completion incorrectly advanced to a warm SRV target");
+			test_result = true;
+			goto cleanup;
+		}
+		CHECK(waiter_completion_address(target.ipv4_entry, RESOLVER_CACHE_PUBLISH_TRANSIENT, RESOLVER_IPC_LOOKUP_NOT_FOUND, &now, NULL, &record, &completion)
+			&& waiter_completion_observe(&fixture, waiter, &completion, &now)
+			&& route_waiter_progress(waiter, supervisor, &now) == (i == 0 ? ROUTE_WAITER_PENDING : ROUTE_WAITER_READY)
+			&& supervisor_mock.schedule_count == 5, "transient negatives restarted earlier SRV address work");
+	}
+	if (replace_owner) {
+		records[0] = records[4];
+		CHECK(waiter_completion_srv(binding.srv_entry, &now, records, 5, &completion) && waiter_completion_observe(&fixture, waiter, &completion, &now)
+			&& route_waiter_progress(waiter, supervisor, &now) == ROUTE_WAITER_READY && supervisor_mock.release_count == 2, "replacement SRV answer retained obsolete progress or interests");
+	}
+	struct timespec deadline;
+	CHECK(route_waiter_deadline(waiter, &deadline) && deadline.tv_sec == start.tv_sec + LISTENER_ROUTE_WAIT_TIMEOUT_SEC && supervisor_mock.schedule_count == 5,
+		"SRV failover extended the deadline or scheduled extra lookups");
+	CHECK(route_waiter_snapshot_take(waiter, &snapshot) && !route_waiter_snapshot_take(waiter, &snapshot) && snapshot.srv_failover && snapshot.backup_count == 1
+		&& snapshot.srv_position == (replace_owner ? 0U : 3U) && snapshot.port == (replace_owner ? 25569 : 25568) && snapshot.backups[0].port == (replace_owner ? 25568 : 25569)
+		&& snapshot.srv_missing == replace_owner, "waiter lost the ordered plan or retried a transiently unavailable name on another port");
+	test_result = true;
+
+cleanup:
+	route_waiter_destroy(waiter, supervisor, &now);
+	waiter_fixture_destroy(&fixture);
+	route_endpoint_snapshot_destroy(&snapshot);
+	return test_result;
+}
+
 /* section: functions (exported) */
 resolver_supervisor_release_status __wrap_resolver_supervisor_entry_background_release(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now) {
 	(void)supervisor;
@@ -850,6 +927,8 @@ int main(void) {
 	CHECK(waiter_test_release_statuses(hosts), "route-waiter release-status tests failed");
 	CHECK(waiter_test_release_progress(hosts), "route-waiter release-progress tests failed");
 	CHECK(waiter_test_srv(hosts, true) && waiter_test_srv(hosts, false), "route-waiter SRV tests failed");
+	CHECK(waiter_test_srv_failover(hosts, false, ROUTE_WAITER_READY) && waiter_test_srv_failover(hosts, true, ROUTE_WAITER_READY)
+		&& waiter_test_srv_failover(hosts, false, ROUTE_WAITER_MEMORY) && waiter_test_srv_failover(hosts, false, ROUTE_WAITER_TIMEOUT), "route-waiter SRV failover tests failed");
 	test_result = EXIT_SUCCESS;
 
 cleanup:

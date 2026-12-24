@@ -93,6 +93,8 @@ static bool route_test_invalid(void) {
 		"[{\"vhost\":[],\"address\":1}]",
 		"[{\"vhost\":\"example\",\"address\":\"target\"}]",
 		"[{\"vhost\":[],\"address\":\"target\",\"port\":-1}]",
+		"[{\"vhost\":[],\"address\":\"target\",\"srv_failover\":1}]",
+		"[{\"vhost\":[],\"address\":\"target\",\"srv_failover\":true,\"port\":0}]",
 		"[{\"vhost\":[],\"address\":\"target\",\"port\":65536}]"
 	};
 	bool test_result = false;
@@ -153,7 +155,7 @@ static bool route_test_routes(void) {
 		"{\"vhost\":[\"name-a.example\"],\"address\":\"Example.COM.\",\"port\":25566},"
 		"{\"vhost\":[\"name-b.example\"],\"address\":\"example.com\",\"port\":25566},"
 		"{\"vhost\":[\"srv-a.example\"],\"address\":\"Example.COM.\"},"
-		"{\"vhost\":[\"srv-b.example\"],\"address\":\"example.com\"},"
+		"{\"vhost\":[\"srv-b.example\"],\"address\":\"example.com\",\"srv_failover\":true},"
 		"{\"vhost\":[\"other-port.example\"],\"address\":\"example.com\",\"port\":25567},"
 		"{\"vhost\":[\"odd.\"],\"address\":\"bad name\",\"port\":25565},"
 		"{\"vhost\":[],\"address\":\"unused.example\",\"port\":25565}"
@@ -184,6 +186,8 @@ static bool route_test_routes(void) {
 	CHECK(destination.numeric_address.family == 0 && destination.numeric_address.err == NET_OK, "name destination retained numeric-parser error state");
 	CHECK(route_table_destination_get(table, 3, &destination) && !destination.numeric && strcmp(destination.query_name, "_minecraft._tcp.example.com") == 0 && destination.port == 0 && destination.srv,
 		"SRV owner was not prepared exactly");
+	CHECK(route_table_find(table, "srv-a.example", &route) && route.destination_index == 3 && !route.srv_failover
+		&& route_table_find(table, "srv-b.example", &route) && route.destination_index == 3 && route.srv_failover, "SRV aliases did not retain independent failover settings");
 	CHECK(route_table_destination_get(table, 4, &destination) && !destination.numeric && strcmp(destination.query_name, "example.com") == 0 && destination.port == 25567,
 		"different explicit ports were incorrectly deduplicated");
 	CHECK(route_table_destination_get(table, 5, &destination) && !destination.numeric && strcmp(destination.query_name, "bad name") == 0,

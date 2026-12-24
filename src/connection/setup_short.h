@@ -39,7 +39,7 @@ typedef struct {
 } connection_setup_short_plan;
 
 /* section: functions (exported) */
-/* The plan owns its request and response buffers and contains no borrowed snapshot or configuration pointer. */
+/* The plan owns its buffers. Any backup array belongs to the connection and must outlive setup and logging. */
 void connection_setup_short_destroy(connection_setup_short_plan *plan);
 /* The initial packet is copied into an exact-size request allocation when the action is CONNECT. */
 connection_setup_short_action connection_setup_short_prepare(connection_setup_short_plan *plan, const connection_setup_snapshot *snapshot, net_addrbundle inbound_address,

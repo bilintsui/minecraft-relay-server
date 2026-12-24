@@ -49,6 +49,7 @@ typedef struct {
 	bool happy_eyeballs;
 	proxy_prefix pheader_version;
 	bool rewrite;
+	bool srv_failover;
 	char *vhost;
 } route_entry;
 struct route_table {
@@ -163,9 +164,11 @@ static bool route_proxy_count(const cJSON *proxy, size_t *destination_capacity, 
 	const cJSON *item = NULL;
 	cJSON_ArrayForEach(item, proxy) {
 		const cJSON *address = cJSON_GetObjectItemCaseSensitive(item, "address");
+		const cJSON *failover = cJSON_GetObjectItemCaseSensitive(item, "srv_failover");
 		const cJSON *port = cJSON_GetObjectItemCaseSensitive(item, "port");
 		const cJSON *vhosts = cJSON_GetObjectItemCaseSensitive(item, "vhost");
-		if (!cJSON_IsString(address) || !cJSON_IsArray(vhosts) || (port != NULL && (!cJSON_IsNumber(port) || port->valueint < 0 || port->valueint > UINT16_MAX))) {
+		if (!cJSON_IsString(address) || !cJSON_IsArray(vhosts) || (port != NULL && (!cJSON_IsNumber(port) || port->valueint < 0 || port->valueint > UINT16_MAX))
+			|| (failover != NULL && (!cJSON_IsBool(failover) || (port != NULL && cJSON_IsTrue(failover))))) {
 			return false;
 		}
 		size_t item_route_count = 0;
@@ -373,6 +376,7 @@ route_table_build_status route_table_build(const conf *source, route_table **res
 			route->happy_eyeballs = !cJSON_IsFalse(racing);
 			route->pheader_version = version;
 			route->rewrite = route_bool_read(cJSON_GetObjectItemCaseSensitive(proxy, "rewrite"));
+			route->srv_failover = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(proxy, "srv_failover"));
 			table->route_count++;
 		}
 	}
@@ -448,6 +452,7 @@ bool route_table_route_get(const route_table *table, size_t route_index, route_v
 	result->happy_eyeballs = route->happy_eyeballs;
 	result->pheader_version = route->pheader_version;
 	result->rewrite = route->rewrite;
+	result->srv_failover = route->srv_failover;
 	result->vhost = route->vhost;
 	return true;
 }

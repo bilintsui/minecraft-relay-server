@@ -50,6 +50,7 @@ typedef enum {
 	CONNECTION_SETUP_ROUTE_UNAVAILABLE
 } connection_setup_route_status;
 typedef struct {
+	/* The connection owns the optional immutable backups. No route, generation or DNS references survive handoff. */
 	route_endpoint_snapshot endpoint;
 	char icon_b64[CONF_ICON_B64MAX + 1U];
 	char log_filename[PATH_MAX];
@@ -66,7 +67,6 @@ typedef enum {
 } connection_setup_status;
 
 /* section: functions (exported) */
-/* The snapshot is a self-contained value with no config, route, cache, resolution, or DNS-record pointers. */
 bool connection_setup_address_valid(const net_addr *address);
 bool connection_setup_bundle_valid(const net_addrbundle *address);
 const char *connection_setup_destination(const route_endpoint_snapshot *endpoint);

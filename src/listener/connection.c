@@ -29,6 +29,7 @@
 #include "../network.h"
 #include "../protocol/handshake.h"
 #include "../resolver/supervisor.h"
+#include "../route/endpoint.h"
 #include "../route/generation.h"
 #include "../route/table.h"
 #include "../route/waiter.h"
@@ -220,6 +221,7 @@ bool listener_connection_destroy(listener_connection **connections, listener_con
 		close(target->upstream_fd);
 	}
 	connection_setup_short_destroy(&target->short_plan);
+	route_endpoint_snapshot_destroy(&target->endpoint);
 	if (target->upstream_buffer_owned) {
 		free(target->upstream_buffer.data);
 	}
@@ -355,6 +357,7 @@ bool listener_connection_snapshot_prepare(const listener_connection *connection,
 	if (connection->state == LISTENER_CONNECTION_INITIAL) {
 		result->route_status = CONNECTION_SETUP_ROUTE_BYPASS;
 	} else {
+		/* Setup borrows the immutable backup array from this connection through the final dial decision. */
 		result->endpoint = connection->endpoint;
 		switch (connection->waiter_status) {
 			case ROUTE_WAITER_READY:
@@ -441,7 +444,7 @@ void listener_connections_close_except(listener_connection *connections, const l
 			close(connection->socket_fd);
 		}
 		close(connection->timer_fd);
-		for (size_t i = 0; i < connection->short_observation.result.count; i++) {
+		for (size_t i = 0; connection->dial.pending && i < ROUTE_CANDIDATE_LIMIT; i++) {
 			if (connection->dial.sockets[i] >= 0) {
 				close(connection->dial.sockets[i]);
 			}

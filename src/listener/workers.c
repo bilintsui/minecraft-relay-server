@@ -30,6 +30,7 @@
 #include "../resolver/cache.h"
 #include "../resolver/refresh.h"
 #include "../resolver/supervisor.h"
+#include "../route/endpoint.h"
 #include "../timeutil.h"
 #include "connection.h"
 #include "context.h"
@@ -171,8 +172,9 @@ static void listener_worker_refusal_log(listener_context *context) {
 	workers->refusal_logged_at = now;
 }
 
-static exit_code listener_worker_run(int client_fd, net_addrbundle client, const uint8_t *inbound, size_t inbound_size,
-	const connection_setup_snapshot *snapshot, listener_socket *listener, listener_events *events, pid_t listener_pid, listener_context *context, uint64_t id) {
+static exit_code listener_worker_run(listener_connection *connection, net_addrbundle client, const connection_setup_snapshot *snapshot, listener_socket *listener,
+	listener_events *events, pid_t listener_pid, listener_context *context, uint64_t id) {
+	int client_fd = connection->socket_fd;
 	if (prctl(PR_SET_NAME, LISTENER_WORKER_PROCESS_NAME) == -1) {
 		CONNECTION_SETUP_LOG(snapshot, MKSYS_LEVEL_WARNING, "Cannot set worker process name: %s", strerror(errno));
 	}
@@ -202,7 +204,9 @@ static exit_code listener_worker_run(int client_fd, net_addrbundle client, const
 	char fields[LISTENER_WORKER_LOG_FIELDS_SIZE];
 	listener_worker_log_fields(&context->workers, getpid(), id, fields);
 	connection_setup_long_request request = { .snapshot = snapshot, .source = &client, .log_fields = fields };
-	connection_setup_long_status setup_status = connection_setup_long_prepared(client_fd, &socket_outbound, &request, inbound, inbound_size, seed, &seed_size, &observation);
+	connection_setup_long_status setup_status = connection_setup_long_prepared(client_fd, &socket_outbound, &request,
+		connection->inbound, connection->inbound_size, seed, &seed_size, &observation);
+	route_endpoint_snapshot_destroy(&connection->endpoint);
 	listener_worker_result result = { .setup = setup_status };
 	if (setup_status == CONNECTION_SETUP_LONG_GAME || setup_status == CONNECTION_SETUP_LONG_TRANSFER) {
 		connection_observation_relay_begin(&observation);
@@ -290,7 +294,7 @@ listener_connection_progress listener_workers_dispatch(listener_connection *conn
 	free(log_filename);
 	log_file_follow(NULL);
 	listener_connections_close_except(connections, connection);
-	_exit(listener_worker_run(connection->socket_fd, client, connection->inbound, connection->inbound_size, &snapshot, listener, events, listener_pid, context, id));
+	_exit(listener_worker_run(connection, client, &snapshot, listener, events, listener_pid, context, id));
 }
 
 int listener_workers_reap(listener_context *context, bool stopping) {

@@ -11,6 +11,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -20,11 +21,13 @@
 #include "../protocol/proxy.h"
 #include "../resolver/cache.h"
 #include "../resolver/dns.h"
+#include "../resolver/util.h"
 #include "../timeutil.h"
 #include "bindings.h"
 #include "candidates.h"
 #include "generation.h"
 #include "resolution.h"
+#include "srv.h"
 #include "table.h"
 
 /* section: headers (self) */
@@ -38,6 +41,11 @@ typedef enum {
 	ROUTE_ENDPOINT_ADDRESS_PENDING,
 	ROUTE_ENDPOINT_ADDRESS_UNAVAILABLE
 } route_endpoint_address_status;
+typedef struct {
+	const dns_srv_record *record;
+	route_endpoint_candidates candidates;
+	route_candidates dial;
+} route_endpoint_backup;
 
 /* section: functions (local) */
 static route_endpoint_candidates route_endpoint_address_candidates(sa_family_t family) {
@@ -64,6 +72,57 @@ static route_endpoint_address_status route_endpoint_addresses_select(const net_a
 	return ROUTE_ENDPOINT_ADDRESS_OK;
 }
 
+static bool route_endpoint_string_copy(char *destination, size_t destination_size, const char *source) {
+	if (destination == NULL || destination_size == 0 || source == NULL) {
+		return false;
+	}
+	size_t source_size = strlen(source);
+	if (source_size >= destination_size) {
+		return false;
+	}
+	memcpy(destination, source, source_size + 1U);
+	return true;
+}
+
+static route_endpoint_select_status route_endpoint_backups_copy(route_endpoint_snapshot *result, const route_endpoint_backup *backups, size_t count) {
+	if (count == 0) {
+		return ROUTE_ENDPOINT_SELECT_OK;
+	}
+	size_t offset;
+	if (!resolver_size_multiply(count, sizeof(*result->backups), &offset)) {
+		return ROUTE_ENDPOINT_SELECT_LIMIT;
+	}
+	size_t size = offset;
+	for (size_t i = 0; i < count; i++) {
+		size_t length = strlen(backups[i].record->target) + 1U;
+		if (length > ROUTE_ENDPOINT_TEXT_SIZE || !resolver_size_add(&size, length)) {
+			return ROUTE_ENDPOINT_SELECT_LIMIT;
+		}
+	}
+	result->backups = calloc(1, size);
+	if (result->backups == NULL) {
+		return ROUTE_ENDPOINT_SELECT_MEMORY;
+	}
+	for (size_t i = 0; i < count; i++) {
+		route_endpoint_target *target = &result->backups[i];
+		const char *name = backups[i].record->target;
+		size_t length = strlen(name) + 1U;
+		target->name_offset = offset;
+		memcpy((char *)result->backups + offset, name, length);
+		offset += length;
+		target->port = backups[i].record->port;
+		target->candidates = backups[i].candidates;
+		target->dial = backups[i].dial;
+	}
+	result->backup_count = count;
+	return ROUTE_ENDPOINT_SELECT_OK;
+}
+
+static bool route_endpoint_cache_late(const resolver_cache_entry *entry, const route_endpoint_overlay *overlays) {
+	struct timespec completed_at, expires_at;
+	return overlays != NULL && overlays->deadline != NULL && resolver_cache_entry_deadlines(entry, &completed_at, &expires_at) && timeutil_compare(&completed_at, overlays->deadline) > 0;
+}
+
 static route_endpoint_candidates route_endpoint_cache_candidates(sa_family_t selected, const resolver_cache_entry *other, const struct timespec *now, const route_endpoint_overlay *overlays) {
 	/* Selection already validated the overlay chain. An unavailable overlay can indicate a scheduling failure. */
 	for (const route_endpoint_overlay *overlay = overlays; overlay != NULL; overlay = overlay->next) {
@@ -75,6 +134,9 @@ static route_endpoint_candidates route_endpoint_cache_candidates(sa_family_t sel
 		}
 		return overlay->status == ROUTE_ENDPOINT_OVERLAY_POSITIVE && overlay->address_count > 0 ? ROUTE_ENDPOINT_CANDIDATES_DUAL : ROUTE_ENDPOINT_CANDIDATES_UNKNOWN;
 	}
+	if (route_endpoint_cache_late(other, overlays)) {
+		return ROUTE_ENDPOINT_CANDIDATES_UNKNOWN;
+	}
 	switch (resolver_cache_entry_fresh_status(other, now)) {
 		case RESOLVER_CACHE_VIEW_FRESH_POSITIVE:
 			return ROUTE_ENDPOINT_CANDIDATES_DUAL;
@@ -85,7 +147,7 @@ static route_endpoint_candidates route_endpoint_cache_candidates(sa_family_t sel
 	}
 }
 
-static bool route_endpoint_entry_view(resolver_cache_entry *entry, const struct timespec *now, const route_endpoint_overlay *overlays, resolver_cache_view *result) {
+static bool route_endpoint_entry_view(resolver_cache_entry *entry, const struct timespec *now, const route_endpoint_overlay *overlays, bool passive, resolver_cache_view *result) {
 	if (result != NULL) {
 		memset(result, 0, sizeof(*result));
 	}
@@ -107,9 +169,17 @@ static bool route_endpoint_entry_view(resolver_cache_entry *entry, const struct 
 		return false;
 	}
 	if (match == NULL || match->status == ROUTE_ENDPOINT_OVERLAY_NONE) {
+		if ((passive && resolver_cache_entry_fresh_status(entry, now) == RESOLVER_CACHE_VIEW_EMPTY) || route_endpoint_cache_late(entry, overlays)) {
+			result->status = RESOLVER_CACHE_VIEW_EMPTY;
+			return true;
+		}
 		return resolver_cache_entry_view(entry, now, result);
 	}
-	if (match->status == ROUTE_ENDPOINT_OVERLAY_UNAVAILABLE) {
+	if (match->status == ROUTE_ENDPOINT_OVERLAY_LATE) {
+		result->status = RESOLVER_CACHE_VIEW_EMPTY;
+		return true;
+	}
+	if (match->status != ROUTE_ENDPOINT_OVERLAY_POSITIVE) {
 		result->status = RESOLVER_CACHE_VIEW_FRESH_NODATA;
 		return true;
 	}
@@ -119,6 +189,20 @@ static bool route_endpoint_entry_view(resolver_cache_entry *entry, const struct 
 	result->srv_record_count = match->srv_record_count;
 	result->status = RESOLVER_CACHE_VIEW_FRESH_POSITIVE;
 	return true;
+}
+
+static route_endpoint_select_status route_endpoint_local_failure(const route_endpoint_overlay *overlays, const resolver_cache_entry *first, const resolver_cache_entry *second) {
+	for (const route_endpoint_overlay *overlay = overlays; overlay != NULL; overlay = overlay->next) {
+		if (overlay->entry == first || overlay->entry == second) {
+			if (overlay->status == ROUTE_ENDPOINT_OVERLAY_LIMIT) {
+				return ROUTE_ENDPOINT_SELECT_LIMIT;
+			}
+			if (overlay->status == ROUTE_ENDPOINT_OVERLAY_MEMORY) {
+				return ROUTE_ENDPOINT_SELECT_MEMORY;
+			}
+		}
+	}
+	return ROUTE_ENDPOINT_SELECT_UNAVAILABLE;
 }
 
 static bool route_endpoint_requirement_add(route_endpoint_requirements *requirements, resolver_cache_entry *entry, bool pending) {
@@ -162,10 +246,10 @@ static route_endpoint_address_status route_endpoint_cache_family_select(resolver
 		return ROUTE_ENDPOINT_ADDRESS_BAD_ARGUMENT;
 	}
 	resolver_cache_view view;
-	if (!route_endpoint_entry_view(entry, now, overlays, &view)) {
+	if (!route_endpoint_entry_view(entry, now, overlays, requirements == NULL, &view)) {
 		return ROUTE_ENDPOINT_ADDRESS_BAD_ARGUMENT;
 	}
-	if (!route_endpoint_requirement_add(requirements, entry, view.status == RESOLVER_CACHE_VIEW_EMPTY)) {
+	if (requirements != NULL && !route_endpoint_requirement_add(requirements, entry, view.status == RESOLVER_CACHE_VIEW_EMPTY)) {
 		return ROUTE_ENDPOINT_ADDRESS_LIMIT;
 	}
 	if (view.status == RESOLVER_CACHE_VIEW_EMPTY) {
@@ -192,7 +276,7 @@ static route_endpoint_address_status route_endpoint_cache_select(resolver_cache_
 		if (result->candidates == ROUTE_ENDPOINT_CANDIDATES_DUAL) {
 			resolver_cache_view view;
 			sa_family_t other = preferred_family == AF_INET ? AF_INET6 : AF_INET;
-			if (!route_endpoint_entry_view(alternate_entry, now, overlays, &view) || route_endpoint_cache_addresses(&view, other, &second) != ROUTE_ENDPOINT_ADDRESS_OK) {
+			if (!route_endpoint_entry_view(alternate_entry, now, overlays, true, &view) || route_endpoint_cache_addresses(&view, other, &second) != ROUTE_ENDPOINT_ADDRESS_OK) {
 				return ROUTE_ENDPOINT_ADDRESS_BAD_ARGUMENT;
 			}
 		}
@@ -234,72 +318,26 @@ static route_endpoint_select_status route_endpoint_select_status_from_address(ro
 }
 
 static route_endpoint_select_status route_endpoint_srv_record_select(const dns_srv_record *records, size_t record_count, const dns_srv_record **result) {
-	if (result != NULL) {
-		*result = NULL;
-	}
-	if (records == NULL || record_count == 0 || record_count > DNS_SRV_RECORD_LIMIT || result == NULL) {
+	if (records == NULL || record_count == 0 || record_count > DNS_SRV_RECORD_LIMIT) {
 		return ROUTE_ENDPOINT_SELECT_BAD_ARGUMENT;
 	}
-	bool named_target = false;
-	bool root_target = false;
-	for (size_t record_index = 0; record_index < record_count; record_index++) {
-		if (strcmp(records[record_index].target, ".") == 0) {
-			root_target = true;
-		} else {
-			named_target = true;
-		}
-	}
-	if (root_target) {
-		return named_target ? ROUTE_ENDPOINT_SELECT_CONTRADICTORY : ROUTE_ENDPOINT_SELECT_SERVICE_UNAVAILABLE;
-	}
-	uint16_t minimum_priority = UINT16_MAX;
-	for (size_t record_index = 0; record_index < record_count; record_index++) {
-		if (records[record_index].target[0] == '\0') {
+	bool root = false;
+	const dns_srv_record *best = NULL;
+	for (size_t i = 0; i < record_count; i++) {
+		if (records[i].target[0] == '\0') {
 			return ROUTE_ENDPOINT_SELECT_BAD_ARGUMENT;
 		}
-		if (records[record_index].priority < minimum_priority) {
-			minimum_priority = records[record_index].priority;
+		if (strcmp(records[i].target, ".") == 0) {
+			root = true;
+		} else if (best == NULL || route_srv_precedes(&records[i], best)) {
+			best = &records[i];
 		}
 	}
-	uint16_t maximum_weight = 0;
-	for (size_t record_index = 0; record_index < record_count; record_index++) {
-		if (records[record_index].priority == minimum_priority && records[record_index].weight > maximum_weight) {
-			maximum_weight = records[record_index].weight;
-		}
+	if (root) {
+		return best == NULL ? ROUTE_ENDPOINT_SELECT_SERVICE_UNAVAILABLE : ROUTE_ENDPOINT_SELECT_CONTRADICTORY;
 	}
-	for (size_t record_index = 0; record_index < record_count; record_index++) {
-		if (records[record_index].priority == minimum_priority && records[record_index].weight == maximum_weight) {
-			*result = &records[record_index];
-			return ROUTE_ENDPOINT_SELECT_OK;
-		}
-	}
-	return ROUTE_ENDPOINT_SELECT_BAD_ARGUMENT;
-}
-
-static bool route_endpoint_string_copy(char *destination, size_t destination_size, const char *source) {
-	if (destination == NULL || destination_size == 0 || source == NULL) {
-		return false;
-	}
-	size_t source_size = strlen(source);
-	if (source_size >= destination_size) {
-		return false;
-	}
-	memcpy(destination, source, source_size + 1U);
-	return true;
-}
-
-static bool route_endpoint_target_find(const route_resolution *resolution, size_t destination_index, size_t target_count, const char *name, route_resolution_target_view *result) {
-	for (size_t target_index = 0; target_index < target_count; target_index++) {
-		route_resolution_target_view candidate;
-		if (!route_resolution_destination_target_get(resolution, destination_index, target_index, &candidate)) {
-			return false;
-		}
-		if (candidate.name != NULL && strcmp(candidate.name, name) == 0) {
-			*result = candidate;
-			return true;
-		}
-	}
-	return false;
+	*result = best;
+	return ROUTE_ENDPOINT_SELECT_OK;
 }
 
 static route_endpoint_address_status route_endpoint_target_select(const route_resolution_target_view *target, sa_family_t preferred_family, const struct timespec *now,
@@ -319,9 +357,101 @@ static route_endpoint_address_status route_endpoint_target_select(const route_re
 	}
 }
 
+static route_endpoint_select_status route_endpoint_srv_select(const route_resolution *resolution, const route_view *route, const resolver_cache_view *view, sa_family_t family,
+	const struct timespec *now, const route_endpoint_overlay *overlays, route_endpoint_progress *progress, route_endpoint_requirements *requirements, route_endpoint_snapshot *result) {
+	route_srv_order scratch;
+	const route_srv_order *order = route_resolution_destination_srv_order(resolution, route->destination_index, view->srv_records, view->srv_record_count, &scratch);
+	if (order == NULL) {
+		return ROUTE_ENDPOINT_SELECT_BAD_ARGUMENT;
+	}
+	route_endpoint_progress local = { 0 };
+	if (progress == NULL) {
+		progress = &local;
+	}
+	if (order->identity != progress->order) {
+		memset(progress, 0, sizeof(*progress));
+		progress->order = order->identity;
+	}
+	bool selected = false;
+	size_t backup_count = 0;
+	route_endpoint_backup backups[DNS_SRV_RECORD_LIMIT - 1];
+	route_endpoint_snapshot backup = { 0 };
+	for (size_t i = 0; i < order->count; i++) {
+		const route_srv_item *item = &order->items[i];
+		if (progress->skipped[item->name_position]) {
+			continue;
+		}
+		const dns_srv_record *record = &view->srv_records[item->record_index];
+		if (record->port == 0) {
+			continue;
+		}
+		if (!selected) {
+			if (!route_endpoint_string_copy(result->target_name, sizeof(result->target_name), record->target)) {
+				return ROUTE_ENDPOINT_SELECT_LIMIT;
+			}
+			result->port = record->port;
+			result->srv_position = i;
+			/* Keep the owner, replacing (rather than accumulating) the previous target's address dependencies. */
+			requirements->count = 1;
+		}
+		route_resolution_target_view target;
+		if (!route_resolution_destination_target_get(resolution, route->destination_index, item->target_index, &target)) {
+			continue;
+		}
+		route_endpoint_snapshot *candidate = selected ? &backup : result;
+		route_endpoint_address_status status = route_endpoint_target_select(&target, family, now, overlays, selected ? NULL : requirements, candidate);
+		if (status == ROUTE_ENDPOINT_ADDRESS_UNAVAILABLE) {
+			if (!selected) {
+				route_endpoint_select_status failure = route_endpoint_local_failure(overlays, target.ipv4_entry, target.ipv6_entry);
+				if (failure != ROUTE_ENDPOINT_SELECT_UNAVAILABLE) {
+					return failure;
+				}
+				progress->skipped[item->name_position] = true;
+			}
+			continue;
+		}
+		if (selected && status == ROUTE_ENDPOINT_ADDRESS_PENDING) {
+			result->srv_missing = true;
+			continue;
+		}
+		if (status != ROUTE_ENDPOINT_ADDRESS_OK) {
+			return route_endpoint_select_status_from_address(status);
+		}
+		if (!selected) {
+			selected = true;
+			continue;
+		}
+		backups[backup_count].record = record;
+		backups[backup_count].candidates = backup.candidates;
+		backups[backup_count].dial = backup.dial;
+		if (!route->happy_eyeballs) {
+			backups[backup_count].dial.count = 1;
+		}
+		backup_count++;
+	}
+	return selected ? route_endpoint_backups_copy(result, backups, backup_count) : ROUTE_ENDPOINT_SELECT_UNAVAILABLE;
+}
+
+static bool route_endpoint_target_find(const route_resolution *resolution, size_t destination_index, size_t target_count, const char *name, route_resolution_target_view *result) {
+	if (name == NULL || result == NULL) {
+		return false;
+	}
+	for (size_t target_index = 0; target_index < target_count; target_index++) {
+		route_resolution_target_view candidate;
+		if (!route_resolution_destination_target_get(resolution, destination_index, target_index, &candidate)) {
+			return false;
+		}
+		if (candidate.name != NULL && strcmp(candidate.name, name) == 0) {
+			*result = candidate;
+			return true;
+		}
+	}
+	return false;
+}
+
 /* section: functions (exported) */
 route_endpoint_select_status route_endpoint_evaluate(route_generation *generation, const char *vhost, const struct timespec *now, const p_proxy *inbound_proxy,
-	const route_endpoint_overlay *overlays, route_endpoint_requirements *requirements, route_endpoint_snapshot *result) {
+	const route_endpoint_overlay *overlays, route_endpoint_progress *progress, route_endpoint_requirements *requirements, route_endpoint_snapshot *result) {
 	if (result != NULL) {
 		memset(result, 0, sizeof(*result));
 	}
@@ -350,6 +480,7 @@ route_endpoint_select_status route_endpoint_evaluate(route_generation *generatio
 	}
 	bool configured_address_fits = route_endpoint_string_copy(result->configured_address, sizeof(result->configured_address), route.configured_address);
 	result->port = binding.port;
+	result->srv_failover = route.srv_failover;
 	route_endpoint_address_status address_status;
 	switch (binding.source) {
 		case ROUTE_BINDING_SOURCE_NUMERIC:
@@ -363,7 +494,7 @@ route_endpoint_select_status route_endpoint_evaluate(route_generation *generatio
 			break;
 		case ROUTE_BINDING_SOURCE_DNS_SRV: {
 			resolver_cache_view srv_view;
-			if (binding.srv_entry == NULL || resolver_cache_entry_query_type(binding.srv_entry) != ns_t_srv || !route_endpoint_entry_view(binding.srv_entry, now, overlays, &srv_view)) {
+			if (binding.srv_entry == NULL || resolver_cache_entry_query_type(binding.srv_entry) != ns_t_srv || !route_endpoint_entry_view(binding.srv_entry, now, overlays, false, &srv_view)) {
 				return ROUTE_ENDPOINT_SELECT_BAD_ARGUMENT;
 			}
 			if (!route_endpoint_requirement_add(requirements, binding.srv_entry, srv_view.status == RESOLVER_CACHE_VIEW_EMPTY)) {
@@ -373,12 +504,20 @@ route_endpoint_select_status route_endpoint_evaluate(route_generation *generatio
 				return ROUTE_ENDPOINT_SELECT_PENDING;
 			}
 			if (srv_view.status != RESOLVER_CACHE_VIEW_FRESH_POSITIVE) {
-				return ROUTE_ENDPOINT_SELECT_UNAVAILABLE;
+				return route.srv_failover ? route_endpoint_local_failure(overlays, binding.srv_entry, NULL) : ROUTE_ENDPOINT_SELECT_UNAVAILABLE;
 			}
 			const dns_srv_record *selected_record = NULL;
 			route_endpoint_select_status srv_status = route_endpoint_srv_record_select(srv_view.srv_records, srv_view.srv_record_count, &selected_record);
 			if (srv_status != ROUTE_ENDPOINT_SELECT_OK) {
 				return srv_status;
+			}
+			if (route.srv_failover) {
+				srv_status = route_endpoint_srv_select(resolution, &route, &srv_view, inbound_proxy->family, now, overlays, progress, requirements, result);
+				if (srv_status != ROUTE_ENDPOINT_SELECT_OK) {
+					return srv_status;
+				}
+				address_status = ROUTE_ENDPOINT_ADDRESS_OK;
+				break;
 			}
 			if (!route_endpoint_string_copy(result->target_name, sizeof(result->target_name), selected_record->target)) {
 				return ROUTE_ENDPOINT_SELECT_LIMIT;
@@ -403,7 +542,7 @@ route_endpoint_select_status route_endpoint_evaluate(route_generation *generatio
 	}
 	if (!configured_address_fits || (result->target_name[0] == '\0' && !route_endpoint_string_copy(result->target_name, sizeof(result->target_name), route.configured_address))
 		|| !route_endpoint_string_copy(result->vhost, sizeof(result->vhost), route.vhost)) {
-		memset(result, 0, sizeof(*result));
+		route_endpoint_snapshot_destroy(result);
 		return ROUTE_ENDPOINT_SELECT_LIMIT;
 	}
 	if (!route.happy_eyeballs) {
@@ -415,4 +554,18 @@ route_endpoint_select_status route_endpoint_evaluate(route_generation *generatio
 	result->pheader_version = route.pheader_version;
 	result->rewrite = route.rewrite;
 	return ROUTE_ENDPOINT_SELECT_OK;
+}
+
+void route_endpoint_snapshot_destroy(route_endpoint_snapshot *snapshot) {
+	if (snapshot != NULL) {
+		free(snapshot->backups);
+		memset(snapshot, 0, sizeof(*snapshot));
+	}
+}
+
+void route_endpoint_snapshot_move(route_endpoint_snapshot *destination, route_endpoint_snapshot *source) {
+	if (destination != NULL && source != NULL && destination != source) {
+		*destination = *source;
+		memset(source, 0, sizeof(*source));
+	}
 }

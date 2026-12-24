@@ -34,6 +34,7 @@
 #include "route/generation.h"
 #include "route/prewarmer.h"
 #include "route/resolution.h"
+#include "route/srv.h"
 #include "route/table.h"
 
 /* section: defines */
@@ -55,6 +56,11 @@ typedef struct {
 	route_resolution *resolution;
 	route_table *routes;
 } endpoint_fixture;
+
+/* section: global variables */
+static size_t allocation_count;
+static size_t allocation_size;
+static bool fail_allocation;
 
 /* section: functions (local) */
 static bool endpoint_address_equal(const net_addr *address, sa_family_t family, const char *expected) {
@@ -125,6 +131,8 @@ static bool endpoint_fixture_build(endpoint_fixture *fixture, const hosts_table 
 		"{\"vhost\":[\"hosts\"],\"address\":\"hosts.example\",\"port\":25561},"
 		"{\"vhost\":[\"dns\"],\"address\":\"dns.example\",\"port\":25562,\"rewrite\":true},"
 		"{\"vhost\":[\"srv\"],\"address\":\"service.example\",\"rewrite\":true},"
+		"{\"vhost\":[\"failover\"],\"address\":\"service.example\",\"srv_failover\":true},"
+		"{\"vhost\":[\"oneper\"],\"address\":\"service.example\",\"srv_failover\":true,\"happy_eyeballs\":false},"
 		"{\"vhost\":[\"single\"],\"address\":\"dns.example\",\"port\":25562,\"happy_eyeballs\":false},"
 		"{\"vhost\":[\"invalid\"],\"address\":\"invalid.example..\",\"port\":25563}"
 	"]";
@@ -207,7 +215,7 @@ static p_proxy endpoint_proxy(sa_family_t family) {
 
 static route_endpoint_select_status endpoint_select(route_generation *generation, const char *vhost, const struct timespec *now, const p_proxy *inbound_proxy, route_endpoint_snapshot *result) {
 	route_endpoint_requirements requirements;
-	return route_endpoint_evaluate(generation, vhost, now, inbound_proxy, NULL, &requirements, result);
+	return route_endpoint_evaluate(generation, vhost, now, inbound_proxy, NULL, NULL, &requirements, result);
 }
 
 static bool endpoint_srv_publish(endpoint_fixture *fixture, resolver_cache_entry *entry, size_t destination_index, const dns_srv_record *records, size_t record_count,
@@ -325,7 +333,7 @@ static bool endpoint_test_dns(const hosts_table *hosts) {
 		&& endpoint_address_equal(&snapshot.address, AF_INET, "192.0.2.40"), "fresh alternate family did not bypass a terminally negative preferred family");
 	route_endpoint_requirements requirements;
 	route_endpoint_overlay overlay = { .entry = binding.ipv6_entry, .status = ROUTE_ENDPOINT_OVERLAY_UNAVAILABLE };
-	CHECK(route_endpoint_evaluate((route_generation *)&fixture, "dns", &built_at, &inbound, &overlay, &requirements, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+	CHECK(route_endpoint_evaluate((route_generation *)&fixture, "dns", &built_at, &inbound, &overlay, NULL, &requirements, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
 		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_UNKNOWN, "an unavailable overlay was mistaken for DNS NODATA");
 	CHECK(endpoint_negative_publish(binding.ipv6_entry, &built_at, DNS_ADDRESS_LOOKUP_NOT_FOUND)
 		&& endpoint_select((route_generation *)&fixture, "dns", &built_at, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
@@ -357,14 +365,14 @@ static bool endpoint_test_dns(const hosts_table *hosts) {
 	}
 	const struct timespec ipv6_expired = { .tv_sec = 105 };
 	p_proxy ipv4 = endpoint_proxy(AF_INET);
-	CHECK(route_endpoint_evaluate((route_generation *)&fixture, "dns", &ipv6_expired, &ipv4, NULL, &requirements, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+	CHECK(route_endpoint_evaluate((route_generation *)&fixture, "dns", &ipv6_expired, &ipv4, NULL, NULL, &requirements, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
 		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_UNKNOWN && snapshot.dial.count == 2 && requirements.count == 1 && requirements.items[0].entry == binding.ipv4_entry,
 		"observing an expired alternate added a resolver dependency or reported dual candidates");
 	dns_address_record transient = { .address = net_addr_parse(ipv6_addresses[0]) };
 	overlay.status = ROUTE_ENDPOINT_OVERLAY_POSITIVE;
 	overlay.addresses = &transient;
 	overlay.address_count = 1;
-	CHECK(route_endpoint_evaluate((route_generation *)&fixture, "dns", &ipv6_expired, &ipv4, &overlay, &requirements, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+	CHECK(route_endpoint_evaluate((route_generation *)&fixture, "dns", &ipv6_expired, &ipv4, &overlay, NULL, &requirements, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
 		&& snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_DUAL && snapshot.address.family == AF_INET && snapshot.dial.count == 3 && snapshot.dial.items[1].family == AF_INET6
 		&& requirements.count == 1, "event-local alternate was ignored or changed selection");
 	CHECK(endpoint_select((route_generation *)&fixture, "dns", &ipv6_expired, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
@@ -481,11 +489,13 @@ static bool endpoint_test_srv(const hosts_table *hosts) {
 	root_records[0].port = 25565;
 	CHECK(snprintf(root_records[0].target, sizeof(root_records[0].target), "%s", ".") > 0
 		&& endpoint_srv_publish(&fixture, binding.srv_entry, destination_index, root_records, 1, 30, &ipv6_expired)
+		&& endpoint_select((route_generation *)&fixture, "failover", &ipv6_expired, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_SERVICE_UNAVAILABLE
 		&& endpoint_select((route_generation *)&fixture, "srv", &ipv6_expired, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_SERVICE_UNAVAILABLE,
 		"root-only SRV RRset was not service-unavailable");
 	root_records[1].port = 25565;
 	CHECK(snprintf(root_records[1].target, sizeof(root_records[1].target), "%s", "host.target") > 0
 		&& endpoint_srv_publish(&fixture, binding.srv_entry, destination_index, root_records, 2, 30, &ipv6_expired)
+		&& endpoint_select((route_generation *)&fixture, "failover", &ipv6_expired, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_CONTRADICTORY
 		&& endpoint_select((route_generation *)&fixture, "srv", &ipv6_expired, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_CONTRADICTORY,
 		"mixed root and named SRV RRset was not contradictory");
 	test_result = true;
@@ -495,7 +505,228 @@ cleanup:
 	return test_result;
 }
 
+static bool endpoint_test_srv_compact(const hosts_table *hosts) {
+	bool test_result = false;
+	const struct timespec now = { .tv_sec = 300 };
+	const char *const ipv4[] = { "192.0.2.40" };
+	dns_srv_record records[] = {
+		{ .target = "192.0.2.10", .port = 25565 },
+		{ .target = "host.target", .port = 25566 },
+		{ .port = 25567 },
+		{ .target = "192.0.2.30", .port = 25568 }
+	};
+	/* A 255-byte wire name has 253 plain-text characters without a terminal dot. */
+	memset(records[2].target, 'a', NS_MAXCDNAME - 2U);
+	for (size_t i = NS_MAXLABEL; i < NS_MAXCDNAME - 2U; i += NS_MAXLABEL + 1U) {
+		records[2].target[i] = '.';
+	}
+	p_proxy inbound = endpoint_proxy(AF_INET);
+	endpoint_fixture fixture = { 0 };
+	route_endpoint_snapshot snapshot = { 0 }, moved = { 0 };
+	route_binding_view binding;
+	route_resolution_target_view target;
+	size_t destination;
+	CHECK(endpoint_fixture_build(&fixture, hosts, &now) && endpoint_binding_get(&fixture, "failover", &binding, &destination)
+		&& endpoint_srv_publish(&fixture, binding.srv_entry, destination, records, 4, 30, &now)
+		&& endpoint_target_get(&fixture, destination, records[2].target, &target) && endpoint_address_publish(target.ipv4_entry, ipv4, 1, 30, &now), "cannot prepare mixed-length SRV names");
+	allocation_count = 0;
+	CHECK(endpoint_select((route_generation *)&fixture, "failover", &now, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK && snapshot.backup_count == 3, "cannot select all three backups");
+	size_t names_size = sizeof("host.target") + strlen(records[2].target) + 1U + sizeof("192.0.2.30");
+	CHECK(allocation_count == 1 && sizeof(route_endpoint_target) < ROUTE_ENDPOINT_TEXT_SIZE && allocation_size == 3 * sizeof(route_endpoint_target) + names_size,
+		"backup storage must contain only descriptors and actual name bytes in a single allocation");
+	route_endpoint_snapshot_move(&moved, &snapshot);
+	endpoint_fixture_destroy(&fixture);
+	for (size_t i = 0; i < moved.backup_count; i++) {
+		CHECK(strcmp(route_endpoint_target_name(&moved, &moved.backups[i]), records[i + 1].target) == 0 && moved.backups[i].port == records[i + 1].port, "packed backup name or port changed");
+	}
+	test_result = true;
+
+cleanup:
+	route_endpoint_snapshot_destroy(&moved);
+	route_endpoint_snapshot_destroy(&snapshot);
+	endpoint_fixture_destroy(&fixture);
+	return test_result;
+}
+
+static bool endpoint_test_srv_failover(const hosts_table *hosts) {
+	static const dns_srv_record records[] = {
+		{ .target = "192.0.2.20", .port = 25569, .priority = 2, .weight = 99 },
+		{ .target = "host.target", .port = 25566, .priority = 1, .weight = 10 },
+		{ .target = "cold.target", .port = 25567, .priority = 1, .weight = 10 },
+		{ .target = "HOST.TARGET.", .port = 25566, .priority = 2, .weight = 20 },
+		{ .target = "host.target", .port = 25568, .priority = 1, .weight = 5 },
+		{ .target = "primary.target", .port = 25565, .priority = 1, .weight = 20 },
+		{ .target = "192.0.2.21", .port = 0, .priority = 1, .weight = 30 }
+	};
+	static const char *const ipv4[] = { "192.0.2.20", "192.0.2.21" };
+	static const char *const ipv6[] = { "2001:db8::20", "2001:db8::21" };
+	bool test_result = false;
+	const struct timespec now = { .tv_sec = 300 };
+	const struct timespec expired = { .tv_sec = 310 };
+	p_proxy inbound = endpoint_proxy(AF_INET6);
+	endpoint_fixture fixture = { 0 };
+	route_endpoint_snapshot snapshot = { 0 }, moved = { 0 };
+	route_binding_view binding;
+	route_resolution_target_view primary, cold;
+	size_t destination;
+	route_srv_order scratch;
+	size_t count = sizeof(records) / sizeof(records[0]);
+	CHECK(endpoint_fixture_build(&fixture, hosts, &now) && endpoint_binding_get(&fixture, "failover", &binding, &destination)
+		&& endpoint_srv_publish(&fixture, binding.srv_entry, destination, records, count, 30, &now)
+		&& endpoint_target_get(&fixture, destination, "primary.target", &primary) && endpoint_target_get(&fixture, destination, "cold.target", &cold), "cannot prepare ordered SRV targets");
+	const route_srv_order *order = route_resolution_destination_srv_order(fixture.resolution, destination, records, count, &scratch);
+	CHECK(order != NULL && order != &scratch && order->count == 6 && order->items[0].record_index == 6 && order->items[1].record_index == 5 && order->items[2].record_index == 1
+		&& order->items[3].record_index == 2 && order->items[4].record_index == 4 && order->items[5].record_index == 0, "cached SRV order lost stable ranking or canonical deduplication");
+	CHECK(order->items[2].target_index == order->items[4].target_index && order->items[2].name_position == order->items[4].name_position
+		&& order->items[2].target_index != order->items[3].target_index, "shared names did not preserve distinct port and progress positions");
+	CHECK(endpoint_select((route_generation *)&fixture, "failover", &now, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_PENDING && snapshot.port == 25565,
+		"cold primary bypassed interactive resolution");
+	CHECK(endpoint_address_publish(primary.ipv4_entry, ipv4, 2, 30, &now) && endpoint_address_publish(primary.ipv6_entry, ipv6, 2, 30, &now)
+		&& endpoint_address_publish(cold.ipv4_entry, ipv4, 2, 10, &now), "cannot populate target addresses");
+	CHECK(endpoint_select((route_generation *)&fixture, "failover", &now, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK && snapshot.srv_failover && !snapshot.srv_missing
+		&& snapshot.srv_position == 1 && snapshot.port == 25565 && snapshot.dial.count == 4 && snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_DUAL
+		&& snapshot.dial.items[0].family == AF_INET6 && snapshot.dial.items[1].family == AF_INET && snapshot.backup_count == 4
+		&& snapshot.backups[0].port == 25566 && snapshot.backups[0].dial.count == 2 && snapshot.backups[0].candidates == ROUTE_ENDPOINT_CANDIDATES_DUAL
+		&& snapshot.backups[1].port == 25567 && snapshot.backups[1].dial.count == 2 && snapshot.backups[1].candidates == ROUTE_ENDPOINT_CANDIDATES_UNKNOWN
+		&& snapshot.backups[2].port == 25568 && snapshot.backups[3].port == 25569, "per-target address ordering, evidence, or host/port identity was lost");
+	route_endpoint_snapshot_move(&moved, &snapshot);
+	CHECK(snapshot.backup_count == 0 && snapshot.backups == NULL && moved.backup_count == 4, "snapshot transfer retained two owners");
+	route_endpoint_requirements requirements;
+	CHECK(route_endpoint_evaluate((route_generation *)&fixture, "oneper", &expired, &inbound, NULL, NULL, &requirements, &snapshot) == ROUTE_ENDPOINT_SELECT_OK && requirements.count == 2
+		&& snapshot.srv_missing && snapshot.dial.count == 1 && snapshot.candidates == ROUTE_ENDPOINT_CANDIDATES_DUAL && snapshot.backup_count == 3 && snapshot.backups[0].dial.count == 1
+		&& snapshot.backups[0].candidates == ROUTE_ENDPOINT_CANDIDATES_DUAL && snapshot.backups[1].port == 25568 && snapshot.backups[2].port == 25569
+		&& resolver_cache_entry_fresh_status(cold.ipv4_entry, &now) == RESOLVER_CACHE_VIEW_FRESH_POSITIVE, "cold backup blocked a later usable target or modified the shared cache");
+	route_endpoint_snapshot_destroy(&snapshot);
+	CHECK(endpoint_negative_publish(cold.ipv4_entry, &expired, DNS_ADDRESS_LOOKUP_NODATA) && endpoint_negative_publish(cold.ipv6_entry, &expired, DNS_ADDRESS_LOOKUP_NODATA)
+		&& endpoint_select((route_generation *)&fixture, "failover", &expired, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK && !snapshot.srv_missing && snapshot.backup_count == 3,
+		"wholly negative backup was reported as missing");
+	route_endpoint_snapshot_destroy(&snapshot);
+	fail_allocation = true;
+	CHECK(endpoint_select((route_generation *)&fixture, "failover", &expired, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_MEMORY && snapshot.backups == NULL && snapshot.backup_count == 0,
+		"backup allocation failure was not distinguished from DNS unavailability");
+	fail_allocation = false;
+	endpoint_fixture_destroy(&fixture);
+	CHECK(strcmp(route_endpoint_target_name(&moved, &moved.backups[1]), "cold.target") == 0 && endpoint_address_equal(&moved.backups[1].dial.items[0], AF_INET, "192.0.2.20"),
+		"moved plan retained generation pointers");
+	test_result = true;
+
+cleanup:
+	fail_allocation = false;
+	route_endpoint_snapshot_destroy(&moved);
+	route_endpoint_snapshot_destroy(&snapshot);
+	endpoint_fixture_destroy(&fixture);
+	return test_result;
+}
+
+static bool endpoint_test_srv_index(const hosts_table *hosts) {
+	dns_srv_record records[] = {
+		{ .target = "host.target", .port = 26001, .priority = 3 },
+		{ .target = "192.0.2.50", .port = 26002, .priority = 1 },
+		{ .target = "host.target", .port = 26003, .priority = 2 }
+	};
+	const struct timespec now = { .tv_sec = 350 };
+	const size_t count = sizeof(records) / sizeof(records[0]);
+	p_proxy inbound = endpoint_proxy(AF_INET);
+	route_endpoint_snapshot snapshot = { 0 };
+	route_endpoint_requirements requirements;
+	endpoint_fixture fixture = { 0 };
+	route_binding_view binding;
+	route_srv_order scratch;
+	size_t destination;
+	bool test_result = false;
+	CHECK(endpoint_fixture_build(&fixture, hosts, &now) && endpoint_binding_get(&fixture, "failover", &binding, &destination)
+		&& endpoint_srv_publish(&fixture, binding.srv_entry, destination, records, count, 30, &now), "cannot prepare SRV order index");
+	const route_srv_order *order = route_resolution_destination_srv_order(fixture.resolution, destination, records, count, &scratch);
+	CHECK(order && order != &scratch && order->items[0].target_index == 1 && order->items[1].target_index == 0 && order->items[2].name_position == 1,
+		"sorted record positions were confused with target or shared-name indices");
+	uint64_t identity = order->identity;
+	records[0].record_ttl = 123;
+	CHECK(route_resolution_destination_srv_order(fixture.resolution, destination, records, count, &scratch) == order, "TTL changes invalidated a matching order");
+	records[0].priority = 1;
+	records[0].weight = 9;
+	records[1].port = 26004;
+	route_endpoint_overlay overlay = { .entry = binding.srv_entry, .srv_records = records, .srv_record_count = count, .status = ROUTE_ENDPOINT_OVERLAY_POSITIVE };
+	CHECK(route_endpoint_evaluate((route_generation *)&fixture, "failover", &now, &inbound, &overlay, NULL, &requirements, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+		&& snapshot.port == 26001 && snapshot.backup_count == 2 && snapshot.backups[0].port == 26004 && endpoint_address_equal(&snapshot.address, AF_INET, "192.0.2.20"),
+		"same-size transient answer used stale ordering or target indices");
+	route_endpoint_snapshot_destroy(&snapshot);
+	CHECK(endpoint_select((route_generation *)&fixture, "failover", &now, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK && snapshot.port == 26002,
+		"transient order replaced the stored owner index");
+	route_endpoint_snapshot_destroy(&snapshot);
+	strcpy(records[0].target, "192.0.2.51");
+	CHECK(route_resolution_destination_srv_order(fixture.resolution, destination, records, count, &scratch) == &scratch
+		&& scratch.items[0].target_index == DNS_SRV_RECORD_LIMIT, "unobserved target was mapped to another name");
+	CHECK(endpoint_srv_publish(&fixture, binding.srv_entry, destination, records, count, 30, &now), "cannot replace same-length SRV answer");
+	order = route_resolution_destination_srv_order(fixture.resolution, destination, records, count, &scratch);
+	CHECK(order && order != &scratch && order->identity != identity && order->items[0].target_index == 0 && order->items[2].target_index == 2
+		&& endpoint_select((route_generation *)&fixture, "failover", &now, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+		&& endpoint_address_equal(&snapshot.address, AF_INET, "192.0.2.51"), "replacement reused an old target index at identical completion time");
+	test_result = true;
+
+cleanup:
+	route_endpoint_snapshot_destroy(&snapshot);
+	endpoint_fixture_destroy(&fixture);
+	return test_result;
+}
+
+static bool endpoint_test_srv_limit(const hosts_table *hosts) {
+	bool test_result = false;
+	const struct timespec now = { .tv_sec = 400 };
+	p_proxy inbound = endpoint_proxy(AF_INET);
+	endpoint_fixture fixture;
+	route_endpoint_snapshot snapshot = { 0 };
+	route_binding_view binding;
+	size_t destination;
+	dns_srv_record records[DNS_SRV_RECORD_LIMIT] = { 0 };
+	CHECK(endpoint_fixture_build(&fixture, hosts, &now) && endpoint_binding_get(&fixture, "failover", &binding, &destination), "cannot build large SRV fixture");
+	for (size_t i = 0; i < DNS_SRV_RECORD_LIMIT; i++) {
+		records[i].port = (in_port_t)(25000 + i);
+		strcpy(records[i].target, "host.target");
+	}
+	CHECK(endpoint_srv_publish(&fixture, binding.srv_entry, destination, records, DNS_SRV_RECORD_LIMIT, 30, &now)
+		&& endpoint_select((route_generation *)&fixture, "failover", &now, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK && snapshot.backup_count == DNS_SRV_RECORD_LIMIT - 1
+		&& snapshot.backups[snapshot.backup_count - 1].port == 25000 + DNS_SRV_RECORD_LIMIT - 1, "large SRV plan was truncated before dialing");
+	route_endpoint_snapshot_destroy(&snapshot);
+	fail_allocation = true;
+	CHECK(endpoint_select((route_generation *)&fixture, "srv", &now, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK && !snapshot.srv_failover && snapshot.backups == NULL,
+		"disabled failover used backup storage");
+	fail_allocation = false;
+	for (size_t i = 0; i < 12; i++) {
+		snprintf(records[i].target, sizeof(records[i].target), "negative-%zu.example", i);
+	}
+	CHECK(endpoint_srv_publish(&fixture, binding.srv_entry, destination, records, 13, 30, &now), "cannot publish negative chain");
+	for (size_t i = 0; i < 12; i++) {
+		route_resolution_target_view target;
+		CHECK(endpoint_target_get(&fixture, destination, records[i].target, &target) && endpoint_negative_publish(target.ipv4_entry, &now, DNS_ADDRESS_LOOKUP_NODATA)
+			&& endpoint_negative_publish(target.ipv6_entry, &now, DNS_ADDRESS_LOOKUP_NODATA), "cannot publish terminal target negatives");
+	}
+	fail_allocation = true;
+	route_endpoint_requirements requirements;
+	CHECK(route_endpoint_evaluate((route_generation *)&fixture, "failover", &now, &inbound, NULL, NULL, &requirements, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
+		&& snapshot.srv_position == 12 && snapshot.port == 25012 && snapshot.backups == NULL && requirements.count == 1, "cached negatives exhausted the waiter or allocated a single-target plan");
+	CHECK(endpoint_select((route_generation *)&fixture, "srv", &now, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_UNAVAILABLE, "disabled route advanced past the first target");
+	test_result = true;
+
+cleanup:
+	fail_allocation = false;
+	route_endpoint_snapshot_destroy(&snapshot);
+	endpoint_fixture_destroy(&fixture);
+	return test_result;
+}
+
 /* section: functions (exported) */
+void *__real_calloc(size_t count, size_t size);
+
+void *__wrap_calloc(size_t count, size_t size) {
+	if (fail_allocation) {
+		errno = ENOMEM;
+		return NULL;
+	}
+	allocation_count++;
+	allocation_size = count * size;
+	return __real_calloc(count, size);
+}
+
 resolver_supervisor_release_status __wrap_resolver_supervisor_entry_background_release(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now) {
 	(void)supervisor;
 	(void)entry;
@@ -545,6 +776,10 @@ int main(void) {
 	CHECK(endpoint_test_dns(hosts), "route-endpoint DNS tests failed");
 	CHECK(endpoint_test_snapshot(hosts), "route-endpoint snapshot tests failed");
 	CHECK(endpoint_test_srv(hosts), "route-endpoint SRV tests failed");
+	CHECK(endpoint_test_srv_compact(hosts), "route-endpoint compact backup tests failed");
+	CHECK(endpoint_test_srv_failover(hosts), "route-endpoint SRV failover tests failed");
+	CHECK(endpoint_test_srv_index(hosts), "route-endpoint SRV index tests failed");
+	CHECK(endpoint_test_srv_limit(hosts), "route-endpoint SRV limit tests failed");
 	test_result = EXIT_SUCCESS;
 
 cleanup:
