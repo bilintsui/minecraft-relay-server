@@ -22,6 +22,7 @@
 #include "../log.h"
 #include "../resolver/cache.h"
 #include "../resolver/hosts.h"
+#include "../resolver/refresh.h"
 #include "../resolver/supervisor.h"
 #include "../route/bindings.h"
 #include "../route/generation_registry.h"
@@ -65,7 +66,10 @@ typedef struct listener_context {
 	char log_filename[PATH_MAX];
 	listener_metrics_state metrics;
 	listener_metrics_runtime metrics_runtime;
+	resolver_refresh *refresh;
+	struct timespec refresh_inactive_at;
 	bool refresh_dirty;
+	bool refresh_enabled;
 	resolver_supervisor *resolver;
 	route_bindings *route_bindings;
 	route_resolution *route_resolution;

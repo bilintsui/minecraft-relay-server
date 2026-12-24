@@ -6,6 +6,7 @@
  */
 
 /* section: headers (library) */
+#include <arpa/nameser.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
@@ -42,6 +43,7 @@
 #include "generation.h"
 #include "metrics.h"
 #include "metrics_runtime.h"
+#include "refresh.h"
 #include "reload.h"
 #if defined(LISTENER_EARLY_COLLECT_TEST) || defined(LISTENER_READY_FLIP_TEST) || defined(LISTENER_ROUTE_TIMER_ARMED_TEST)
 #include "runtime_hooks.h"
@@ -68,6 +70,7 @@
 typedef struct {
 	struct timespec deadline;
 	bool pressure_logged;
+	bool prewarm_more;
 	bool ready;
 } listener_route_runtime;
 
@@ -103,6 +106,8 @@ static int listener_notify_reloading(void) {
 static void listener_resolver_destroy(listener_context *context) {
 	resolver_supervisor_destroy(context->resolver);
 	context->resolver = NULL;
+	resolver_refresh_destroy(context->refresh);
+	context->refresh = NULL;
 }
 
 static int listener_resolver_events_process(listener_context *context, listener_connection *connections, const struct timespec *now) {
@@ -113,6 +118,9 @@ static int listener_resolver_events_process(listener_context *context, listener_
 	}
 	resolver_supervisor_completion completion = { 0 };
 	while (resolver_supervisor_completion_take(context->resolver, &completion)) {
+		if (completion.response.query_type == ns_t_srv) {
+			context->refresh_dirty = true;
+		}
 		route_resolution_completion_status completion_status = route_generation_registry_completion_observe(context->generations, &completion, context->resolver, now);
 		bool waiter_invalid = false;
 		for (listener_connection *connection = connections; connection != NULL; connection = connection->next) {
@@ -202,6 +210,18 @@ static int listener_ready_flip_test_timer_disarm(const void *context) {
 }
 #endif
 
+static int listener_route_refresh(listener_context *context, const listener_route_runtime *runtime, const listener_events *events) {
+	/* A runnable prewarm batch owns the immediate wake. Paused prewarming must still allow expiry and inactivity deadlines. */
+	if (!context->refresh_enabled || !runtime->ready || runtime->prewarm_more) {
+		return 0;
+	}
+	struct timespec deadline, now;
+	if (clock_gettime(CLOCK_MONOTONIC, &now) == -1 || !listener_refresh_process(context, &now, &deadline)) {
+		return -1;
+	}
+	return listener_route_timer_set(events, deadline.tv_sec == 0 && deadline.tv_nsec == 0 ? NULL : &deadline);
+}
+
 static int listener_route_runtime_schedule(listener_context *context, listener_route_runtime *runtime, listener_events *events, const listener_socket *listener, const struct timespec *now) {
 	route_prewarm_status status = route_resolution_schedule(context->route_resolution, context->resolver, now, LISTENER_ROUTE_PREWARM_BATCH_LIMIT);
 	if (status == ROUTE_PREWARM_BAD_ARGUMENT || status == ROUTE_PREWARM_IO || status == ROUTE_PREWARM_TIME) {
@@ -236,13 +256,15 @@ static int listener_route_runtime_schedule(listener_context *context, listener_r
 	if (!runtime->ready && (warmup_complete || deadline_reached) && listener_route_runtime_ready(context, runtime, events, listener, warmup_complete, now) == -1) {
 		return -1;
 	}
-	if (status == ROUTE_PREWARM_MORE) {
+	runtime->prewarm_more = status == ROUTE_PREWARM_MORE;
+	if (runtime->prewarm_more) {
 		return listener_route_timer_set(events, now);
 	}
 	if (!runtime->ready) {
 		return listener_route_timer_set(events, &runtime->deadline);
 	}
-	return listener_route_timer_set(events, NULL);
+	/* Refresh shares this timer. Defer admission until this batch's interactive work has run. */
+	return context->refresh_enabled ? 0 : listener_route_timer_set(events, NULL);
 }
 
 static int listener_route_runtime_start(listener_route_runtime *runtime, const listener_events *events, const struct timespec *now) {
@@ -273,7 +295,8 @@ static int listener_shutdown_begin(listener_context *context, listener_events *e
 		LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot release connection route interests during shutdown: %s", strerror(errno));
 		return -1;
 	}
-	if (listener_route_timer_set(events, NULL) == -1 || clock_gettime(CLOCK_MONOTONIC, &now) == -1 || !resolver_supervisor_shutdown(context->resolver, &now)) {
+	if (listener_route_timer_set(events, NULL) == -1 || clock_gettime(CLOCK_MONOTONIC, &now) == -1
+		|| (context->refresh != NULL && !resolver_refresh_commit(context->refresh, context->resolver, &now, false)) || !resolver_supervisor_shutdown(context->resolver, &now)) {
 		LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot shut down resolver runtime: %s", strerror(errno));
 		return -1;
 	}
@@ -340,7 +363,7 @@ static exit_code listener_loop(listener_context *context, listener_socket *liste
 	pid_t listener_pid = getpid();
 	if (clock_gettime(CLOCK_MONOTONIC, &route_now) == -1 || !listener_metrics_runtime_init(&context->metrics_runtime, listener_pid, &route_now)
 		|| listener_route_runtime_start(&route_runtime, &events, &route_now) == -1
-		|| listener_route_runtime_schedule(context, &route_runtime, &events, listener, &route_now) == -1) {
+		|| listener_route_runtime_schedule(context, &route_runtime, &events, listener, &route_now) == -1 || listener_route_refresh(context, &route_runtime, &events) == -1) {
 		LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot start proxy route prewarming: %s", strerror(errno));
 		goto release_resources;
 	}
@@ -517,6 +540,11 @@ static exit_code listener_loop(listener_context *context, listener_socket *liste
 		connection_count -= destroyed_count;
 		if (!listener_generation_collect(context, &route_now)) {
 			LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot collect a retired proxy route generation after connection processing: %s", strerror(errno));
+			exitcode = EXITCODE_INTERNAL;
+			break;
+		}
+		if (listener_route_refresh(context, &route_runtime, &events) == -1) {
+			LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "DNS refresh scheduling failed: %s", strerror(errno));
 			exitcode = EXITCODE_INTERNAL;
 			break;
 		}

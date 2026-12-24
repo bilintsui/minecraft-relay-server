@@ -11,6 +11,8 @@ REQUIRED_TESTS = {
     "connection_dial",
     "connection_metrics",
     "connection_metrics_timeout",
+    "dns_refresh",
+    "dns_refresh_failures",
     "happy_eyeballs",
     "inbound_proxy",
     "listener_assembly_proxy",

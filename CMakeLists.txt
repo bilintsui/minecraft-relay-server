@@ -29,7 +29,8 @@ set(RESOLVER_DNS_SOURCES src/resolver/dns.c src/resolver/dns_address.c src/resol
 add_executable(mcrelay${EXEC_SUFFIX}
 	src/basic.c src/config.c src/connection/dial.c src/connection/observation.c src/connection/setup.c src/connection/setup_long.c src/connection/setup_short.c
 	src/listener/admission.c src/listener/connection.c src/listener/connection_route.c src/listener/dispatch.c src/listener/events.c src/listener/generation.c
-	src/listener/metrics.c src/listener/metrics_runtime.c src/listener/reload.c src/listener/runtime.c src/listener/short.c src/listener/socket.c src/listener/worker_results.c src/listener/workers.c
+	src/listener/metrics.c src/listener/metrics_runtime.c src/listener/refresh.c src/listener/reload.c src/listener/runtime.c src/listener/short.c src/listener/socket.c
+	src/listener/worker_results.c src/listener/workers.c
 	src/log.c src/main.c src/metrics.c src/network.c src/process.c src/timeutil.c src/version_info.c
 	src/resolver/cache.c ${RESOLVER_DNS_SOURCES} src/resolver/helper.c src/resolver/hosts.c src/resolver/hosts_watch.c
 	src/resolver/ipc.c src/resolver/ipc_assembly.c src/resolver/refresh.c src/resolver/supervisor.c src/resolver/util.c
@@ -604,7 +605,8 @@ if(BUILD_TESTING)
 	add_test(NAME listener_shutdown COMMAND listener_shutdown_test $<TARGET_FILE:mcrelay${EXEC_SUFFIX}>)
 	set_tests_properties(listener_shutdown PROPERTIES TIMEOUT 30)
 	add_executable(listener_short_runtime_daemon ${MCRELAY_DAEMON_SOURCES}
-		tests/connect_pending.c tests/dns_pending.c tests/hosts_reload_fault.c tests/listener_runtime_hooks.c tests/metrics_timer_fault.c tests/route_waiter_destroy_fault.c)
+		tests/connect_pending.c tests/dns_pending.c tests/hosts_reload_fault.c tests/listener_refresh_fault.c tests/listener_runtime_hooks.c
+		tests/metrics_cost/dns_redirect.c tests/metrics_timer_fault.c tests/route_waiter_destroy_fault.c)
 	add_dependencies(listener_short_runtime_daemon version_header)
 	set(LISTENER_SHORT_RUNTIME_HOSTS_FILENAME "${CMAKE_CURRENT_BINARY_DIR}/listener_short_runtime.hosts")
 	target_compile_definitions(listener_short_runtime_daemon PRIVATE _GNU_SOURCE CONF_METRICS_MINIMUM_INTERVAL=1 DEBUG_MODE=false LISTENER_CONNECTION_LIMIT=2
@@ -614,11 +616,17 @@ if(BUILD_TESTING)
 		LISTENER_ROUTE_TIMER_ARMED_TEST LISTENER_ROUTE_WARMUP_TIMEOUT_SEC=1 LISTENER_SHORT_CONNECT_TIMEOUT_SEC=10 LISTENER_SHORT_LIFETIME_TIMEOUT_SEC=5
 		LISTENER_SHORT_RELAY_IDLE_TIMEOUT_SEC=10 LISTENER_TIMER_REARM_TEST)
 	target_include_directories(listener_short_runtime_daemon PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/generated")
-	target_link_libraries(listener_short_runtime_daemon -lresolv -lcjson -lsystemd)
+	target_link_libraries(listener_short_runtime_daemon -lresolv -lcjson -lsystemd ${CMAKE_DL_LIBS})
 	set_target_properties(listener_short_runtime_daemon PROPERTIES
 		LINK_FLAGS "-Wl,--wrap=connect -Wl,--wrap=connection_setup_short_prepare -Wl,--wrap=dns_address_lookup -Wl,--wrap=getpeername -Wl,--wrap=hosts_table_load\
-		-Wl,--wrap=inotify_init1 -Wl,--wrap=read -Wl,--wrap=route_waiter_destroy -Wl,--wrap=timerfd_settime")
+		-Wl,--wrap=inotify_init1 -Wl,--wrap=listener_generation_publish_error -Wl,--wrap=listener_refresh_publish -Wl,--wrap=read -Wl,--wrap=resolver_supervisor_entry_schedule\
+		-Wl,--wrap=route_generation_registry_publish -Wl,--wrap=route_waiter_destroy -Wl,--wrap=timerfd_settime")
 	if(Python3_Interpreter_FOUND)
+		add_test(NAME dns_refresh COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/dns_refresh.py"
+			$<TARGET_FILE:listener_short_runtime_daemon> "${LISTENER_SHORT_RUNTIME_HOSTS_FILENAME}")
+		add_test(NAME dns_refresh_failures COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/dns_refresh_failures.py"
+			$<TARGET_FILE:listener_short_runtime_daemon> "${LISTENER_SHORT_RUNTIME_HOSTS_FILENAME}")
+		set_tests_properties(dns_refresh dns_refresh_failures PROPERTIES RESOURCE_LOCK short_runtime_hosts TIMEOUT 60)
 		add_test(NAME proxy_short_abort COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/inbound_proxy.py" $<TARGET_FILE:listener_short_runtime_daemon> short-abort)
 		set_tests_properties(proxy_short_abort PROPERTIES ENVIRONMENT "MCRELAY_TEST_SHORT_SETUP_ABORT=1;MCRELAY_TEST_DNS_FIXED=1")
 		add_test(NAME proxy_socket_errors COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/inbound_proxy.py" $<TARGET_FILE:listener_short_runtime_daemon> socket-errors)
@@ -630,4 +638,5 @@ if(BUILD_TESTING)
 	add_executable(listener_short_runtime_test tests/listener_short_runtime.c tests/listener_notify.c)
 	target_compile_definitions(listener_short_runtime_test PRIVATE _GNU_SOURCE)
 	add_test(NAME listener_short_runtime COMMAND listener_short_runtime_test $<TARGET_FILE:listener_short_runtime_daemon> "${LISTENER_SHORT_RUNTIME_HOSTS_FILENAME}")
+	set_tests_properties(listener_short_runtime PROPERTIES RESOURCE_LOCK short_runtime_hosts)
 endif()

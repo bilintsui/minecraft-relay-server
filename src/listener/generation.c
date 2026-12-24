@@ -18,6 +18,7 @@
 #include "../route/generation.h"
 #include "../route/generation_registry.h"
 #include "context.h"
+#include "refresh.h"
 
 /* section: headers (self) */
 #include "generation.h"
@@ -34,6 +35,10 @@ static void listener_generation_active_set(listener_context *context, route_gene
 static bool listener_generation_create(listener_context *context, conf *config, hosts_table *hosts, route_table *routes, route_bindings *bindings,
 	route_resolution *resolution, mksys_level failure_level, const char *failure_action, route_generation **result) {
 	if (result == NULL || *result != NULL) {
+		return false;
+	}
+	if (!listener_refresh_prepare(context, routes)) {
+		LISTENER_LOG(context, failure_level, "Cannot allocate DNS refresh scheduler%s.", failure_action);
 		return false;
 	}
 	route_generation_create_status status = route_generation_create(context->generation_next_identity, config, hosts, routes, bindings, resolution, result);
@@ -213,6 +218,9 @@ route_generation_registry_publish_status listener_generation_publish(listener_co
 			return ROUTE_GENERATION_REGISTRY_PUBLISH_BAD_ARGUMENT;
 		}
 		listener_generation_active_set(context, active);
+		if (status == ROUTE_GENERATION_REGISTRY_PUBLISH_OK && !listener_refresh_publish(context, &now)) {
+			status = errno == EOVERFLOW ? ROUTE_GENERATION_REGISTRY_PUBLISH_TIME : errno == EIO ? ROUTE_GENERATION_REGISTRY_PUBLISH_IO : ROUTE_GENERATION_REGISTRY_PUBLISH_BAD_ARGUMENT;
+		}
 		context->generation_next_identity = context->generation_next_identity == UINT64_MAX ? 0 : context->generation_next_identity + 1U;
 	}
 	switch (status) {
