@@ -35,6 +35,7 @@ typedef enum {
 typedef struct {
 	const char *configured_address;
 	size_t destination_index;
+	conf_refresh_mode dns_refresh;
 	bool happy_eyeballs;
 	proxy_prefix pheader_version;
 	bool rewrite;

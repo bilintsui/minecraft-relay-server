@@ -15,6 +15,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 /* section: headers (project) */
 #include "define/global.h"
@@ -43,6 +44,12 @@ typedef struct {
 	size_t size;
 } conf_cache;
 typedef enum {
+	CONF_REFRESH_OFF,
+	CONF_REFRESH_ACTIVE,
+	CONF_REFRESH_ALWAYS,
+	CONF_REFRESH_INVALID
+} conf_refresh_mode;
+typedef enum {
 	CONF_UNTRUSTED_REJECT,
 	CONF_UNTRUSTED_IGNORE,
 	CONF_UNTRUSTED_ACCEPT
@@ -69,6 +76,10 @@ typedef struct {
 	struct {
 		uint32_t interval;
 	} metrics;
+	struct {
+		conf_refresh_mode mode;
+		uint32_t active_seconds;
+	} dns_refresh;
 	char *icon_path, *icon_b64;
 	conf_cache icon_cache;
 	cJSON *proxy;
@@ -117,5 +128,24 @@ static inline proxy_prefix config_proxy_version(const cJSON *value) {
 conf_read_status config_read(const char *filename, const conf_cache *active_cache, conf_cache *candidate_cache, conf **result);
 /* Report reload field diagnostics at WARN using the active log path and level. */
 conf_read_status config_read_with_log(const char *filename, const conf_cache *active_cache, conf_cache *candidate_cache, conf **result, const char *active_log, uint8_t maxlevel);
+
+static inline conf_refresh_mode config_refresh_mode(const cJSON *value, conf_refresh_mode fallback) {
+	if (value == NULL) {
+		return fallback;
+	}
+	const char *mode = cJSON_GetStringValue(value);
+	if (mode != NULL) {
+		if (strcmp(mode, "off") == 0) {
+			return CONF_REFRESH_OFF;
+		}
+		if (strcmp(mode, "active") == 0) {
+			return CONF_REFRESH_ACTIVE;
+		}
+		if (strcmp(mode, "always") == 0) {
+			return CONF_REFRESH_ALWAYS;
+		}
+	}
+	return CONF_REFRESH_INVALID;
+}
 
 #endif

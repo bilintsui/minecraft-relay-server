@@ -36,9 +36,42 @@ typedef struct {
 
 /* section: global variables */
 static char config_duperr[CONF_ADDRESSMAXLEN] = { 0 };
+static const char *const config_refresh_modes[] = { [CONF_REFRESH_OFF] = "off", [CONF_REFRESH_ACTIVE] = "active", [CONF_REFRESH_ALWAYS] = "always" };
 static const char *const config_untrusted_policies[] = { [CONF_UNTRUSTED_REJECT] = "reject", [CONF_UNTRUSTED_IGNORE] = "ignore", [CONF_UNTRUSTED_ACCEPT] = "accept" };
 
 /* section: functions (local) */
+static bool config_dns_refresh_parse(conf *result, const cJSON *settings, const conf_validation_log *log) {
+	result->dns_refresh.active_seconds = 1800;
+	if (settings == NULL) {
+		return true;
+	}
+	if (!cJSON_IsObject(settings)) {
+		MKSYS_LOG(log->filename, log->maxlevel, log->level, "Invalid configuration entry \"dns_refresh\". Expected an object%s", log->suffix);
+		return false;
+	}
+	const cJSON *member;
+	cJSON_ArrayForEach(member, settings) {
+		if (strcmp(member->string, "mode") == 0) {
+			result->dns_refresh.mode = config_refresh_mode(member, CONF_REFRESH_OFF);
+			if (result->dns_refresh.mode == CONF_REFRESH_INVALID) {
+				MKSYS_LOG(log->filename, log->maxlevel, log->level, "Invalid configuration entry \"dns_refresh.mode\". Expected off, active or always%s", log->suffix);
+				return false;
+			}
+		} else if (strcmp(member->string, "active_seconds") == 0) {
+			const double seconds = member->valuedouble;
+			if (!cJSON_IsNumber(member) || !isfinite(seconds) || seconds < 60.0 || seconds > 86400.0 || (double)(uint32_t)seconds != seconds) {
+				MKSYS_LOG(log->filename, log->maxlevel, log->level, "Invalid configuration entry \"dns_refresh.active_seconds\". Expected an integer from 60 to 86400%s", log->suffix);
+				return false;
+			}
+			result->dns_refresh.active_seconds = (uint32_t)seconds;
+		} else {
+			MKSYS_LOG(log->filename, log->maxlevel, log->level, "Unknown configuration entry in \"dns_refresh\". Expected mode or active_seconds%s", log->suffix);
+			return false;
+		}
+	}
+	return true;
+}
+
 static void config_icon_clear(conf *cfg) {
 	free(cfg->icon_b64);
 	cfg->icon_b64 = NULL;
@@ -218,6 +251,11 @@ static cJSON *config_proxy_parse(cJSON *src, const conf_validation_log *log) {
 	cJSON *single = src->child;
 	while (single != NULL) {
 		cJSON *single_next = single->next;
+		if (config_refresh_mode(cJSON_GetObjectItemCaseSensitive(single, "dns_refresh"), CONF_REFRESH_OFF) == CONF_REFRESH_INVALID) {
+			MKSYS_LOG(log->filename, log->maxlevel, log->level, "Invalid configuration entry \"proxy[%d].dns_refresh\". Expected off, active or always%s", index, log->suffix);
+			errno = CONF_ECFIELD;
+			return NULL;
+		}
 		const cJSON *racing = cJSON_GetObjectItemCaseSensitive(single, "happy_eyeballs");
 		if (racing != NULL && !cJSON_IsBool(racing)) {
 			MKSYS_LOG(log->filename, log->maxlevel, log->level, "Invalid configuration entry \"proxy[%d].happy_eyeballs\". Expected a boolean%s", index, log->suffix);
@@ -431,6 +469,9 @@ static conf *config_parse(const void *config_raw, size_t config_size, const conf
 			result->listen.port = (in_port_t)port;
 		}
 	}
+	if (!config_dns_refresh_parse(result, cJSON_GetObjectItemCaseSensitive(config_json, "dns_refresh"), validation_log)) {
+		return config_parse_failure(config_json, result, CONF_ECFIELD);
+	}
 	cJSON *config_json_metrics = cJSON_GetObjectItemCaseSensitive(config_json, "metrics");
 	if (config_json_metrics != NULL) {
 		if (!cJSON_IsObject(config_json_metrics)) {
@@ -556,6 +597,7 @@ bool config_clone(const conf *source, conf **result) {
 		candidate->listen.trusted_count = source->listen.trusted_count;
 	}
 	candidate->log.level = source->log.level;
+	candidate->dns_refresh = source->dns_refresh;
 	candidate->metrics.interval = source->metrics.interval;
 	if (!config_string_duplicate(source->log.filename, &candidate->log.filename) || !config_string_duplicate(source->listen.address, &candidate->listen.address)
 		|| !config_string_duplicate(source->icon_path, &candidate->icon_path) || !config_string_duplicate(source->icon_b64, &candidate->icon_b64)) {
@@ -614,6 +656,9 @@ void config_dumper(conf *src) {
 	printf("]\nUntrustedPolicy\t%s\n", config_untrusted_policies[src->listen.untrusted_policy]);
 	printf("\n[METRICS]\n");
 	printf("Interval\t%u\n", src->metrics.interval);
+	printf("\n[DNS_REFRESH]\n");
+	printf("Mode\t\t%s\n", config_refresh_modes[src->dns_refresh.mode]);
+	printf("ActiveSeconds\t%u\n", src->dns_refresh.active_seconds);
 	printf("\n[ICON]\t\t");
 	if (src->icon_path != NULL && src->icon_path[0] != '\0') {
 		printf("%s\n", src->icon_path);
@@ -652,6 +697,7 @@ void config_dumper(conf *src) {
 			printf("PHeader\t\tfalse\n");
 		}
 		printf("PHeaderVersion\t%u\n", (unsigned)config_proxy_version(cJSON_GetObjectItemCaseSensitive(single, "pheader_version")));
+		printf("DNSRefresh\t%s\n", config_refresh_modes[config_refresh_mode(cJSON_GetObjectItemCaseSensitive(single, "dns_refresh"), src->dns_refresh.mode)]);
 		printf("HappyEyeballs\t%s\n", cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(single, "happy_eyeballs")) ? "false" : "true");
 		proxy_count++;
 	}

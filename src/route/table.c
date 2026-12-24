@@ -42,6 +42,7 @@ typedef struct {
 typedef struct {
 	char *configured_address;
 	size_t destination_index;
+	conf_refresh_mode dns_refresh;
 	bool happy_eyeballs;
 	proxy_prefix pheader_version;
 	bool rewrite;
@@ -263,7 +264,8 @@ route_table_build_status route_table_build(const conf *source, route_table **res
 	cJSON_ArrayForEach(proxy, source->proxy) {
 		proxy_prefix version = config_proxy_version(cJSON_GetObjectItemCaseSensitive(proxy, "pheader_version"));
 		const cJSON *racing = cJSON_GetObjectItemCaseSensitive(proxy, "happy_eyeballs");
-		if (version == PROXY_PREFIX_OTHER || (racing != NULL && !cJSON_IsBool(racing))) {
+		conf_refresh_mode refresh = config_refresh_mode(cJSON_GetObjectItemCaseSensitive(proxy, "dns_refresh"), source->dns_refresh.mode);
+		if (refresh == CONF_REFRESH_INVALID || version == PROXY_PREFIX_OTHER || (racing != NULL && !cJSON_IsBool(racing))) {
 			route_table_destroy(table);
 			free(buckets);
 			return ROUTE_TABLE_BUILD_INVALID;
@@ -305,6 +307,7 @@ route_table_build_status route_table_build(const conf *source, route_table **res
 				return ROUTE_TABLE_BUILD_MEMORY;
 			}
 			route->destination_index = destination_index;
+			route->dns_refresh = refresh;
 			route->happy_eyeballs = !cJSON_IsFalse(racing);
 			route->pheader_version = version;
 			route->rewrite = route_bool_read(cJSON_GetObjectItemCaseSensitive(proxy, "rewrite"));
@@ -368,6 +371,7 @@ bool route_table_route_get(const route_table *table, size_t route_index, route_v
 	const route_entry *route = &table->routes[route_index];
 	result->configured_address = route->configured_address;
 	result->destination_index = route->destination_index;
+	result->dns_refresh = route->dns_refresh;
 	result->happy_eyeballs = route->happy_eyeballs;
 	result->pheader_version = route->pheader_version;
 	result->rewrite = route->rewrite;
