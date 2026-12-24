@@ -34,10 +34,20 @@
 
 /* section: functions (local) */
 static void dial_complete(connection_dial *dial, size_t index, connection_connect_outcome outcome, const struct timespec *now) {
-	connection_attempt *attempt = &dial->observation->result.attempts[index];
+	static const unsigned int bounds_ms[CONNECTION_CONNECT_BOUNDS] = CONNECTION_CONNECT_BOUNDS_MS;
+	connection_result *result = &dial->observation->result;
+	size_t family = dial->endpoint->dial.items[index].family == AF_INET ? 0 : 1;
+	connection_connect_totals *connect = &result->connect[family];
+	connect->outcomes[outcome]++;
 	uint64_t ns;
-	attempt->outcome = outcome;
-	attempt->elapsed_us = timeutil_elapsed_ns(&dial->started[index], now, &ns) ? ns / 1000U : UINT64_MAX;
+	if (timeutil_elapsed_ns(&dial->started[index], now, &ns)) {
+		uint64_t us = ns / 1000U;
+		result->connect_sum_us[family] += us;
+		connect->samples++;
+		for (size_t i = 0; i < CONNECTION_CONNECT_BOUNDS; i++) {
+			connect->within[i] += us <= UINT64_C(1000) * bounds_ms[i];
+		}
+	}
 	if (dial->sockets[index] < 0) {
 		return;
 	}
@@ -52,6 +62,8 @@ static void dial_complete(connection_dial *dial, size_t index, connection_connec
 	if (outcome == CONNECTION_CONNECT_OK) {
 		dial->winner = fd;
 		dial->observation->winner = index;
+		result->winner_attempt = (uint8_t)index;
+		result->winner_target = 0;
 	} else {
 		close(fd);
 	}
@@ -104,8 +116,11 @@ static connection_dial_status dial_start(connection_dial *dial, struct timespec 
 		return dial->pending ? CONNECTION_DIAL_WAIT : dial_finish(dial, CONNECTION_CONNECT_ERROR, &now);
 	}
 	dial->started[index] = now;
-	result->attempts[index].family = address->family;
-	result->attempts[index].outcome = CONNECTION_CONNECT_PENDING;
+	if (index == 0) {
+		result->attempted_targets = 1;
+		result->winner_attempt = UINT8_MAX;
+		result->winner_target = UINT8_MAX;
+	}
 	result->count++;
 	if (fd >= 0) {
 		dial->sockets[index] = fd;
@@ -154,6 +169,7 @@ void connection_dial_cancel(connection_dial *dial, connection_connect_outcome re
 }
 
 bool connection_dial_init(connection_dial *dial, const route_endpoint_snapshot *endpoint, connection_observation *observation, unsigned int timeout_seconds) {
+	observation->winner = SIZE_MAX;
 	*dial = (connection_dial){ .endpoint = endpoint, .observation = observation, .limit = endpoint->dial.count, .winner = -1 };
 	for (size_t i = 0; i < ROUTE_CANDIDATE_LIMIT; i++) {
 		dial->sockets[i] = -1;

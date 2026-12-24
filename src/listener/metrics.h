@@ -25,8 +25,6 @@
 #include "../resolver/supervisor.h"
 
 /* section: defines */
-#define LISTENER_METRICS_CONNECT_BOUNDS	4U
-
 #define LISTENER_METRICS_LINE_COUNT	48U
 #define LISTENER_METRICS_LINE_SIZE	(METRICS_LOG_MESSAGE_MAX + 1U)
 
@@ -101,7 +99,7 @@ typedef enum {
 } listener_metrics_output_reason;
 typedef struct {
 	uint64_t outcomes[CONNECTION_CONNECT_PENDING];
-	uint64_t within[LISTENER_METRICS_CONNECT_BOUNDS];
+	uint64_t within[CONNECTION_CONNECT_BOUNDS];
 	uint64_t samples;
 	uint64_t sum_us;
 } listener_metrics_connect;

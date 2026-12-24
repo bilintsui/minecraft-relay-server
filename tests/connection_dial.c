@@ -68,7 +68,7 @@ static int test_initial_limits(void) {
 			dial.watch = watch_change;
 			CHECK(connection_dial_step(&dial, 0) == CONNECTION_DIAL_FAILED);
 			CHECK(observation.result.count == 1 && observation.result.budget_limited == (count > 1));
-			CHECK(observation.result.attempts[0].family == AF_INET && observation.result.attempts[0].outcome == CONNECTION_CONNECT_ERROR);
+			CHECK(observation.result.connect[0].outcomes[CONNECTION_CONNECT_ERROR] == 1);
 			CHECK(!dial.pending && !watched && dial.sockets[0] < 0 && dial.winner < 0);
 		}
 	}
@@ -95,16 +95,16 @@ static int test_launch_timing(void) {
 		launch_delay = scenario == 3 ? 4749 : 4750;
 		connection_dial_status status = connection_dial_step(&dial, 0);
 		CHECK(observation.result.count == 2 && !dial.pending && available == 1 && !watched);
-		const connection_attempt *attempts = observation.result.attempts;
-		CHECK(attempts[1].elapsed_us == (stop_clock ? UINT64_MAX : (uint64_t)launch_delay * 1000U));
+		const connection_connect_totals *attempts = observation.result.connect;
+		CHECK(attempts[0].samples == !stop_clock && observation.result.connect_sum_us[0] == (stop_clock ? 0 : (uint64_t)launch_delay * 1000U));
 		if (scenario == 3) {
 			CHECK(status == CONNECTION_DIAL_CONNECTED && close(dial.winner) == 0);
-			CHECK(attempts[0].outcome == CONNECTION_CONNECT_CANCELLED && attempts[1].outcome == CONNECTION_CONNECT_OK);
+			CHECK(attempts[1].outcomes[CONNECTION_CONNECT_CANCELLED] == 1 && attempts[0].outcomes[CONNECTION_CONNECT_OK] == 1);
 		} else {
 			CHECK(status == CONNECTION_DIAL_FAILED && dial.winner < 0);
-			CHECK(attempts[0].outcome == (stop_clock ? CONNECTION_CONNECT_ERROR : CONNECTION_CONNECT_TIMEOUT));
-			CHECK(attempts[1].outcome == (immediate_success ? CONNECTION_CONNECT_TIMEOUT : CONNECTION_CONNECT_REFUSED));
-			CHECK(attempts[0].elapsed_us == (stop_clock ? UINT64_MAX : 5000000U));
+			CHECK(attempts[1].outcomes[stop_clock ? CONNECTION_CONNECT_ERROR : CONNECTION_CONNECT_TIMEOUT] == 1);
+			CHECK(attempts[0].outcomes[immediate_success ? CONNECTION_CONNECT_TIMEOUT : CONNECTION_CONNECT_REFUSED] == 1);
+			CHECK(attempts[1].samples == !stop_clock && observation.result.connect_sum_us[1] == (stop_clock ? 0 : 5000000U));
 		}
 		clock_failed = immediate_success = stop_clock = false;
 		launch_delay = milliseconds = 0;
@@ -175,7 +175,7 @@ int main(void) {
 	milliseconds = 1200;
 	completion_error = 0;
 	CHECK(connection_dial_step(&dial, 1) == CONNECTION_DIAL_CONNECTED && observation.winner == 0 && observation.dial_ms == 1200);
-	CHECK(watched == 0 && available == 3 && observation.result.attempts[0].elapsed_us == 1200000 && close(dial.winner) == 0);
+	CHECK(watched == 0 && available == 3 && observation.result.connect_sum_us[1] == 1200000 && close(dial.winner) == 0);
 
 	for (int scenario = 0; scenario < 5; scenario++) {
 		observation = (connection_observation){ 0 };
@@ -206,10 +206,10 @@ int main(void) {
 			CHECK(connection_dial_step(&dial, 0) == CONNECTION_DIAL_WAIT && dial.pending == 4 && available == 0);
 			if (scenario == 2) {
 				CHECK(connection_dial_step(&dial, 6) == CONNECTION_DIAL_CONNECTED && observation.winner == 1 && close(dial.winner) == 0);
-				CHECK(observation.result.attempts[2].outcome == CONNECTION_CONNECT_CANCELLED);
+				CHECK(observation.result.connect[1].outcomes[CONNECTION_CONNECT_CANCELLED] == 2);
 			} else if (scenario == 3) {
 				milliseconds = 5000;
-				CHECK(connection_dial_step(&dial, 1) == CONNECTION_DIAL_FAILED && observation.result.attempts[0].outcome == CONNECTION_CONNECT_TIMEOUT);
+				CHECK(connection_dial_step(&dial, 1) == CONNECTION_DIAL_FAILED && observation.result.connect[1].outcomes[CONNECTION_CONNECT_TIMEOUT] == 2);
 			} else {
 				connection_dial_cancel(&dial, CONNECTION_CONNECT_CANCELLED);
 			}

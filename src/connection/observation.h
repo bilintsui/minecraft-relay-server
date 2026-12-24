@@ -18,6 +18,10 @@
 #include "../network.h"
 #include "../route/candidates.h"
 
+/* section: defines */
+#define CONNECTION_CONNECT_BOUNDS	4U
+#define CONNECTION_CONNECT_BOUNDS_MS	{ 10U, 50U, 250U, 1000U }
+
 /* section: types */
 typedef enum {
 	CONNECTION_CONNECT_NONE,
@@ -37,19 +41,24 @@ typedef enum {
 	CONNECTION_RELAY_ACTIVE
 } connection_relay_outcome;
 typedef struct {
-	uint32_t family;
-	uint32_t outcome;
-	uint64_t elapsed_us;
-} connection_attempt;
+	uint8_t outcomes[CONNECTION_CONNECT_PENDING];
+	uint8_t within[CONNECTION_CONNECT_BOUNDS];
+	uint8_t samples;
+} connection_connect_totals;
 typedef struct {
-	connection_attempt attempts[ROUTE_CANDIDATE_LIMIT];
-	uint32_t count;
-	uint16_t budget_limited;
-	uint16_t client_cancelled;
-	uint32_t relay;
-	uint32_t local_reply_sent;
+	/* Group wide fields to avoid alignment padding in each family's report. */
+	uint64_t connect_sum_us[2];
 	uint64_t relay_us;
 	net_relay_bytes bytes;
+	uint32_t count;
+	connection_connect_totals connect[2];
+	uint8_t attempted_targets;
+	uint8_t winner_attempt;
+	uint8_t winner_target;
+	uint8_t budget_limited;
+	uint8_t client_cancelled;
+	uint8_t relay;
+	uint8_t local_reply_sent;
 } connection_result;
 typedef struct {
 	connection_result result;
