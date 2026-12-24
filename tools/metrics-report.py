@@ -13,7 +13,9 @@ import ipaddress
 import json
 from pathlib import Path
 import re
+import shutil
 import sys
+import tempfile
 import zlib
 
 # Frozen schema-1 baseline from doc/information/metrics.md. No repository files
@@ -255,6 +257,59 @@ class Instance:
     gaps: int = 0
 
 
+def snapshot_window(state, first, last, unknown, interval=False):
+    deltas, current, limits = {}, {}, {}
+    changes = {}
+    for identity, row in last.rows.items():
+        for key in OPTIONAL_FIELDS.get(identity, ()):
+            if key not in row and counter(identity, key):
+                label = "/".join(identity) + "." + key
+                deltas[label] = None
+        for key, value in row.items():
+            if not isinstance(value, int):
+                continue
+            label = "/".join(identity) + "." + key
+            if counter(identity, key):
+                deltas[label] = None if label in unknown else value - first.rows[identity][key]
+            elif capacity_limit(identity, key):
+                limits[label] = value
+            elif key != "uptime_ms" and identity != ("meta",):
+                current[label] = value
+                if interval and not key.endswith("_high_water"):
+                    changes[label] = value - first.rows[identity][key] if key in first.rows[identity] else None
+    histograms = {}
+    for identity in ROWS:
+        if identity[0] != "histogram":
+            continue
+        prefix = "/".join(identity) + "."
+        fields = {key: deltas[prefix + key] for key in ROWS[identity][1]}
+        unit, sum_key = ("ms", "sum_us") if "sum_us" in fields else ("seconds", "sum_seconds") if "sum_seconds" in fields else ("bytes", "sum_bytes")
+        count = fields["count"]
+        valid = all(value is not None for value in fields.values())
+        mean = fields[sum_key] / count / (1000 if unit == "ms" else 1) if valid and count else None
+        upper_bounds = {}
+        for percentile in (50, 95, 99):
+            bound = next((key[3:] for key, value in fields.items() if key.startswith("le_") and value * 100 >= count * percentile), None) if valid and count else None
+            upper_bounds["p" + str(percentile)] = int(bound) if bound not in (None, "inf") else None
+        histograms["/".join(identity[1:])] = {"count": count, "unit": unit, "mean": mean, "percentile_upper_bounds": upper_bounds,
+                                             "sample_errors": fields.get("sample_errors", 0)}
+    span_ms = last.rows[("meta",)]["uptime_ms"] - first.rows[("meta",)]["uptime_ms"]
+    item = {"instance": state.name, "version": state.version, "version_source": state.version_source,
+            "first": {"seq": first.sequence, "time": first.time, "reason": first.rows[("meta",)]["reason"]},
+            "last": {"seq": last.sequence, "time": last.time, "reason": last.rows[("meta",)]["reason"]}}
+    if interval:
+        return {**item, "span_seconds": span_ms / 1000, "counter_deltas": deltas, "current": current, "gauge_changes": changes, "limits": limits, "histograms": histograms}
+    return {
+        **item, "complete_snapshots": state.count, "reasons": dict(state.reasons), "span_seconds": span_ms / 1000 if span_ms >= 0 else None,
+        "complete_snapshot_bytes": state.snapshot_bytes, "mean_snapshot_bytes": state.snapshot_bytes / state.count,
+        "sequence_gaps": state.gaps,
+        "periodic_spacing_ms": {"min": state.interval_min, "max": state.interval_max},
+        "counter_deltas": deltas, "current": current, "lifetime_peaks": {key: value for key, value in state.peaks.items() if key.endswith("_high_water")},
+        "sampled_gauge_peaks": {key: state.peaks[key] for key in current if not key.endswith("_high_water")},
+        "limits": limits, "histograms": histograms,
+    }
+
+
 class Diagnostics:
     def __init__(self):
         self.errors = Counter()
@@ -268,12 +323,15 @@ class Diagnostics:
 
 
 class Report(Diagnostics):
-    def __init__(self, max_instances=1024):
+    def __init__(self, max_instances=1024, interval_sink=None):
         super().__init__()
+        self.interval_sink = interval_sink
         self.max_instances = max_instances
         self.instances = {}
         self.banners = {}
         self.counts = Counter(input_bytes=0, metrics_bytes=0)
+        if interval_sink is not None:
+            self.counts["intervals"] = 0
         self.helper_events = Counter()
         self.helper_failures = Counter()
 
@@ -482,34 +540,41 @@ class Report(Diagnostics):
                 state.version, state.version_source = state.startup
             state.startup = None
         self.counts["complete_snapshots"] += 1
+        adjacent = False
         if state.last is not None:
-            if batch.sequence != state.last.sequence + 1:
+            adjacent = batch.sequence == state.last.sequence + 1
+            if not adjacent:
                 missing = batch.sequence - state.last.sequence - 1
                 self.issue("sequence_gap", batch.location, "{} missing={}".format(state.name, missing))
                 state.gaps += missing
             elapsed = batch.rows[("meta",)]["uptime_ms"] - state.last.rows[("meta",)]["uptime_ms"]
             if elapsed < 0:
                 self.issue("uptime_decreased", batch.location, state.name)
+                adjacent = False
             elif batch.rows[("meta",)]["reason"] == "periodic":
                 state.interval_min = elapsed if state.interval_min is None else min(state.interval_min, elapsed)
                 state.interval_max = elapsed if state.interval_max is None else max(state.interval_max, elapsed)
+        # Only this pair's validation failures affect its deltas. Accumulate them
+        # separately for the instance-wide comparison against the first snapshot.
+        unknown = set()
         for identity, row in batch.rows.items():
             previous = state.last.rows[identity] if state.last is not None else {}
             if state.last is not None:
                 for key in OPTIONAL_FIELDS.get(identity, ()):
                     if (key in previous) != (key in row):
-                        state.unknown.add("/".join(identity) + "." + key)
+                        unknown.add("/".join(identity) + "." + key)
             for key, value in row.items():
                 if not isinstance(value, int):
                     continue
                 label = "/".join(identity) + "." + key
                 state.peaks[label] = max(state.peaks.get(label, value), value)
-                if counter(identity, key) and value == MAX_U64 and label not in state.unknown:
-                    self.issue("counter_saturated", batch.location, label, warning=True)
-                    state.unknown.add(label)
+                if counter(identity, key) and value == MAX_U64:
+                    if label not in state.unknown and label not in unknown:
+                        self.issue("counter_saturated", batch.location, label, warning=True)
+                    unknown.add(label)
                 if key in previous and (counter(identity, key) or key.endswith("_high_water")) and value < previous[key]:
                     self.issue("counter_decreased", batch.location, label)
-                    state.unknown.add(label)
+                    unknown.add(label)
                 if state.last is not None and capacity_limit(identity, key) and value != state.last.rows[identity][key]:
                     self.issue("limit_changed", batch.location, label)
             if identity[0] == "schedule" and state.last is not None:
@@ -517,14 +582,14 @@ class Report(Diagnostics):
                     if key in row and key in previous and max(row[total], previous[total]) < MAX_U64 and row[key] - previous[key] > row[total] - previous[total]:
                         label = "/".join(identity) + "." + key
                         self.issue("invalid_refresh_delta", batch.location, label)
-                        state.unknown.add(label)
+                        unknown.add(label)
             if identity[0] == "histogram" and state.last is not None:
                 old = state.last.rows[identity]
                 if all(max(row[k], old[k]) < MAX_U64 for k in ROWS[identity][1]):
                     buckets = [value - old[key] for key, value in row.items() if key.startswith("le_")]
                     if buckets != sorted(buckets):
                         self.issue("invalid_histogram_delta", batch.location, "/".join(identity))
-                        state.unknown.update("/".join(identity) + "." + key for key in ROWS[identity][1])
+                        unknown.update("/".join(identity) + "." + key for key in ROWS[identity][1])
                 if identity[1] == "route_ms":
                     route = ("route", identity[2])
                     for family, keys in CONNECT_BUCKETS.items():
@@ -536,8 +601,12 @@ class Report(Diagnostics):
                             deltas.append(current_samples - old_samples)
                         if deltas != sorted(deltas):
                             self.issue("invalid_connect_bucket_delta", batch.location, "/".join(identity) + "/" + family)
-                            state.unknown.update("/".join(identity) + "." + k for k in keys)
-                            state.unknown.update("/".join(route) + ".connect_" + family + "_" + k for k in ("samples", "sum_us"))
+                            unknown.update("/".join(identity) + "." + k for k in keys)
+                            unknown.update("/".join(route) + ".connect_" + family + "_" + k for k in ("samples", "sum_us"))
+        if self.interval_sink is not None and adjacent:
+            self.interval_sink(snapshot_window(state, state.last, batch, unknown, interval=True))
+            self.counts["intervals"] += 1
+        state.unknown.update(unknown)
         state.first = state.first or batch
         state.last = batch
         state.count += 1
@@ -553,53 +622,10 @@ class Report(Diagnostics):
         for state in self.instances.values():
             if state.first is None:
                 continue
-            deltas, current, limits = {}, {}, {}
-            for identity, row in state.last.rows.items():
-                for key in OPTIONAL_FIELDS.get(identity, ()):
-                    if key not in row and counter(identity, key):
-                        label = "/".join(identity) + "." + key
-                        aggregate[label] = deltas[label] = None
-                for key, value in row.items():
-                    if not isinstance(value, int):
-                        continue
-                    label = "/".join(identity) + "." + key
-                    if counter(identity, key):
-                        delta = None if label in state.unknown else value - state.first.rows[identity][key]
-                        deltas[label] = delta
-                        aggregate[label] = None if delta is None or aggregate.get(label, 0) is None else aggregate.get(label, 0) + delta
-                    elif capacity_limit(identity, key):
-                        limits[label] = value
-                    elif key != "uptime_ms" and identity != ("meta",):
-                        current[label] = value
-            histograms = {}
-            for identity in ROWS:
-                if identity[0] != "histogram":
-                    continue
-                prefix = "/".join(identity) + "."
-                fields = {key: deltas[prefix + key] for key in ROWS[identity][1]}
-                unit, sum_key = ("ms", "sum_us") if "sum_us" in fields else ("seconds", "sum_seconds") if "sum_seconds" in fields else ("bytes", "sum_bytes")
-                count = fields["count"]
-                valid = all(value is not None for value in fields.values())
-                mean = fields[sum_key] / count / (1000 if unit == "ms" else 1) if valid and count else None
-                upper_bounds = {}
-                for percentile in (50, 95, 99):
-                    bound = next((key[3:] for key, value in fields.items() if key.startswith("le_") and value * 100 >= count * percentile), None) if valid and count else None
-                    upper_bounds["p" + str(percentile)] = int(bound) if bound not in (None, "inf") else None
-                histograms["/".join(identity[1:])] = {"count": count, "unit": unit, "mean": mean, "percentile_upper_bounds": upper_bounds,
-                                                     "sample_errors": fields.get("sample_errors", 0)}
-            span_ms = state.last.rows[("meta",)]["uptime_ms"] - state.first.rows[("meta",)]["uptime_ms"]
-            instances.append({
-                "instance": state.name, "version": state.version, "version_source": state.version_source,
-                "first": {"seq": state.first.sequence, "time": state.first.time, "reason": state.first.rows[("meta",)]["reason"]},
-                "last": {"seq": state.last.sequence, "time": state.last.time, "reason": state.last.rows[("meta",)]["reason"]},
-                "complete_snapshots": state.count, "reasons": dict(state.reasons), "span_seconds": span_ms / 1000 if span_ms >= 0 else None,
-                "complete_snapshot_bytes": state.snapshot_bytes, "mean_snapshot_bytes": state.snapshot_bytes / state.count,
-                "sequence_gaps": state.gaps,
-                "periodic_spacing_ms": {"min": state.interval_min, "max": state.interval_max},
-                "counter_deltas": deltas, "current": current, "lifetime_peaks": {key: value for key, value in state.peaks.items() if key.endswith("_high_water")},
-                "sampled_gauge_peaks": {key: state.peaks[key] for key in current if not key.endswith("_high_water")},
-                "limits": limits, "histograms": histograms,
-            })
+            item = snapshot_window(state, state.first, state.last, state.unknown)
+            for label, delta in item["counter_deltas"].items():
+                aggregate[label] = None if delta is None or aggregate.get(label, 0) is None else aggregate.get(label, 0) + delta
+            instances.append(item)
         input_bytes = self.counts["input_bytes"]
         return {"report_schema": 1, "ok": not self.errors, "counts": dict(self.counts), "errors": dict(self.errors), "warnings": dict(self.warnings),
                 "metrics_byte_percent": 100 * self.counts["metrics_bytes"] / input_bytes if input_bytes else None,
@@ -959,6 +985,10 @@ def optional_value(item, identity, key):
     return values.get("/".join(identity) + "." + key)
 
 
+def optional_columns(item):
+    return {"{}_{}".format("_".join(identity), key): optional_value(item, identity, key) for identity, fields in OPTIONAL_FIELDS.items() for key in fields}
+
+
 def compact_rows(report):
     for item in report["instances"]:
         delta = item["counter_deltas"]
@@ -972,7 +1002,104 @@ def compact_rows(report):
                **{key: delta["meta." + key] for key in DELIVERY},
                "complete_snapshot_bytes": item["complete_snapshot_bytes"], "mean_snapshot_bytes": item["mean_snapshot_bytes"],
                "periodic_spacing_min_ms": item["periodic_spacing_ms"]["min"], "periodic_spacing_max_ms": item["periodic_spacing_ms"]["max"],
-               **{"{}_{}".format("_".join(identity), key): optional_value(item, identity, key) for identity, fields in OPTIONAL_FIELDS.items() for key in fields}}
+               **optional_columns(item)}
+
+
+def interval_csv_row(item):
+    first, last, delta = item["first"], item["last"], item["counter_deltas"]
+    row = {"instance": item["instance"], "version": item["version"], "first_seq": first["seq"], "last_seq": last["seq"],
+           "first_time": first["time"], "last_time": last["time"], "first_reason": first["reason"], "last_reason": last["reason"], "span_seconds": item["span_seconds"],
+           "accepted_delta": delta["listener.accepted_total"], "worker_spawn_delta": delta["listener.worker_spawn_total"],
+           **{key: delta["meta." + key] for key in DELIVERY}}
+    for key in ("cache_entries", "cache_owned_bytes"):
+        label = "capacity/storage." + key + "_current"
+        row[key + "_current"] = item["current"][label]
+        row[key + "_change"] = item["gauge_changes"][label]
+    for family in ("attempt", "cache", "route"):
+        for identity, _, keys in BY_FAMILY[family]:
+            for key in keys:
+                if counter(identity, key):
+                    row["_".join(identity + (key,))] = delta["/".join(identity) + "." + key]
+    for name in ("attempt_ms/a", "attempt_ms/aaaa", "attempt_ms/srv", "route_ms/short", "route_ms/worker"):
+        timing = item["histograms"][name]
+        prefix = name.replace("/", "_")
+        row[prefix + "_count"] = timing["count"]
+        row[prefix + "_mean"] = timing["mean"]
+        row[prefix + "_p95_upper"] = timing["percentile_upper_bounds"]["p95"]
+    row.update(optional_columns(item))
+    return row
+
+
+def interval_text(item, stream):
+    def show(value):
+        return value if value is not None else "unknown"
+
+    def mean_ms(name):
+        mean = item["histograms"][name]["mean"]
+        return "unavailable" if mean is None else format(mean, ".3g")
+
+    first, last, delta = item["first"], item["last"], item["counter_deltas"]
+    print("{} version={} seq={} -> {}  {} ({}) -> {} ({})  {} s".format(item["instance"], show(item["version"]), first["seq"], last["seq"],
+          show(first["time"]), first["reason"], show(last["time"]), last["reason"], item["span_seconds"]), file=stream)
+    queries = " ".join("{}={}".format(q, show(delta["attempt/" + q + ".dispatched"])) for q in ("a", "aaaa", "srv"))
+    print("  DNS attempts {}  refresh completed={} failed={} pending={} backoff={}".format(
+          queries, show(delta["capacity/supervisor.refresh_completed_total"]), show(delta["capacity/supervisor.refresh_failed_total"]),
+          show(item["current"].get("capacity/supervisor.refresh_pending_current")), show(item["current"].get("capacity/supervisor.refresh_backoff_current"))), file=stream)
+    print("  SRV mean_attempt_ms={} refresh_started={} refresh_joined={}".format(mean_ms("attempt_ms/srv"),
+          show(delta["schedule/background/srv.refresh_started"]), show(delta["schedule/interactive/srv.refresh_joined"])), file=stream)
+    print("  Cache entries={} change={:+d}  owned bytes={} change={:+d}  accepted={}".format(
+          item["current"]["capacity/storage.cache_entries_current"], item["gauge_changes"]["capacity/storage.cache_entries_current"],
+          item["current"]["capacity/storage.cache_owned_bytes_current"], item["gauge_changes"]["capacity/storage.cache_owned_bytes_current"], show(delta["listener.accepted_total"])), file=stream)
+    for mode in ("short", "worker"):
+        prefix = "route/" + mode + "."
+        print("  {} requests={} waited={} mean_route_ms={} connected_ipv4={} connected_ipv6={}".format(
+              mode, show(delta[prefix + "requests_started"]), show(delta[prefix + "resolution_waited"]), mean_ms("route_ms/" + mode),
+              show(delta[prefix + "connect_ipv4_ok"]), show(delta[prefix + "connect_ipv6_ok"])), file=stream)
+
+
+def interval_report(paths, args):
+    # An invalid gzip trailer or unreadable later rotation must not leave a partial
+    # report on stdout. Spool the selected representation, never the source logs.
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", newline="") as output:
+        writer = None
+
+        def emit(item):
+            nonlocal writer
+            if args.format == "json":
+                if report.counts["intervals"]:
+                    output.write(",\n")
+                output.write(json.dumps(item, separators=(",", ":")))
+            elif args.format == "csv":
+                row = interval_csv_row(item)
+                if writer is None:
+                    writer = csv.DictWriter(output, fieldnames=list(row))
+                    writer.writeheader()
+                writer.writerow(row)
+            else:
+                interval_text(item, output)
+
+        report = Report(args.max_instances, emit)
+        read_inputs(paths, report)
+        result = report.result()
+        output.seek(0)
+        if args.format == "json":
+            print("{")
+            for key, value in result.items():
+                print(json.dumps(key) + ": ", end="")
+                json.dump(value, sys.stdout)
+                print(",")
+            print('"intervals": [')
+        elif args.format == "text":
+            print("Intervals: {}  Snapshots: {} complete, {} rejected".format(report.counts["intervals"], report.counts["complete_snapshots"], report.counts["rejected_snapshots"]))
+            print("Validation: {} errors, {} warnings".format(sum(report.errors.values()), sum(report.warnings.values())))
+            for issue in report.examples:
+                print("{}: {}:{} {} {}".format(issue["severity"], issue.get("input", "-"), issue.get("line", "-"), issue["code"], issue["detail"]))
+        elif report.errors or report.warnings:
+            print("metrics-report: {} validation errors, {} warnings; use --format json for details".format(sum(report.errors.values()), sum(report.warnings.values())), file=sys.stderr)
+        shutil.copyfileobj(output, sys.stdout)
+        if args.format == "json":
+            print("]}")
+        return 0 if result["ok"] else 1
 
 
 def session_csv_rows(result):
@@ -1015,17 +1142,24 @@ def main(argv=None):
     parser.add_argument("--log-name", default="access.log", help="base filename for directory scanning and explicit rotation ordering (default: access.log)")
     parser.add_argument("--format", choices=("text", "json", "csv"), default="text")
     parser.add_argument("--max-instances", type=int, default=1024, help="bound retained instance/startup state (default: 1024)")
-    parser.add_argument("--sessions", action="store_true", help="report LOGIN and TRANSFER worker sessions instead of aggregate Metrics")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--sessions", action="store_true", help="report LOGIN and TRANSFER worker sessions instead of aggregate Metrics")
+    mode.add_argument("--intervals", action="store_true", help="compare consecutive complete Metrics snapshots within each instance")
     parser.add_argument("--max-sessions", type=int, default=100000, help="bound retained session IDs with --sessions (default: 100000)")
     args = parser.parse_args(argv)
     if args.logs.count("-") > 1 or args.max_instances <= 0 or Path(args.log_name).name != args.log_name:
         parser.error("stdin can appear once, --max-instances must be positive, and --log-name must be a basename")
     if args.max_sessions <= 0:
         parser.error("--max-sessions must be positive")
-    report = SessionReport(args.max_sessions) if args.sessions else Report(args.max_instances)
     try:
-        read_inputs(expand_inputs(args.logs, args.log_name), report)
+        paths = expand_inputs(args.logs, args.log_name)
+        if args.intervals:
+            return interval_report(paths, args)
+        report = SessionReport(args.max_sessions) if args.sessions else Report(args.max_instances)
+        read_inputs(paths, report)
         result = report.result()
+    except BrokenPipeError:
+        raise
     except (OSError, EOFError, ValueError, zlib.error) as error:
         print("metrics-report: {}".format(error), file=sys.stderr)
         return 2

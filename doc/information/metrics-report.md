@@ -25,6 +25,27 @@ The default text report summarizes delivery health, log volume, periodic spacing
 
 Debian packages also include the optional script at `/usr/share/doc/mcrelay/examples/metrics-report.py`; use that path with `python3` when running the packaged copy.
 
+## Interval reports
+Use `--intervals` to see when DNS attempts, refresh work, route waits and connection outcomes occurred. For a listener emitting every 900 seconds, two consecutive periodic snapshots normally cover 15 minutes. The first and last windows can be shorter.
+
+```sh
+python3 tools/metrics-report.py --intervals /var/log/mcrelay
+python3 tools/metrics-report.py --intervals --format csv access.log.1.gz access.log > intervals.csv
+python3 tools/metrics-report.py --intervals --format json access.log > intervals.json
+```
+
+The reader pairs consecutive sequence numbers from the same instance, including pairs across log rotations. Each endpoint must be a complete, valid snapshot. A gap, a rejected snapshot or a decrease in monotonic uptime breaks the pair. The next consecutive pair can still be reported. With one valid snapshot and no errors, the report succeeds with zero intervals and CSV produces no output. `--intervals` and `--sessions` are mutually exclusive.
+
+Each interval includes both sequence numbers, wall-clock timestamps, snapshot reasons and the version when known. `span_seconds` uses the difference in monotonic uptime, even when two snapshots share a wall-clock second. Reconfiguration, disable and shutdown records can create irregular intervals. Compare counts over equal durations or divide by the actual positive duration for rates.
+
+- Text summarizes each pair, including DNS attempts by query type, refresh outcomes and backlog, cache changes and results for short connections and workers.
+- CSV writes one row per pair. Compare `attempt_srv_dispatched`, `attempt_ms_srv_mean`, `schedule_interactive_srv_refresh_joined`, `route_short_resolution_waited` and `route_ms_short_mean` to find periods when SRV work and slow routing coincide. These are interval totals and means across routes. They cannot attribute a specific delay to a specific request. The `_p95_upper` columns give bucket bounds in milliseconds.
+- JSON keeps the usual instance and aggregate summaries and adds `counts.intervals` and an `intervals` array. Each item has `first` and `last` endpoints, `counter_deltas` and `histograms` calculated over that pair, and end-of-interval `current` values and `limits`. Signed `gauge_changes` subtract the starting values from the ending values and exclude lifetime high-water marks. A drop in cache storage therefore appears as a negative number.
+
+A missing optional field or an invalid counter delta makes the affected comparison unknown. Later valid pairs can still report that field even if its whole-instance delta is unknown. Instance summaries can span sequence gaps, so the sum of available intervals can differ from a summary. Diagnostics and exit codes still cover the entire input.
+
+The reader buffers the selected output in a temporary file until it finishes reading all inputs. This keeps memory bounded by the instance limit and avoids returning a partial report for a truncated gzip file. Allow temporary space for the interval rows, especially for detailed JSON output.
+
 ## Long-session reports
 Use `--sessions` to read the LOGIN and TRANSFER access records. It accepts the same files, directories, gzip streams and rotation order as the Metrics report. It also works on logs collected with Metrics disabled. To redact `src` or `peer`, keep the field label and the comma-space separator. The address value can be cleared or replaced with printable ASCII text that contains no comma-space separator. Keep the separate port and family fields when present. In older logs the combined address and port can be replaced as one value. [Access log format](logging.md#long-session-endings)
 

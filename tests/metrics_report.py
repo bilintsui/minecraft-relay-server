@@ -84,6 +84,12 @@ def replace_fields(batch, selector, **updates):
     return b"".join(lines)
 
 
+def periodic_batch(sequence, **meta):
+    batch = BATCHES[3].replace(b" seq=2 ", b" seq=%d " % sequence)
+    meta.setdefault("uptime_ms", (sequence - 1) * 900000 + 152)
+    return replace_fields(batch, b" family=meta ", **meta)
+
+
 def limit_counters(batch, value):
     labels = []
     for family, dimension, values, keys in LIMIT_COUNTER_ROWS:
@@ -645,6 +651,92 @@ class MetricsReportTests(unittest.TestCase):
         self.assertEqual(item["counter_deltas"]["listener.accepted_total"], 6)
         self.assertEqual(item["counter_deltas"]["listener.worker_spawn_total"], 1)
         self.assertIsNone(item["version"])
+        self.assertNotIn("intervals", report)
+
+    def test_intervals_pair_by_instance_across_rotations(self):
+        banner = b"[2020-01-01 08:45:18 UTC+08:00] [INFO] Starting mcrelay v1.3 on PID 102...\n"
+        # Interleave instances and split the last periodic batch across a compressed rotation.
+        older, current = self.root / "access.log.1.gz", self.root / "access.log"
+        cut = BATCHES[3].index(b"\n") + 1
+        older.write_bytes(gzip.compress(BATCHES[0] + banner + BATCHES[2] + BATCHES[1] + BATCHES[3][:cut]))
+        third = periodic_batch(3, reason="reconfigure", uptime_ms=900155)
+        current.write_bytes(BATCHES[3][cut:] + third)
+        report = self.run_tool(paths=[current, older], extra=("--intervals",))
+        self.assertEqual(report["counts"]["intervals"], 3)
+        old, new, reload = sorted(report["intervals"], key=lambda row: (row["instance"], row["first"]["seq"]))
+        self.assertEqual((old["instance"], old["version"], old["last"]["reason"], old["span_seconds"]), ("101-1000-0", None, "shutdown", 250.495))
+        self.assertEqual((new["instance"], new["version"], new["span_seconds"]), ("102-2000-0", "v1.3", 900))
+        self.assertEqual(new["first"], {"seq": 1, "reason": "startup", "time": "2020-01-01T08:45:19+08:00"})
+        self.assertEqual(new["last"], reload["first"])
+        self.assertEqual((reload["last"]["seq"], reload["last"]["reason"], reload["span_seconds"]), (3, "reconfigure", 0.003))
+
+    def test_intervals_capture_traffic(self):
+        traffic = (FIXTURES / "traffic.log").read_bytes()
+        row, = self.run_tool(traffic, extra=("--intervals",))["intervals"]
+        self.assertEqual([row["counter_deltas"][k] for k in ("listener.accepted_total", "attempt/a.dispatched", "route/short.resolution_waited", "cache/a.expiry_positive")], [6, 1, 1, 1])
+        timing = row["histograms"]["route_ms/short"]
+        self.assertEqual((timing["count"], timing["percentile_upper_bounds"]["p95"]), (5, 50))
+        self.assertAlmostEqual(timing["mean"], 9.1848)
+        exported = self.run_tool(traffic, extra=("--intervals",), format="csv")
+        line, = csv.DictReader(io.StringIO(exported.stdout.decode()))
+        self.assertEqual((line["attempt_aaaa_dispatched"], line["route_short_resolution_waited"], line["route_ms_short_p95_upper"]), ("1", "1", "50"))
+
+    def test_intervals_signed_cache_changes_and_optional_extensions(self):
+        def frame(sequence, count, entries):
+            batch = replace_fields(periodic_batch(sequence), b" scope=storage ", cache_entries_current=entries, cache_entries_high_water=5, cache_owned_bytes_current=entries * 2048)
+            batch = extend_row(batch, b" scope=supervisor ", refresh_completed_total=count)
+            return extend_row(batch, b" family=route ", b" request_mode=short ", connect_ipv4_ok=count)
+
+        data = BATCHES[2] + frame(2, 5, 5) + frame(3, 7, 2)
+        first, second = self.run_tool(data, extra=("--intervals",))["intervals"]
+        for label in ("capacity/supervisor.refresh_completed_total", "route/short.connect_ipv4_ok"):
+            self.assertIsNone(first["counter_deltas"][label])
+            self.assertEqual(second["counter_deltas"][label], 2)
+        self.assertEqual(second["current"]["capacity/storage.cache_entries_current"], 2)
+        self.assertEqual(second["gauge_changes"]["capacity/storage.cache_owned_bytes_current"], -6144)
+        rows = self.run_tool(paths=["-"], stdin=gzip.compress(data), format="csv", extra=("--intervals",))
+        a, b = csv.DictReader(io.StringIO(rows.stdout.decode()))
+        self.assertEqual((a["first_seq"], a["last_seq"], a["cache_entries_change"], a["capacity_supervisor_refresh_completed_total"]), ("1", "2", "3", ""))
+        self.assertEqual((b["first_seq"], b["last_seq"], b["cache_entries_change"], b["capacity_supervisor_refresh_completed_total"]), ("2", "3", "-3", "2"))
+        plain = self.run_tool(data, format="text", extra=("--intervals",)).stdout
+        self.assertIn(b"Intervals: 2", plain)
+        self.assertIn(b"seq=1 -> 2", plain)
+        self.assertIn(b"refresh completed=unknown", plain)
+        self.assertIn(b"refresh completed=2", plain)
+        self.assertIn(b"connected_ipv4=2", plain)
+
+    def test_intervals_skip_broken_boundaries_and_resume(self):
+        incomplete = b"".join(periodic_batch(3).splitlines(keepends=True)[:-1])
+        data = BATCHES[2] + BATCHES[3] + incomplete + periodic_batch(5) + periodic_batch(6, uptime_ms=3000) + periodic_batch(7, uptime_ms=3000)
+        result = self.run_tool(data, extra=("--intervals",), expected=1)
+        self.assertEqual(result["errors"], {"incomplete_snapshot": 1, "sequence_gap": 1, "uptime_decreased": 1})
+        self.assertEqual([(i["first"]["seq"], i["last"]["seq"], i["span_seconds"]) for i in result["intervals"]], [(1, 2, 900), (6, 7, 0)])
+
+    def test_intervals_localize_invalid_deltas(self):
+        def frame(sequence, missed, joined, coalesced, failures):
+            batch = periodic_batch(sequence, missed_intervals=missed, scheduler_failures=failures)
+            selector = b" priority=interactive qtype=srv started="
+            return extend_row(replace_fields(batch, selector, coalesced=coalesced), selector, refresh_joined=joined)
+
+        data = frame(2, 5, 1, 4, 0) + frame(3, 2, 3, 5, REPORT.MAX_U64) + frame(4, 3, 4, 6, REPORT.MAX_U64)
+        result = self.run_tool(data, extra=("--intervals",), expected=1)
+        self.assertEqual(result["errors"], {"counter_decreased": 1, "invalid_refresh_delta": 1})
+        self.assertEqual(result["warnings"], {"counter_saturated": 1})
+        for label in ("meta.missed_intervals", "schedule/interactive/srv.refresh_joined"):
+            self.assertEqual([i["counter_deltas"][label] for i in result["intervals"]], [None, 1])
+            self.assertIsNone(result["aggregate_counter_deltas"][label])
+        self.assertEqual([i["counter_deltas"]["meta.scheduler_failures"] for i in result["intervals"]], [None, None])
+
+    def test_intervals_empty_input_errors_and_mode_conflicts(self):
+        self.assertEqual(self.run_tool(BATCHES[0], extra=("--intervals",))["intervals"], [])
+        self.assertEqual(self.run_tool(BATCHES[0], format="csv", extra=("--intervals",)).stdout, b"")
+        self.assertEqual(self.run_tool(b"", extra=("--intervals",), expected=1)["errors"], {"no_complete_snapshots": 1})
+        self.run_tool(extra=("--intervals", "--sessions"), expected=2)
+        # A read error after the first pair must not expose a partial report.
+        truncated = gzip.compress(DATA + periodic_batch(3))[:-5]
+        for fmt in ("json", "csv", "text"):
+            result = self.run_tool(truncated, format=fmt, extra=("--intervals",), expected=2)
+            self.assertEqual(result.stdout, b"")
 
     def test_unterminated_record_and_oversized_record(self):
         report = self.run_tool(BATCHES[0][:-1], expected=1)
