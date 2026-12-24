@@ -234,6 +234,20 @@ class RedactAcceptLogTests(unittest.TestCase):
         self.assertEqual(result, expected)
         self.assertEqual(self.run_tool(result).stdout, expected)
 
+    def test_srv_targets(self):
+        source = INFO + b"src: 192.0.2.14, src_port: 51024, src_family: ipv4, type: "
+        dst = b", vhost: play.example, dst: backup.example, dst_port: 25566, dst_ip: 192.0.2.20, dst_family: ipv4, dst_candidates: dual"
+        for kind, ending in ((b"motd", b", status: accept\n"), (b"game", WORKER + ACCEPT)):
+            for attempts, targets in ((1, 1), (5, 2), (128, 32), (128, 128)):
+                suffix = b", attempts: %d, connect_ms: 1500, srv_targets: %d" % (attempts, targets)
+                output = self.run_tool(source + kind + dst + suffix + ending).stdout
+                self.assertIn(suffix, output)
+                self.assertNotIn(b"192.0.2.", output)
+                self.assertNotIn(b".example", output)
+            for attempts, targets in ((1, 0), (1, 2), (5, 1), (129, 128)):
+                suffix = b", attempts: %d, connect_ms: 1500, srv_targets: %d" % (attempts, targets)
+                self.assertEqual(self.run_tool(source + kind + dst + suffix + ending, expected=1).stdout, b"")
+
     def test_status_candidate_families(self):
         setup = (INFO + b"src: 192.0.2.14, src_port: 51024, src_family: ipv4, type: motd, vhost: play.example, "
                  b"dst: 2001:db8::20, dst_port: 25565, dst_family: ipv6, dst_candidates: ")

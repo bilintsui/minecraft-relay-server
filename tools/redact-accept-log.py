@@ -50,7 +50,7 @@ DESTINATION_PORT = re.compile(rb":" + PORT + rb"$")
 DESTINATION_FIELDS = re.compile(
     rb"(?P<name>" + ENDPOINT + rb")(?:, dst_port: (?P<port>" + PORT + rb")(?:, dst_ip: (?P<ip>" + ENDPOINT + rb"))?"
     rb"(?:, dst_family: (?P<family>" + FAMILY + rb")(?:, dst_candidates: (?P<candidates>ipv[46]_only|dual|unknown)"
-    rb"(?P<dial>, attempts: [1-4], connect_ms: (?P<ms>[0-9]{1,20}))?)?)?)?")
+    rb"(?P<dial>, attempts: (?P<attempts>[1-9][0-9]{0,2}), connect_ms: (?P<ms>[0-9]{1,20})(?:, srv_targets: (?P<targets>[1-9][0-9]{0,2}))?)?)?)?)?")
 SOURCE_ENDPOINT = re.compile(rb"(?:[^:\[\]]*|\[[^\]]*\])(:" + PORT + rb")")
 # A logged dst endpoint can contain an unbracketed IPv6 address followed by a port.
 ADDRESS_TOKEN = re.compile(
@@ -123,8 +123,10 @@ def destination_fields(line, start, end, status, split):
         candidates = match["candidates"]
         if candidates and candidates.endswith(b"_only") and candidates != match["family"] + b"_only":
             return None
-        if match["dial"] and (unresolved or int(match["ms"]) >= 1 << 64):
-            return None
+        if match["dial"]:
+            targets = int(match["targets"] or b"1")
+            if unresolved or int(match["ms"]) >= 1 << 64 or not targets <= int(match["attempts"]) <= min(128, 4 * targets):
+                return None
         end = match.end("name")
     kind = b"IP" if parse_address(line[start:end]) is not None else b"BACKEND"
     fields.append((kind, start, end))

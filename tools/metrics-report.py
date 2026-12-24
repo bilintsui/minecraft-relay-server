@@ -91,12 +91,15 @@ RELAY_OUTCOMES = ("relay_closed", "relay_idle", "relay_error", "relay_interrupte
 SESSION_FIELDS = (tuple("connect_{}_{}".format(family, key) for family in ("ipv4", "ipv6") for key in CONNECT_OUTCOMES + ("samples", "sum_us"))
                   + RELAY_OUTCOMES + ("relay_samples", "relay_sum_us", "relay_to_client_bytes", "relay_to_upstream_bytes"))
 DIAL_FIELDS = ("dial_multiple", "dial_fallback_ok", "dial_budget_limited")
+FAILOVER_FIELDS = ("srv_failover_started", "srv_failover_ok", "srv_failover_unavailable", "srv_failover_limited")
+DIAL_SUBSETS = (("dial_fallback_ok", "dial_multiple"), ("srv_failover_started", "dial_multiple"),
+                ("srv_failover_ok", "srv_failover_started"), ("srv_failover_ok", "dial_fallback_ok"))
 REFRESH_GAUGES = ("interests_refresh_current", "refresh_entries_current", "refresh_pending_current", "refresh_backoff_current")
 REFRESH_COUNTERS = ("refresh_completed_total", "refresh_failed_total")
 REFRESH_SCHEDULE = ("refresh_started", "refresh_coalesced", "refresh_joined")
 REFRESH_SUBSETS = {"background": {"refresh_started": "started", "refresh_coalesced": "coalesced"}, "interactive": {"refresh_joined": "coalesced"}}
 OPTIONAL_FIELDS = {
-    **{("histogram", "route_ms", mode): CONNECT_BUCKETS["ipv4"] + CONNECT_BUCKETS["ipv6"] for mode in ("short", "worker")},
+    **{("histogram", "route_ms", mode): CONNECT_BUCKETS["ipv4"] + CONNECT_BUCKETS["ipv6"] + FAILOVER_FIELDS for mode in ("short", "worker")},
     ("listener",): ("worker_reports_received_total", "worker_reports_missing_total", "worker_reports_invalid_total", "worker_reports_unfinished_total"),
     ("route", "short"): SESSION_FIELDS + ("local_replies_sent",) + DIAL_FIELDS,
     ("route", "worker"): SESSION_FIELDS + DIAL_FIELDS,
@@ -137,7 +140,7 @@ WORKER_VHOST = r", vhost: (?P<vhost>.*)"
 WORKER_DST = re.compile(
     r"(?P<dst>[^,]*(?:,(?! )[^,]*)*)(?:, dst_port: (?P<dst_port>[0-9]{1,5})(?:, dst_ip: (?P<dst_ip>[^,]*(?:,(?! )[^,]*)*))?"
     r"(?:, dst_family: (?P<dst_family>ipv[46])(?:, dst_candidates: (?P<dst_candidates>ipv[46]_only|dual|unknown)"
-    r"(?:, attempts: (?P<attempts>[1-4]), connect_ms: (?P<connect_ms>[0-9]{1,20}))?)?)?)?")
+    r"(?:, attempts: (?P<attempts>[1-9][0-9]{0,2}), connect_ms: (?P<connect_ms>[0-9]{1,20})(?:, srv_targets: (?P<srv_targets>[1-9][0-9]{0,2}))?)?)?)?)?")
 LEGACY_DST = re.compile(r"(?P<dst>.*):(?P<dst_port>[0-9]{1,5})")
 WORKER_ROUTE_STATUSES = ("accept", "reject_dstnoresolve", "reject_dstnoconnect", "reject_seedoverflow")
 WORKER_LOG_FIELDS = {
@@ -216,6 +219,22 @@ def counter(identity, key):
 
 def capacity_limit(identity, key):
     return not counter(identity, key) and (key.endswith("_limit") or key == "interactive_reserve")
+
+
+def invalid_dial_subsets(rows, mode, previous=None):
+    def identity(key):
+        return ("histogram", "route_ms", mode) if key in FAILOVER_FIELDS else ("route", mode)
+
+    def count(key):
+        row = identity(key)
+        value = rows[row].get(key, MAX_U64)
+        baseline = previous[row].get(key, MAX_U64) if previous is not None else 0
+        return value - baseline if baseline <= value < MAX_U64 else None
+
+    for key, total in DIAL_SUBSETS:
+        part, whole = count(key), count(total)
+        if part is not None and whole is not None and part > whole:
+            yield "/".join(identity(key)) + "." + key
 
 
 def timestamp(text):
@@ -489,8 +508,8 @@ class Report(Diagnostics):
             checks["refresh_ownership"] = sum(jobs[key] for key in REFRESH_GAUGES if key != "refresh_entries_current") <= jobs["refresh_entries_current"]
         for mode in ("short", "worker"):
             row = rows[("route", mode)]
-            if "dial_multiple" in row and "dial_fallback_ok" in row:
-                checks["dial_fallback_" + mode] = row["dial_fallback_ok"] <= row["dial_multiple"]
+            for label in invalid_dial_subsets(rows, mode):
+                checks[label] = False
             settled = [v for k, v in row.items() if k.startswith("outcome_")]
             if max(settled + [row["requests_started"], row["pending_current"]]) < MAX_U64:
                 checks["route_settlement_" + mode] = row["requests_started"] == sum(settled) + row["pending_current"]
@@ -603,6 +622,11 @@ class Report(Diagnostics):
                             self.issue("invalid_connect_bucket_delta", batch.location, "/".join(identity) + "/" + family)
                             unknown.update("/".join(identity) + "." + k for k in keys)
                             unknown.update("/".join(route) + ".connect_" + family + "_" + k for k in ("samples", "sum_us"))
+        if adjacent:
+            for mode in ("short", "worker"):
+                for label in dict.fromkeys(invalid_dial_subsets(batch.rows, mode, state.last.rows)):
+                    self.issue("invalid_dial_delta", batch.location, label)
+                    unknown.add(label)
         if self.interval_sink is not None and adjacent:
             self.interval_sink(snapshot_window(state, state.last, batch, unknown, interval=True))
             self.counts["intervals"] += 1
@@ -678,6 +702,11 @@ def session_destination_fields(destination, status, split):
             return None
         fields["attempts"] = int(fields["attempts"])
         fields["connect_ms"] = int(fields["connect_ms"])
+        if fields["srv_targets"] is not None:
+            fields["srv_targets"] = int(fields["srv_targets"])
+        targets = fields["srv_targets"] or 1
+        if not targets <= fields["attempts"] <= min(128, 4 * targets):
+            return None
     if not unresolved and fields["dst_ip"] is None:
         literal = fields["dst"]
         if literal.startswith("[") and literal.endswith("]"):
@@ -866,7 +895,7 @@ class SessionReport(Diagnostics):
                 "end_status": terminal.status if terminal else None, "end_reason": terminal.fields.get("reason") if terminal else None,
                 "errno": terminal.fields.get("errno") if terminal else None, "worker_exit_time": worker_exit.time if worker_exit else None,
                 "worker_signal": exit_fields.get("signal"), "worker_exit_code": exit_fields.get("exit_code"), "worker_exit_reason": exit_fields.get("reason"),
-                **{key: connection_fields.get(key) for key in ("src_family", "peer_family", "dst", "dst_port", "dst_ip", "dst_family", "dst_candidates", "attempts", "connect_ms")},
+                **{key: connection_fields.get(key) for key in ("src_family", "peer_family", "dst", "dst_port", "dst_ip", "dst_family", "dst_candidates", "attempts", "connect_ms", "srv_targets")},
                 **{key: end_fields.get(key) for key in ("side", "operation", "read_eof", "pending_bytes")}}
 
     def result(self):
@@ -1055,6 +1084,7 @@ def interval_text(item, stream):
         print("  {} requests={} waited={} mean_route_ms={} connected_ipv4={} connected_ipv6={}".format(
               mode, show(delta[prefix + "requests_started"]), show(delta[prefix + "resolution_waited"]), mean_ms("route_ms/" + mode),
               show(delta[prefix + "connect_ipv4_ok"]), show(delta[prefix + "connect_ipv6_ok"])), file=stream)
+        print("    " + " ".join("{}={}".format(key, show(delta["histogram/route_ms/" + mode + "." + key])) for key in FAILOVER_FIELDS), file=stream)
 
 
 def interval_report(paths, args):
@@ -1217,7 +1247,7 @@ def main(argv=None):
                     summary = " ".join("{}={}".format(k, "unknown" if v is None else v) for k, v in values.items() if v != 0) or "no change"
                 else:
                     summary = "unknown"
-                title = {"listener": "worker reports", "route": "connection results", "histogram": "connect latency buckets (ms)",
+                title = {"listener": "worker reports", "route": "connection results", "histogram": "connect latency buckets (ms) and SRV failover",
                          "capacity": "DNS refresh", "schedule": "DNS refresh schedule"}[identity[0]]
                 if identity[0] == "schedule":
                     title = " ".join(identity[1:]) + " " + title

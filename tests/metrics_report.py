@@ -253,6 +253,39 @@ class MetricsReportTests(unittest.TestCase):
             self.assertEqual(self.run_tool(batch(2, 1, 2), expected=1)["counts"]["rejected_snapshots"], 1)
             self.assertIsNone(self.run_tool(BATCHES[2] + batch(3, 2, 1))["aggregate_counter_deltas"]["route/" + mode + ".dial_multiple"])
 
+    def test_srv_failover_subsets_and_intervals(self):
+        for mode in ("short", "worker"):
+            def frame(seq, multiple, fallback, started, ok):
+                row = b" request_mode=" + mode.encode() + b" "
+                data = extend_row(periodic_batch(seq), b" family=route ", row, dial_multiple=multiple, dial_fallback_ok=fallback)
+                return extend_row(data, b" name=route_ms" + row, srv_failover_started=started, srv_failover_ok=ok, srv_failover_unavailable=seq, srv_failover_limited=0)
+
+            prefix = "histogram/route_ms/" + mode + "."
+            first = frame(2, 5, 3, 3, 1)
+            valid = frame(3, 8, 5, 4, 2)
+            data = first + valid
+            result = self.run_tool(data, extra=("--intervals",))
+            for delta in (result["aggregate_counter_deltas"], result["intervals"][0]["counter_deltas"]):
+                self.assertEqual([delta[prefix + key] for key in REPORT.FAILOVER_FIELDS], [1, 1, 1, 0])
+            self.assertIn(b"srv_failover_ok=1", self.run_tool(data, format="text", extra=("--intervals",)).stdout)
+            row, = csv.DictReader(io.StringIO(self.run_tool(data, format="csv").stdout.decode()))
+            self.assertEqual(row["histogram_route_ms_" + mode + "_srv_failover_started"], "1")
+            self.assertIsNone(self.run_tool(periodic_batch(2) + valid)["aggregate_counter_deltas"][prefix + "srv_failover_ok"])
+            for values in ((2, 2, 3, 0), (3, 2, 1, 2), (3, 1, 2, 2)):
+                self.assertEqual(self.run_tool(frame(2, *values), expected=1)["counts"]["rejected_snapshots"], 1)
+            for values, field in (((6, 5, 4, 2), "dial_fallback_ok"), ((6, 4, 5, 2), "srv_failover_started"),
+                                  ((8, 5, 4, 3), "srv_failover_ok"), ((8, 4, 5, 3), "srv_failover_ok")):
+                bad = first + frame(3, *values) + frame(4, *(v + 1 for v in values))
+                report = self.run_tool(bad, extra=("--intervals",), expected=1)
+                self.assertEqual(report["errors"], {"invalid_dial_delta": 1})
+                key = (prefix if field.startswith("srv_") else "route/" + mode + ".") + field
+                self.assertEqual([i["counter_deltas"][key] for i in report["intervals"]], [None, 1])
+                self.assertIsNone(report["aggregate_counter_deltas"][key])
+            saturated = self.run_tool(first + frame(3, 6, REPORT.MAX_U64, 4, 2))
+            self.assertEqual(saturated["warnings"], {"counter_saturated": 1})
+            reset = self.run_tool(first + frame(3, 6, 2, 4, 2), expected=1)
+            self.assertEqual(reset["errors"], {"counter_decreased": 1})
+
     def test_connection_result_extensions(self):
         def append(batch, extension):
             return re.sub(rb"( family=route [^\n]* request_mode=short [^\n]*)", lambda m: m[0] + b" " + extension, batch)
@@ -841,6 +874,19 @@ class MetricsReportTests(unittest.TestCase):
         for invalid in ("ipv6_only", "other", "dual, attempts: 5, connect_ms: 5", "dual, attempts: 2"):
             malformed = worker_record("accept", route + invalid, LOGIN_NAME, source=source)
             report = self.run_tool(malformed, extra=("--sessions",), expected=1)
+            self.assertEqual(report["errors"]["invalid_session_fields"], 1)
+
+    def test_session_srv_targets(self):
+        def record(attempts, targets):
+            setup = ", type: game, vhost: a.example, dst: b.example, dst_port: 25566, dst_ip: 192.0.2.20, dst_family: ipv4, dst_candidates: dual"
+            return worker_record("accept", setup + f", attempts: {attempts}, connect_ms: 980, srv_targets: {targets}", LOGIN_NAME,
+                                 source="src: 192.0.2.14, src_port: 51024, src_family: ipv4")
+
+        for attempts, targets in ((1, 1), (5, 2), (128, 32), (128, 128)):
+            row, = self.run_tool(record(attempts, targets), extra=("--sessions",))["sessions"]
+            self.assertEqual((row["attempts"], row["srv_targets"]), (attempts, targets))
+        for attempts, targets in ((0, 1), (1, 0), (1, 2), (5, 1), (129, 128)):
+            report = self.run_tool(record(attempts, targets), extra=("--sessions",), expected=1)
             self.assertEqual(report["errors"]["invalid_session_fields"], 1)
 
     def test_session_uses_split_numeric_dst_without_dst_ip(self):
