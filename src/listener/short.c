@@ -258,9 +258,9 @@ static int listener_short_watch(void *owner, size_t index, int fd, bool add) {
 	if (!add) {
 		return listener_events_remove(connection->dial_events, fd);
 	}
-	/* Each attempt has a distinct source until this connection's last ready batch is retired. */
+	/* The ready batch saves both values before a target transition can reuse a slot. */
 	listener_event_source *source = &connection->dial_sources[index];
-	*source = (listener_event_source){ .connection = connection, .generation = index + 1U, .kind = LISTENER_EVENT_DIAL };
+	*source = (listener_event_source){ .connection = connection, .generation = connection->dial.serial[index], .kind = LISTENER_EVENT_DIAL, .slot = (unsigned int)index };
 	return listener_events_add(connection->dial_events, fd, EPOLLOUT | EPOLLRDHUP, source);
 }
 
@@ -293,8 +293,9 @@ listener_connection_progress listener_short_dial(listener_connection *connection
 	return listener_short_drive(connection, events, &now, 0);
 }
 
-listener_connection_progress listener_short_event(listener_connection *connection, listener_event_kind kind, uint32_t event_flags,
-	uint64_t source_generation, const listener_events *events, const struct timespec *now) {
+listener_connection_progress listener_short_event(listener_connection *connection, const listener_ready_event *ready, const listener_events *events, const struct timespec *now) {
+	listener_event_kind kind = ready->source->kind;
+	uint32_t event_flags = ready->flags;
 	size_t activity = 0;
 	if (kind == LISTENER_EVENT_CLIENT) {
 		if (event_flags & EPOLLERR) {
@@ -309,12 +310,14 @@ listener_connection_progress listener_short_event(listener_connection *connectio
 			connection->client_read_paused = true;
 		}
 	} else if (kind == LISTENER_EVENT_DIAL) {
-		if (connection->state != LISTENER_CONNECTION_SHORT_CONNECTING || !source_generation || source_generation > ROUTE_CANDIDATE_LIMIT || connection->dial.sockets[source_generation - 1] < 0) {
+		unsigned int slot = ready->source_slot;
+		if (connection->state != LISTENER_CONNECTION_SHORT_CONNECTING || slot >= ROUTE_CANDIDATE_LIMIT || connection->dial.sockets[slot] < 0
+			|| !ready->source_generation || ready->source_generation != connection->dial.serial[slot]) {
 			return LISTENER_CONNECTION_PENDING;
 		}
-		return listener_short_dial(connection, events, 1U << (source_generation - 1));
+		return listener_short_dial(connection, events, 1U << slot);
 	} else if (kind == LISTENER_EVENT_UPSTREAM) {
-		if (source_generation != connection->upstream_source.generation) {
+		if (ready->source_generation != connection->upstream_source.generation) {
 			return LISTENER_CONNECTION_PENDING;
 		}
 		if (connection->state == LISTENER_CONNECTION_SHORT_RELAYING) {

@@ -51,6 +51,24 @@ static bool child_dispose(listener_events *events) {
 	return true;
 }
 
+static bool dial_identity(void) {
+	listener_events events;
+	CHECK(listener_events_init(&events) == 0);
+	int fd = eventfd(1, EFD_CLOEXEC | EFD_NONBLOCK);
+	CHECK(fd >= 0);
+	listener_event_source source = { .connection = (struct listener_connection *)&events, .generation = 65, .kind = LISTENER_EVENT_DIAL, .slot = 2 };
+	CHECK(listener_events_add(&events, fd, EPOLLIN, &source) == 0);
+	listener_requests requests;
+	CHECK(listener_events_wait(&events, &requests) == 0 && requests.ready_count == 1);
+	source.generation = 128;
+	source.slot = 3;
+	CHECK(requests.ready[0].source == &source && requests.ready[0].source_generation == 65 && requests.ready[0].source_slot == 2);
+	listener_events_remove(&events, fd);
+	close(fd);
+	listener_events_destroy(&events);
+	return true;
+}
+
 static bool failed_init(void) {
 	listener_events events;
 	fail_epoll_create = true;
@@ -114,5 +132,5 @@ int main(void) {
 		return EXIT_FAILURE;
 	}
 	listener_events_destroy(NULL);
-	return failed_init() && lifecycle() ? EXIT_SUCCESS : EXIT_FAILURE;
+	return dial_identity() && failed_init() && lifecycle() ? EXIT_SUCCESS : EXIT_FAILURE;
 }

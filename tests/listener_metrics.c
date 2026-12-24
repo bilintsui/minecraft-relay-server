@@ -713,7 +713,7 @@ static bool listener_metrics_test_output(void) {
 			);
 			keys = expected_keys;
 		} else if (line_index >= 46) {
-			snprintf(expected_keys, sizeof(expected_keys), "%s %s", keys, listener_metrics_connect_bucket_keys);
+			snprintf(expected_keys, sizeof(expected_keys), "%s %s srv_failover_started srv_failover_ok srv_failover_unavailable srv_failover_limited", keys, listener_metrics_connect_bucket_keys);
 			keys = expected_keys;
 		}
 		CHECK(listener_metrics_record_valid(metrics_line, keys, NULL, false), "aggregate schema baseline key set or order was incorrect");

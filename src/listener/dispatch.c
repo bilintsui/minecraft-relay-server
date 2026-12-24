@@ -124,7 +124,7 @@ int listener_dispatch_batch(const listener_requests *requests, listener_connecti
 			} else if (connection->state == LISTENER_CONNECTION_ROUTE_WAITING) {
 				progress = listener_connection_route_cancelled(connection, kind, ready->flags) ? LISTENER_CONNECTION_CLOSED : LISTENER_CONNECTION_PENDING;
 			} else {
-				progress = listener_short_event(connection, kind, ready->flags, ready->source_generation, events, now);
+				progress = listener_short_event(connection, ready, events, now);
 			}
 			if (progress == LISTENER_CONNECTION_READY && connection->state == LISTENER_CONNECTION_INITIAL) {
 				progress = listener_connection_route_start(connection, events, &context->metrics, context->resolver, now);

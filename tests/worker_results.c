@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -143,6 +144,77 @@ static int test_result_timestamps(int fds[2]) {
 	return 0;
 }
 
+static int test_srv_results(int fds[2]) {
+	listener_metrics_state metrics = { 0 };
+	listener_worker_slot slot = { .id = 123 };
+	const listener_metrics_session *session = &metrics.route[LISTENER_METRICS_REQUEST_WORKER].session;
+	listener_worker_result result = {
+		.observation = {
+			.count = 128, .attempted_targets = 32, .winner_attempt = 124, .winner_target = 31,
+			.connect[1] = { .outcomes = { [CONNECTION_CONNECT_OK] = 1, [CONNECTION_CONNECT_REFUSED] = 124, [CONNECTION_CONNECT_CANCELLED] = 3 }, .samples = 128, .within = { 128, 128, 128, 128 } },
+			.connect_sum_us[1] = 1280000
+		},
+		.setup = CONNECTION_SETUP_LONG_REJECTED
+	};
+	connection_result *r = &result.observation;
+	connection_result invalid[] = { *r, *r, *r, *r, *r, *r, *r, *r };
+	invalid[0].count = 129;
+	invalid[0].attempted_targets++;
+	invalid[0].winner_target++;
+	invalid[0].winner_attempt++;
+	invalid[0].connect[1].outcomes[CONNECTION_CONNECT_REFUSED]++;
+	invalid[1].attempted_targets--;
+	invalid[2].winner_attempt--;
+	invalid[3].winner_target--;
+	invalid[4].srv_limited = 1;
+	invalid[5].srv_unavailable = 1;
+	invalid[6].connect_sum_us[1]++;
+	invalid[7].attempted_targets = 128;
+	invalid[7].winner_attempt = invalid[7].winner_target = 127;
+	for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+		CHECK(!listener_metrics_connection_result_record(&metrics, LISTENER_METRICS_REQUEST_WORKER, &invalid[i]));
+	}
+	CHECK(!session->srv_failover_started && !session->connect[1].samples);
+	/* An aborted worker can only report attempts if the client cancelled during dialing. */
+	result.setup = CONNECTION_SETUP_LONG_ABORTED;
+	listener_worker_results_send(fds[1], slot.id, &result);
+	listener_worker_results_collect(fds[0], &slot, 1, &metrics);
+	CHECK(!slot.received && metrics.worker_reports[LISTENER_WORKER_REPORT_INVALID] == 1 && !session->srv_failover_ok);
+	/* A successful TCP fallback counts even if the later handshake rewrite is rejected. */
+	result.setup = CONNECTION_SETUP_LONG_REJECTED;
+	listener_worker_results_send(fds[1], slot.id, &result);
+	listener_worker_results_collect(fds[0], &slot, 1, &metrics);
+	CHECK(slot.received && session->srv_failover_started == 1 && session->srv_failover_ok == 1 && session->dial_fallback_ok == 1 && session->dial_multiple == 1);
+	CHECK(session->connect[1].samples == 128 && session->connect[1].sum_us == 1280000 && session->connect[1].outcomes[CONNECTION_CONNECT_CANCELLED] == 3);
+	r->winner_target = r->winner_attempt = UINT8_MAX;
+	r->connect[1].outcomes[CONNECTION_CONNECT_OK] = r->connect[1].outcomes[CONNECTION_CONNECT_CANCELLED] = 0;
+	r->connect[1].outcomes[CONNECTION_CONNECT_REFUSED] = 128;
+	r->srv_limited = 1;
+	CHECK(listener_metrics_connection_result_record(&metrics, LISTENER_METRICS_REQUEST_WORKER, r));
+	r->srv_unavailable = 1;
+	CHECK(!listener_metrics_connection_result_record(&metrics, LISTENER_METRICS_REQUEST_WORKER, r));
+	r->srv_limited = 0;
+	CHECK(!listener_metrics_connection_result_record(&metrics, LISTENER_METRICS_REQUEST_WORKER, r));
+	r->count = r->connect[1].samples = r->connect[1].outcomes[CONNECTION_CONNECT_REFUSED] = 127;
+	memset(r->connect[1].within, 127, sizeof(r->connect[1].within));
+	r->connect_sum_us[1] = 1270000;
+	CHECK(listener_metrics_connection_result_record(&metrics, LISTENER_METRICS_REQUEST_WORKER, r));
+	r->srv_unavailable = 0;
+	CHECK(listener_metrics_connection_result_record(&metrics, LISTENER_METRICS_REQUEST_WORKER, r));
+	CHECK(session->srv_failover_started == 4 && session->srv_failover_ok == 1 && session->srv_failover_limited == 1 && session->srv_failover_unavailable == 1);
+	CHECK(session->connect[1].outcomes[CONNECTION_CONNECT_REFUSED] == 506 && session->connect[1].samples == 510 && session->connect[1].within[0] == 510);
+	*r = (connection_result){
+		.count = 1, .attempted_targets = 1, .winner_attempt = UINT8_MAX, .winner_target = UINT8_MAX, .connect[0].outcomes[CONNECTION_CONNECT_ERROR] = 1, .srv_unavailable = 1
+	};
+	CHECK(listener_metrics_connection_result_record(&metrics, LISTENER_METRICS_REQUEST_SHORT, r));
+	const listener_metrics_session *short_session = &metrics.route[LISTENER_METRICS_REQUEST_SHORT].session;
+	CHECK(!short_session->srv_failover_started && !short_session->srv_failover_ok && short_session->srv_failover_unavailable == 1);
+	r->srv_unavailable = 0;
+	r->srv_limited = 1;
+	CHECK(!listener_metrics_connection_result_record(&metrics, LISTENER_METRICS_REQUEST_SHORT, r));
+	return 0;
+}
+
 /* section: functions (entry point) */
 int main(void) {
 	int fds[2];
@@ -151,6 +223,7 @@ int main(void) {
 	CHECK(test_listener_only_results(fds) == 0);
 	CHECK(test_racing_results(fds) == 0);
 	CHECK(test_result_timestamps(fds) == 0);
+	CHECK(test_srv_results(fds) == 0);
 	listener_metrics_state metrics = { 0 };
 	listener_worker_slot slots[] = { { .id = 1 }, { .id = 2 }, { .id = 3 }, { .id = 4 } };
 	listener_worker_result result = {
@@ -212,7 +285,7 @@ int main(void) {
 	/* Fill the queue with real-sized reports without relying on a particular kernel queue capacity. */
 	listener_worker_results_send(fds[1], 4, &result);
 	ssize_t frame_size = recv(fds[0], oversized, sizeof(oversized), MSG_DONTWAIT | MSG_TRUNC);
-	CHECK(frame_size > 0 && (size_t)frame_size <= sizeof(oversized));
+	CHECK(frame_size > 0 && frame_size <= 120);
 	int capacity = 4096;
 	CHECK(setsockopt(fds[1], SOL_SOCKET, SO_SNDBUF, &capacity, sizeof(capacity)) == 0);
 	CHECK(send(fds[1], oversized, (size_t)frame_size, MSG_DONTWAIT) == frame_size);

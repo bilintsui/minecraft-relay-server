@@ -176,7 +176,9 @@ static bool listener_metrics_rate_limit_ready(bool valid, const struct timespec 
 
 /* Validate the entire datagram before crediting even the first attempt. */
 static bool listener_metrics_result_valid(listener_metrics_request_mode mode, const connection_result *result) {
-	if (result->count > ROUTE_CANDIDATE_LIMIT || result->attempted_targets != (result->count != 0)
+	if (result->count > CONNECTION_ATTEMPT_LIMIT || result->attempted_targets > result->count || result->count > ROUTE_CANDIDATE_LIMIT * result->attempted_targets
+		|| result->srv_limited + result->srv_unavailable > 1 || (result->srv_limited && result->count != CONNECTION_ATTEMPT_LIMIT)
+		|| (result->srv_unavailable && result->count == CONNECTION_ATTEMPT_LIMIT)
 		|| result->budget_limited > 1 || result->client_cancelled > 1 || result->relay >= CONNECTION_RELAY_ACTIVE || result->local_reply_sent > 1
 		|| (mode == LISTENER_METRICS_REQUEST_WORKER && (result->relay == CONNECTION_RELAY_INTERRUPTED || result->local_reply_sent != 0))
 		|| (result->relay == CONNECTION_RELAY_NONE && (result->relay_us != 0 || result->bytes.to_client != 0 || result->bytes.to_upstream != 0))) {
@@ -195,13 +197,20 @@ static bool listener_metrics_result_valid(listener_metrics_request_mode mode, co
 		return false;
 	}
 	if (!attempts) {
-		return !result->winner_attempt && !result->winner_target && !result->budget_limited && result->relay == CONNECTION_RELAY_NONE;
+		return !result->winner_attempt && !result->winner_target && !result->budget_limited && !result->srv_unavailable && result->relay == CONNECTION_RELAY_NONE;
+	}
+	/* Only the final target can contain a winner or cancelled sockets. Earlier targets each consumed at least one attempt. */
+	unsigned int preceding = result->attempted_targets - 1U;
+	if (cancelled + successes > ROUTE_CANDIDATE_LIMIT || cancelled + successes > attempts - preceding
+		|| ((result->srv_unavailable || result->srv_limited) && (successes || cancelled || result->client_cancelled))) {
+		return false;
 	}
 	if (!successes) {
 		return result->winner_attempt == UINT8_MAX && result->winner_target == UINT8_MAX && result->relay == CONNECTION_RELAY_NONE
 			&& (!cancelled || mode != LISTENER_METRICS_REQUEST_WORKER || result->client_cancelled);
 	}
-	return successes == 1 && !result->local_reply_sent && result->winner_attempt < attempts && result->winner_target == 0;
+	return successes == 1 && !result->local_reply_sent && result->winner_target == preceding && result->winner_attempt >= preceding
+		&& result->winner_attempt < attempts && attempts - result->winner_attempt <= ROUTE_CANDIDATE_LIMIT;
 }
 
 static void listener_metrics_session_append(listener_metrics_line_builder *builder, const listener_metrics_session *session) {
@@ -275,6 +284,18 @@ bool listener_metrics_connection_result_record(listener_metrics_state *metrics, 
 	}
 	if (result->budget_limited) {
 		listener_metrics_increment(metrics, &session->dial_budget_limited);
+	}
+	if (result->attempted_targets > 1) {
+		listener_metrics_increment(metrics, &session->srv_failover_started);
+		if (result->winner_target != UINT8_MAX) {
+			listener_metrics_increment(metrics, &session->srv_failover_ok);
+		}
+	}
+	if (result->srv_unavailable) {
+		listener_metrics_increment(metrics, &session->srv_failover_unavailable);
+	}
+	if (result->srv_limited) {
+		listener_metrics_increment(metrics, &session->srv_failover_limited);
 	}
 	for (size_t family = 0; family < LISTENER_METRICS_SELECTED_FAMILY_COUNT; family++) {
 		const connection_connect_totals *source = &result->connect[family];
@@ -814,7 +835,12 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 			histogram->count, histogram->sum,
 			histogram->sample_errors
 		);
-		listener_metrics_connect_buckets_append(&builder, &listener->route[mode].session);
+		const listener_metrics_session *session = &listener->route[mode].session;
+		listener_metrics_connect_buckets_append(&builder, session);
+		(void)listener_metrics_line_append(&builder,
+			" srv_failover_started=%" PRIu64 " srv_failover_ok=%" PRIu64 " srv_failover_unavailable=%" PRIu64 " srv_failover_limited=%" PRIu64,
+			session->srv_failover_started, session->srv_failover_ok, session->srv_failover_unavailable, session->srv_failover_limited
+		);
 		listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 	}
 	listener_metrics_counter_add(&runtime->logger_errors, log_batch_finish(&batch));

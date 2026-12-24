@@ -446,6 +446,7 @@ int listener_events_wait(const listener_events *events, listener_requests *reque
 			requests->ready[requests->ready_count].flags = event_flags;
 			requests->ready[requests->ready_count].source = source;
 			requests->ready[requests->ready_count].source_generation = source->generation;
+			requests->ready[requests->ready_count].source_slot = source->slot;
 			requests->ready_count++;
 			break;
 		default:

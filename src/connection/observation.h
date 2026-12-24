@@ -19,6 +19,8 @@
 #include "../route/candidates.h"
 
 /* section: defines */
+#define CONNECTION_ATTEMPT_LIMIT	128U
+
 #define CONNECTION_CONNECT_BOUNDS	4U
 #define CONNECTION_CONNECT_BOUNDS_MS	{ 10U, 50U, 250U, 1000U }
 
@@ -55,6 +57,8 @@ typedef struct {
 	uint8_t attempted_targets;
 	uint8_t winner_attempt;
 	uint8_t winner_target;
+	uint8_t srv_limited;
+	uint8_t srv_unavailable;
 	uint8_t budget_limited;
 	uint8_t client_cancelled;
 	uint8_t relay;

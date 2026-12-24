@@ -43,6 +43,7 @@ typedef struct {
 	struct listener_connection *connection;
 	uint64_t generation;
 	listener_event_kind kind;
+	unsigned int slot;
 } listener_event_source;
 typedef struct {
 	int epoll_fd;
@@ -73,6 +74,7 @@ typedef struct {
 	uint32_t flags;
 	const listener_event_source *source;
 	uint64_t source_generation;
+	unsigned int source_slot;
 } listener_ready_event;
 typedef struct {
 	bool accept_ready;

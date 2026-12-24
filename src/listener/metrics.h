@@ -113,6 +113,10 @@ typedef struct {
 	uint64_t dial_multiple;
 	uint64_t dial_fallback_ok;
 	uint64_t dial_budget_limited;
+	uint64_t srv_failover_started;
+	uint64_t srv_failover_ok;
+	uint64_t srv_failover_unavailable;
+	uint64_t srv_failover_limited;
 } listener_metrics_session;
 typedef enum {
 	LISTENER_WORKER_REPORT_RECEIVED,

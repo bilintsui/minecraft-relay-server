@@ -22,8 +22,7 @@
 
 /* section: functions (exported) */
 listener_connection_progress listener_short_dial(listener_connection *connection, const listener_events *events, unsigned int ready);
-listener_connection_progress listener_short_event(listener_connection *connection, listener_event_kind kind, uint32_t event_flags,
-	uint64_t source_generation, const listener_events *events, const struct timespec *now);
+listener_connection_progress listener_short_event(listener_connection *connection, const listener_ready_event *ready, const listener_events *events, const struct timespec *now);
 listener_connection_progress listener_short_refuse(listener_connection *connection, const listener_events *events, listener_metrics_state *metrics, resolver_supervisor *supervisor, const struct timespec *now);
 listener_connection_progress listener_short_start(listener_connection *connection, const listener_events *events, const char *working_directory, listener_metrics_state *metrics,
 	resolver_supervisor *supervisor, const struct timespec *now, size_t *available);
