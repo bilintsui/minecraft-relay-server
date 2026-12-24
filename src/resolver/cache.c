@@ -485,6 +485,15 @@ resolver_cache_acquire_status resolver_cache_entry_acquire(resolver_cache *cache
 	return RESOLVER_CACHE_ACQUIRE_OK;
 }
 
+bool resolver_cache_entry_deadlines(const resolver_cache_entry *entry, struct timespec *completed_at, struct timespec *expires_at) {
+	if (entry == NULL || entry->payload == NULL || completed_at == NULL || expires_at == NULL) {
+		return false;
+	}
+	*completed_at = entry->payload->completed_at;
+	*expires_at = entry->payload->expires_at;
+	return true;
+}
+
 resolver_cache_view_status resolver_cache_entry_fresh_status(const resolver_cache_entry *entry, const struct timespec *now) {
 	if (entry == NULL || entry->payload == NULL || !timeutil_valid(now) || timeutil_compare(now, &entry->payload->expires_at) >= 0) {
 		return RESOLVER_CACHE_VIEW_EMPTY;

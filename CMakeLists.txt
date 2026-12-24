@@ -32,7 +32,7 @@ add_executable(mcrelay${EXEC_SUFFIX}
 	src/listener/metrics.c src/listener/metrics_runtime.c src/listener/reload.c src/listener/runtime.c src/listener/short.c src/listener/socket.c src/listener/worker_results.c src/listener/workers.c
 	src/log.c src/main.c src/metrics.c src/network.c src/process.c src/timeutil.c src/version_info.c
 	src/resolver/cache.c ${RESOLVER_DNS_SOURCES} src/resolver/helper.c src/resolver/hosts.c src/resolver/hosts_watch.c
-	src/resolver/ipc.c src/resolver/ipc_assembly.c src/resolver/supervisor.c src/resolver/util.c
+	src/resolver/ipc.c src/resolver/ipc_assembly.c src/resolver/refresh.c src/resolver/supervisor.c src/resolver/util.c
 	src/route/bindings.c src/route/candidates.c src/route/endpoint.c src/route/generation.c src/route/generation_registry.c src/route/prewarmer.c src/route/resolution.c src/route/table.c src/route/waiter.c
 	src/protocol/common.c src/protocol/handshake.c
 	src/protocol/handshake_legacy.c src/protocol/proxy.c)
@@ -235,7 +235,7 @@ if(BUILD_TESTING)
 	string(APPEND RESOLVER_SUPERVISOR_TEST_LINK_FLAGS " -Wl,--wrap=timerfd_settime -Wl,--wrap=waitpid")
 	add_executable(resolver_supervisor_test
 		tests/resolver_supervisor.c src/metrics.c src/process.c src/timeutil.c src/resolver/cache.c ${RESOLVER_DNS_SOURCES} src/resolver/helper.c src/resolver/ipc.c
-		src/resolver/ipc_assembly.c src/resolver/supervisor.c src/resolver/util.c)
+		src/resolver/ipc_assembly.c src/resolver/refresh.c src/resolver/supervisor.c src/resolver/util.c)
 	target_include_directories(resolver_supervisor_test PRIVATE src)
 	target_compile_definitions(resolver_supervisor_test PRIVATE _GNU_SOURCE RESOLVER_SUPERVISOR_INTERACTIVE_RESERVE=1 RESOLVER_SUPERVISOR_INTEREST_COUNT_LIMIT=2
 		RESOLVER_SUPERVISOR_OBSERVATION_CYCLE_ID_LIMIT=2 RESOLVER_SUPERVISOR_TEST_API RESOLVER_SUPERVISOR_JOB_LIMIT=4)
@@ -453,7 +453,7 @@ if(BUILD_TESTING)
 		set_tests_properties(resolver_ipc_assembly_ubsan PROPERTIES ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 		add_executable(resolver_supervisor_ubsan_test
 			tests/resolver_supervisor.c src/metrics.c src/process.c src/timeutil.c src/resolver/cache.c ${RESOLVER_DNS_SOURCES} src/resolver/helper.c src/resolver/ipc.c
-			src/resolver/ipc_assembly.c src/resolver/supervisor.c src/resolver/util.c)
+			src/resolver/ipc_assembly.c src/resolver/refresh.c src/resolver/supervisor.c src/resolver/util.c)
 		target_include_directories(resolver_supervisor_ubsan_test PRIVATE src)
 		target_compile_definitions(resolver_supervisor_ubsan_test PRIVATE _GNU_SOURCE RESOLVER_SUPERVISOR_INTERACTIVE_RESERVE=1 RESOLVER_SUPERVISOR_INTEREST_COUNT_LIMIT=2
 			RESOLVER_SUPERVISOR_OBSERVATION_CYCLE_ID_LIMIT=2 RESOLVER_SUPERVISOR_TEST_API RESOLVER_SUPERVISOR_JOB_LIMIT=4)
