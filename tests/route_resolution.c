@@ -578,6 +578,15 @@ static bool resolution_test_shared_targets(const hosts_table *hosts) {
 		&& route_resolution_destination_get(resolution, 1, &second_destination) && second_destination.first_terminal
 		&& second_destination.result == ROUTE_RESOLUTION_DESTINATION_AVAILABLE && route_resolution_warmup_complete(resolution),
 		"one shared target completion did not finish every dependent destination exactly once");
+	/* A new target discovered solely by refresh must not enter the unrestricted dynamic queue. A subsequent normal lookup must still be able to prewarm it. */
+	strcpy(replacement_record.target, "budgeted.target");
+	replacement.refresh_only = true;
+	CHECK(resolution_completion_observe(resolution, &replacement, &now) == ROUTE_RESOLUTION_COMPLETION_OK
+		&& route_resolution_destination_target_get(resolution, 1, 0, &second_target) && strcmp(second_target.name, replacement_record.target) == 0
+		&& route_resolution_scheduling_complete(resolution) && route_resolution_warmup_complete(resolution), "refresh escaped into prewarming or reset readiness");
+	replacement.refresh_only = false;
+	CHECK(resolution_completion_observe(resolution, &replacement, &now) == ROUTE_RESOLUTION_COMPLETION_OK && !route_resolution_scheduling_complete(resolution),
+		"independent demand could not prewarm refresh targets");
 	test_result = true;
 
 cleanup:

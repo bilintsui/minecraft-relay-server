@@ -59,6 +59,7 @@ struct route_resolution_entry {
 	size_t use_count;
 };
 typedef struct {
+	bool refresh_only;
 	bool release_background;
 	resolver_supervisor *supervisor;
 	const struct timespec *now;
@@ -194,9 +195,6 @@ static route_resolution_entry *route_resolution_entry_create(route_resolution *r
 	size_t bucket = route_resolution_entry_bucket(resolution, cache_entry);
 	entry->hash_next = resolution->buckets[bucket];
 	resolution->buckets[bucket] = entry;
-	if (owned) {
-		route_resolution_entry_queue_append(resolution, entry);
-	}
 	return entry;
 }
 
@@ -634,7 +632,13 @@ static route_resolution_operation_status route_resolution_destination_targets_re
 		route_resolution_dependency *dependency = &candidate->dependencies[dependency_index];
 		dependency->destination = destination;
 		dependency->address_source = true;
-		route_resolution_dependency_link(dependency->entry, dependency);
+		route_resolution_entry *entry = dependency->entry;
+		/* A refresh may discover an entirely new target set. Let the refresh budget govern it unless independent warm-up or ordinary demand needs the same target. */
+		bool prewarm = !destination->first_terminal || context == NULL || !context->refresh_only;
+		if (prewarm && entry->owned && !entry->queued && !entry->background_interest && !entry->terminal) {
+			route_resolution_entry_queue_append(resolution, entry);
+		}
+		route_resolution_dependency_link(entry, dependency);
 		candidate->pending_count += dependency->pending ? 1U : 0U;
 		candidate->positive_count += dependency->positive ? 1U : 0U;
 	}
@@ -908,6 +912,7 @@ route_resolution_completion_status route_resolution_completion_observe_with_supe
 		return ROUTE_RESOLUTION_COMPLETION_BAD_ARGUMENT;
 	}
 	route_resolution_operation_context context = { .now = now, .release_background = true, .supervisor = supervisor };
+	context.refresh_only = completion != NULL && completion->refresh_only;
 	return route_resolution_completion_observe_internal(resolution, &context, completion, now);
 }
 
