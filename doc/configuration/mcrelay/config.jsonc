@@ -40,6 +40,7 @@
   "dns_refresh": {
     /*
      * Case-sensitive string, default "off". Initial warm-up and lookups for clients run in all modes.
+     * "off" disables periodic refresh. A route with srv_failover can still request missing backup addresses.
      * "active" refreshes DNS records for recently used routes and routes with live workers.
      * "always" also refreshes idle routes. This increases DNS traffic even without clients.
      * Refresh starts at or after expiry. Clients can still wait for DNS. Expired data is never served.
@@ -139,7 +140,7 @@
        * Optional boolean, default true. Omitted fields enable retries even in existing configurations.
        * Try up to four IPs at the same target and port, alternating families when possible.
        * Only the winner receives the PROXY header and Minecraft data. If the backend is sensitive
-       * to empty TCP connections, set false and reload with SIGUSR1 to try only the first IP.
+       * to empty TCP connections, set false and reload with SIGUSR1 to try only the first IP per target.
        */
       "happy_eyeballs": true
     },
@@ -149,6 +150,19 @@
         "mc2.example.com"
       ],
       "address": "mc.example2.com",
+      /*
+       * Optional boolean, default false. Enable only when the SRV targets can serve the same request.
+       * With true, omit port entirely. Even an explicit port of 0 conflicts with SRV failover.
+       * The relay tries targets in order of increasing priority, decreasing weight, then DNS answer order.
+       * Each distinct name and port is one target. happy_eyeballs controls retries within each target.
+       *
+       * All targets share five seconds and up to 128 TCP attempts. A slow target can use the entire time.
+       * The relay skips unavailable addresses and waits for all attempts at one target to fail before
+       * trying another. Only the connected backend receives data. With rewrite enabled, the handshake
+       * uses its name and port. A later failure does not replay the request at a different backend.
+       * Missing backup addresses can be looked up in the background for later requests.
+       */
+      "srv_failover": false,
       // Optional override for this route. Omit to inherit dns_refresh.mode.
       // Use "always" here to keep just this SRV route refreshed when the global mode is "off".
       "dns_refresh": "off",

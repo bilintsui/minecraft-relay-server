@@ -46,8 +46,6 @@ The listener handles STATUS requests. Workers handle LOGIN and TRANSFER sessions
 
 When a dial target is available, `dst_candidates` follows `dst_family`. It describes the address families available for that destination at selection time. For example, `dst_family: ipv4, dst_candidates: dual` on an accepted connection means IPv4 won and IPv6 was available. This field is independent of the route switch and how many attempts started.
 
-For a backend dial, `attempts` counts the initial attempt (even if socket creation fails) and each additional attempt started (1–4 total) and `connect_ms` gives the whole elapsed connection time in milliseconds, excluding DNS and relay time. The same values appear on subsequent setup rejections. Multiple attempts can use the same family. With `happy_eyeballs` set to `false`, the route allows only one attempt.
-
 | `dst_candidates` | Evidence at selection |
 | --- | --- |
 | `ipv4_only` | A literal IPv4 address, only IPv4 addresses in the hosts table, or an A answer with fresh AAAA NODATA |
@@ -55,7 +53,17 @@ For a backend dial, `attempts` counts the initial attempt (even if socket creati
 | `dual` | The same target had usable addresses in both families |
 | `unknown` | The other family lacked conclusive evidence, for example due to a pending query, expiry, lookup failure or contradictory NXDOMAIN |
 
-For SRV routes the field describes only the selected target. The relay uses the results already available to the connection, without waiting or issuing another DNS query. A candidate address gives no assurance that a TCP connection to it would succeed.
+For SRV routes, `dst_candidates` describes only the displayed target. The relay uses the results already available at selection time. Later [background lookups](metrics.md#dns-refresh) cannot change this request. A candidate address gives no assurance that a TCP connection to it would succeed.
+
+For a backend dial, `attempts` counts the initial attempt (even if socket creation fails) and each additional attempt started. `connect_ms` gives the elapsed connection time in milliseconds across all attempts, excluding DNS and relay time. The same values appear on subsequent setup rejections. A target allows up to four attempts, possibly in one address family, or one attempt with `happy_eyeballs` set to `false`.
+
+With [`srv_failover`](../configuration/mcrelay/config.jsonc) enabled, `srv_targets` follows `connect_ms` and counts the distinct SRV name and port pairs actually tried. Skipped DNS targets and background lookups do not count. A value of `1` can therefore appear even when the SRV answer contained several targets. The request can start up to 128 attempts across all targets. Without failover, the log omits `srv_targets` and `attempts` remains in the range 1–4.
+
+This STATUS example shows a connection to the second target after three attempts in total.
+
+```text
+[2026-12-24 15:00:00 UTC+08:00] [INFO] src: 192.0.2.10, src_port: 51024, src_family: ipv4, type: motd, vhost: play.example, dst: backup.example.com, dst_port: 25566, dst_ip: 192.0.2.24, dst_family: ipv4, dst_candidates: dual, attempts: 3, connect_ms: 31, srv_targets: 2, status: accept
+```
 
 Worker records put `worker_pid` and `session` immediately before `status`. `session` combines the listener's startup UUID and a per-worker sequence number separated by `/`. Reload keeps the UUID and sequence. A new listener generates a new UUID. If UUID generation fails or the 64-bit sequence is exhausted, `worker_pid` is the sole identity field. Correlate records using the full session ID because the operating system can reuse PIDs.
 
@@ -147,7 +155,7 @@ python3 tools/redact-accept-log.py access.log.gz > access.redacted.log
 
 The default `--scope accepted` masks `src`, `peer`, `dst`, `dst_ip`, `vhost` and `username` where present on `accept`, `reject_seedoverflow` and `reject_rewritefailed` records. It masks the `src` and `peer` addresses on `disconnect`, `worker_exit` and `abort_short`, including aborts logged before a short connection reaches the backend. On `reject_dstnoconnect` it masks the attempted IP in `dst_ip` or the numeric `dst`. Each record can be redacted on its own, so a missing or rotated `accept` does not affect its ending. Use `--scope all` to cover the same six fields on every access record, including pre-connection rejections and PROXY errors.
 
-The script accepts both separate and combined address and port fields. It preserves ports, address families, `dst_candidates`, `attempts`, `connect_ms`, timestamps, log levels, request types, PROXY results, worker identities and ending details.
+The script accepts both separate and combined address and port fields. It preserves ports, address families, `dst_candidates`, `attempts`, `connect_ms`, `srv_targets`, timestamps, log levels, request types, PROXY results, worker identities and ending details.
 
 The script also collects the IP addresses in `src` on valid `accept` records and masks those IP literals throughout the input, including in records that precede an `accept`. Equivalent IPv6 spellings and IPv4-mapped IPv6 addresses match the same address. This pass preserves endpoint ports and leaves unrelated addresses and fields intact. Supply the relevant rotations as one input stream to match across files.
 

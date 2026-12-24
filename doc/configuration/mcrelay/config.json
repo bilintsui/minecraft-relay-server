@@ -40,6 +40,7 @@
         "mc2.example.com"
       ],
       "address": "mc.example2.com",
+      "srv_failover": false,
       "dns_refresh": "off",
       "rewrite": false,
       "pheader": false,

@@ -161,9 +161,13 @@ route.requests_started = sum(route.outcome_*) + route.pending_current
 The last route identity is evaluated separately for `request_mode=short` and `request_mode=worker`. There is deliberately no corresponding identity between `requests_started` and `resolution_*`: failures before waiter creation have an outcome but no resolution classification.
 
 ## DNS refresh
-The optional [DNS refresh settings](../configuration/mcrelay/config.jsonc) work independently of Metrics. The listener prewarms new routes and resolves client requests in all modes. The default `off` adds no proactive queries. `active` keeps a route eligible for `active_seconds` after a matching backend request or the last worker exit, and throughout a live session. `always` keeps it eligible even after long idle periods. Aliases and routes can share DNS records. One eligible route suffices to refresh a shared key.
+The optional [DNS refresh settings](../configuration/mcrelay/config.jsonc) work independently of Metrics. The listener prewarms new routes and resolves client requests in all modes. The default `off` disables periodic refresh. `active` keeps a route eligible for `active_seconds` after a matching backend request or the last worker exit, and throughout a live session. `always` keeps it eligible even after long idle periods. Aliases and routes can share DNS records. One eligible route suffices to refresh a shared key.
 
-The listener schedules each stored SRV, A and AAAA answer at its own expiry, at least five seconds after completion. The same rule covers cacheable negative answers. An uncacheable answer such as TTL zero suspends repeated background lookups until new demand or reload. Failures back off for 5–300 seconds. Client requests can query immediately or join work in progress. They still have to wait when fresh data is unavailable.
+For periodic refresh, the listener schedules each stored SRV, A and AAAA answer at its own expiry, at least five seconds after completion. The same rule covers cacheable negative answers. An uncacheable answer such as TTL zero suspends repeated background lookups until new demand or reload. Failures back off for 5–300 seconds. Client requests can query immediately or join work in progress. They still have to wait when fresh data is unavailable.
+
+With [`srv_failover`](../configuration/mcrelay/config.jsonc) enabled, selecting a usable SRV target can also trigger one-time lookups of missing A or AAAA records for later targets, even with `dns_refresh` set to `off`. The current request can use only the backup addresses already available. A later request can benefit from the new answers. The relay checks each address family separately and skips fresh positive and negative answers. A request can register up to four backup names and eight address lookups. Concurrent requests sharing the same SRV destination share this limit.
+
+One-time lookups use the same refresh budget and counters as periodic lookups. A stored answer ends the one-time lookup. A short TTL or an uncacheable result still requires a five-second minimum interval between background lookups of that key. Failures use the same 5–300 second backoff. Once the delay expires, another request must trigger the next lookup unless a route also requires periodic refresh. No idle retry or renewal follows a one-time lookup alone.
 
 Pure refresh has lower priority than client lookups and generation warm-up. It requires two idle helpers and uses one, with a burst of eight dispatches and four more per second. A backlog waits outside supervisor job counts and dispatch-wait timings. Admitted pure refresh jobs count toward `jobs_background`. A client joining such a job promotes it to interactive priority.
 
@@ -172,7 +176,7 @@ The following optional fields appear in order at the end of the existing schema-
 | Row | Fields | Meaning |
 |---|---|---|
 | `capacity scope=supervisor` | `interests_refresh_current` | Outstanding refresh interests in supervisor jobs, at most one per key |
-| Same | `refresh_entries_current` | Distinct tracked DNS keys, including suspended keys |
+| Same | `refresh_entries_current` | Distinct tracked DNS keys, including suspended keys and passive cooldowns |
 | Same | `refresh_pending_current`, `refresh_backoff_current` | Due keys awaiting admission and keys still waiting after failure, respectively |
 | Same | `refresh_completed_total`, `refresh_failed_total` | Completed refreshes with stored or transient results and failed refreshes, counted once per outcome. Deferral before dispatch adds neither. |
 | `schedule` | `refresh_started`, `refresh_coalesced`, `refresh_joined` | Background refresh creates a job, background refresh joins one, or an interactive request joins a job carrying refresh interest |
@@ -186,15 +190,33 @@ The existing Metrics configuration includes these optional schema-1 fields in th
 |---|---|
 | `listener` | `worker_reports_received_total`, `worker_reports_missing_total`, `worker_reports_invalid_total`, `worker_reports_unfinished_total` |
 | `route request_mode=short\|worker` | For `connect_ipv4_`, then `connect_ipv6_`, the suffixes are `ok refused timeout error cancelled samples sum_us`. The relay fields follow in order: `relay_closed relay_idle relay_error relay_interrupted relay_samples relay_sum_us relay_to_client_bytes relay_to_upstream_bytes`. The short row then adds `local_replies_sent`. Both rows end with `dial_multiple dial_fallback_ok dial_budget_limited`. |
-| `histogram name=route_ms request_mode=short\|worker` | `connect_ipv4_le_10 connect_ipv4_le_50 connect_ipv4_le_250 connect_ipv4_le_1000`, followed by the same four IPv6 fields. Each cumulative bucket counts connect timings up to and including its bound in milliseconds. The original `le_*` fields still measure route resolution. |
+| `histogram name=route_ms request_mode=short\|worker` | `connect_ipv4_le_10 connect_ipv4_le_50 connect_ipv4_le_250 connect_ipv4_le_1000`, followed by the same four IPv6 fields. Each cumulative bucket counts connect timings up to and including its bound in milliseconds. The original `le_*` fields still measure route resolution. The four SRV request counters follow in the order shown below. |
 
 `selected_ipv4` and `selected_ipv6` count the original first choice. Each of the following counters increments at most once per completed request.
 
 | Counter | Meaning |
 |---|---|
 | `dial_multiple` | At least two TCP attempts started, possibly in one address family. |
-| `dial_fallback_ok` | An address other than the first won. |
+| `dial_fallback_ok` | A TCP attempt after the first won, at the same or a later target. |
 | `dial_budget_limited` | Local resource pressure prevented an additional attempt, even if a pending attempt subsequently succeeded. |
+
+The following counters on each `histogram name=route_ms` row count requests independently of the latency samples. They cover only routes with `srv_failover` enabled.
+
+| Counter | Meaning |
+|---|---|
+| `srv_failover_started` | The relay started a TCP attempt at a second distinct SRV target. |
+| `srv_failover_ok` | A later target won the TCP connection, even if setup or relay subsequently failed. |
+| `srv_failover_unavailable` | All usable targets failed and a backup lacked the address data needed to continue. |
+| `srv_failover_limited` | The 128-attempt limit prevented another otherwise eligible attempt. |
+
+Skipping a target during DNS resolution contributes no TCP attempt. If the first target tried fails and the only backup lacks address data, `srv_failover_unavailable` increases without `srv_failover_started`. If a third target succeeds instead, both `srv_failover_started` and `srv_failover_ok` increase and `srv_failover_unavailable` stays unchanged. A known negative answer, a missing second family on a usable target, a deadline or a local resource limit alone cannot establish that a backup lacked data. A successful or final eligible attempt at position 128 does not increment `srv_failover_limited`.
+
+For each request mode the following relationships hold for unsaturated totals and their valid deltas.
+
+```text
+srv_failover_ok <= srv_failover_started <= dial_multiple
+srv_failover_ok <= dial_fallback_ok <= dial_multiple
+```
 
 The per-family connect counters and timing buckets include each individual attempt. Failure to create the first socket counts as an error for its family. Resource limits that prevent a further socket from being created increment `dial_budget_limited` without adding another attempt. An in-flight competitor cancelled by a winner or client reset counts as `cancelled`. Overlapping durations cannot be summed to recover request latency. Use the access log’s `connect_ms` for that. The relay result and bytes are recorded once. Refusal requires `ECONNREFUSED`. A timeout is an expired connect deadline or `ETIMEDOUT`; other failures count as errors. Destroying a short connection cancels its remaining attempts. Local responses generated before dialing and route rejections have no connect sample. `local_replies_sent` counts complete listener-generated STATUS responses accepted by the client socket, including fallback responses. A single short connection can therefore record both a failed dial and a local reply.
 
