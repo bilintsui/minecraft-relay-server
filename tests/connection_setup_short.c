@@ -136,6 +136,59 @@ static bool connection_setup_short_test_classification(void) {
 	return true;
 }
 
+static bool connection_setup_short_test_deferred(void) {
+	connection_setup_snapshot snapshot = connection_setup_short_test_snapshot(CONNECTION_SETUP_ROUTE_READY, true, true);
+	struct test_backup {
+		route_endpoint_target target;
+		char name[sizeof("winner.invalid")];
+	} backup = {
+		.target = { .name_offset = offsetof(struct test_backup, name), .port = 26888, .candidates = ROUTE_ENDPOINT_CANDIDATES_IPV6_ONLY },
+		.name = "winner.invalid"
+	};
+	backup.target.dial.count = 1;
+	backup.target.dial.items[0] = net_addr_parse("2001:db8::1");
+	snapshot.endpoint.srv_failover = true;
+	snapshot.endpoint.backup_count = 1;
+	snapshot.endpoint.backups = &backup.target;
+	connection_observation observation = { .result = { .attempted_targets = 2, .count = 5, .winner_target = 1 }, .dial_ms = 42 };
+	char fields[CONNECTION_SETUP_DESTINATION_FIELDS_SIZE];
+	connection_setup_destination_fields(&snapshot.endpoint, &observation, fields);
+	CHECK(strcmp(fields, ", dst: winner.invalid, dst_port: 26888, dst_ip: 2001:db8::1, dst_family: ipv6, dst_candidates: ipv6_only, attempts: 5, connect_ms: 42, srv_targets: 2") == 0,
+		"backup log used the wrong target");
+	for (unsigned int legacy = 0; legacy < 2; legacy++) {
+		uint8_t initial[BUFSIZ];
+		size_t size = legacy ? connection_setup_short_test_legacy_packet(initial, "status.example", 74)
+			: connection_setup_short_test_modern_packet(initial, sizeof(initial), CLIENT_INTENT_STATUS, 764);
+		initial[size++] = 0xAB;
+		initial[size++] = 0xCD;
+		connection_setup_short_plan plan;
+		CHECK(connection_setup_short_prepare(&plan, &snapshot, connection_setup_short_test_client(), initial, size) == CONNECTION_SETUP_SHORT_CONNECT, "deferred setup failed");
+		CHECK(plan.request_size == plan.pheader_size + size && !memcmp(plan.request + plan.pheader_size, initial, size), "request rewritten before dialing");
+		memset(initial, 0, size);
+		CHECK(connection_setup_short_finalize(&plan, &observation), "winner rewrite failed");
+		CHECK(plan.pheader_size && !memcmp(plan.request, plan.pheader, plan.pheader_size), "lost PROXY header");
+		CHECK(!memcmp(plan.request + plan.request_size - 2, "\xAB\xCD", 2), "lost initial tail");
+		uint8_t *payload = plan.request + plan.pheader_size;
+		size_t packet_size;
+		CHECK(protocol_packet_length(payload, plan.request_size - plan.pheader_size, &packet_size) == PROTOCOL_PACKET_COMPLETE, "invalid rewritten STATUS");
+		if (legacy) {
+			p_motd_legacy packet = packet_read_legacy_motd(payload, packet_size);
+			CHECK(packet.address && strcmp(packet.address, backup.name) == 0 && packet.port == backup.target.port, "legacy winner mismatch");
+			packet_destroy_legacy_motd(packet);
+		} else {
+			p_handshake packet = packet_read(payload, payload + packet_size);
+			CHECK(packet.address && strcmp(packet.address, backup.name) == 0 && packet.port == backup.target.port, "modern winner mismatch");
+			packet_destroy(packet);
+		}
+		connection_setup_short_destroy(&plan);
+	}
+	observation.winner = SIZE_MAX;
+	observation.result.winner_target = UINT8_MAX;
+	connection_setup_destination_fields(&snapshot.endpoint, &observation, fields);
+	CHECK(strstr(fields, "dst: backend.example, dst_port: 25570, dst_ip: 192.0.2.20, dst_family: ipv4") && strstr(fields, "srv_targets: 2"), "failed dial lost initial destination");
+	return true;
+}
+
 static bool connection_setup_short_test_destination_fields(void) {
 	connection_setup_snapshot snapshot = connection_setup_short_test_snapshot(CONNECTION_SETUP_ROUTE_READY, false, false);
 	char fields[CONNECTION_SETUP_DESTINATION_FIELDS_SIZE];
@@ -166,6 +219,14 @@ static bool connection_setup_short_test_destination_fields(void) {
 	connection_observation observation = { .result.count = 4, .winner = 3, .dial_ms = 5000 };
 	connection_setup_destination_fields(&snapshot.endpoint, &observation, fields);
 	CHECK(strstr(fields, ", dst_port: 65535, dst_ip: 2001:db8:ffff:ffff:ffff:ffff:ffff:ffff, dst_family: ipv6, dst_candidates: dual, attempts: 4, connect_ms: 5000"), "winner fields truncated");
+	snapshot.endpoint.srv_failover = true;
+	observation.result.count = observation.result.attempted_targets = 128;
+	observation.dial_ms = UINT64_MAX;
+	connection_setup_destination_fields(&snapshot.endpoint, &observation, fields);
+	CHECK(strstr(fields, "attempts: 128, connect_ms: 18446744073709551615, srv_targets: 128"), "maximum SRV fields truncated");
+	snapshot.endpoint.srv_failover = false;
+	observation.result.count = 4;
+	observation.dial_ms = 5000;
 	observation.winner = 0;
 	connection_setup_destination_fields(&snapshot.endpoint, &observation, fields);
 	CHECK(strstr(fields, "dst_ip: 192.0.2.1, dst_family: ipv4, dst_candidates: dual, attempts: 4, connect_ms: 5000"), "failure must use the first address and family");
@@ -329,7 +390,7 @@ static bool connection_setup_short_test_responses(void) {
 int main(void) {
 	if (!connection_setup_short_test_arguments() || !connection_setup_short_test_classification() || !connection_setup_short_test_destination_fields() || !connection_setup_short_test_icon_bounds()
 		|| !connection_setup_short_test_legacy_connect() || !connection_setup_short_test_modern_connect() || !connection_setup_short_test_modern_origin()
-		|| !connection_setup_short_test_responses()) {
+		|| !connection_setup_short_test_deferred() || !connection_setup_short_test_responses()) {
 		return 1;
 	}
 	return 0;

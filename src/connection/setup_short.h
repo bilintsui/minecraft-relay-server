@@ -33,6 +33,7 @@ typedef struct {
 	size_t pheader_size;
 	uint8_t *request;
 	size_t request_size;
+	size_t deferred_packet_size;
 	uint8_t *response;
 	size_t response_size;
 	connection_setup_status result;
@@ -41,6 +42,8 @@ typedef struct {
 /* section: functions (exported) */
 /* The plan owns its buffers. Any backup array belongs to the connection and must outlive setup and logging. */
 void connection_setup_short_destroy(connection_setup_short_plan *plan);
+/* Finalize a target-dependent rewrite only after TCP has selected one winner. */
+bool connection_setup_short_finalize(connection_setup_short_plan *plan, const connection_observation *observation);
 /* The initial packet is copied into an exact-size request allocation when the action is CONNECT. */
 connection_setup_short_action connection_setup_short_prepare(connection_setup_short_plan *plan, const connection_setup_snapshot *snapshot, net_addrbundle inbound_address,
 	const uint8_t *initial, size_t initial_size);

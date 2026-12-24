@@ -77,5 +77,6 @@ void connection_setup_log_record(const char *filename, uint8_t maxlevel, mksys_l
 void connection_setup_log_record_at(const char *filename, uint8_t maxlevel, mksys_level level, const connection_proxy_provenance *proxy, const net_addrbundle *source,
 	time_t at, const char *details);
 bool connection_setup_snapshot_valid(const connection_setup_snapshot *snapshot);
+const route_endpoint_target *connection_setup_winning_backup(const route_endpoint_snapshot *endpoint, const connection_observation *observation);
 
 #endif

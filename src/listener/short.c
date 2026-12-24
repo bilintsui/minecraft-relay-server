@@ -27,6 +27,7 @@
 #include "../protocol/common.h"
 #include "../protocol/handshake.h"
 #include "../protocol/handshake_legacy.h"
+#include "../route/endpoint.h"
 #include "../timeutil.h"
 #include "connection.h"
 #include "events.h"
@@ -279,6 +280,9 @@ listener_connection_progress listener_short_dial(listener_connection *connection
 	}
 	if (status == CONNECTION_DIAL_CONNECTED) {
 		connection->upstream_fd = connection->dial.winner;
+		if (!connection_setup_short_finalize(&connection->short_plan, &connection->short_observation)) {
+			return LISTENER_CONNECTION_ABORT;
+		}
 		connection->upstream_source.generation++;
 		connection_observation_relay_begin(&connection->short_observation);
 		connection->state = LISTENER_CONNECTION_SHORT_RELAYING;
@@ -287,6 +291,11 @@ listener_connection_progress listener_short_dial(listener_connection *connection
 		connection->state = LISTENER_CONNECTION_SHORT_RESPONDING;
 	}
 	listener_short_log(connection, status == CONNECTION_DIAL_CONNECTED);
+	if (connection->endpoint.backups != NULL) {
+		connection->short_plan.snapshot.endpoint.backups = NULL;
+		connection->short_plan.snapshot.endpoint.backup_count = 0;
+		route_endpoint_snapshot_destroy(&connection->endpoint);
+	}
 	if (listener_connection_timer_arm_short(connection, LISTENER_CONNECTION_TIMER_SHORT_IDLE, &now, LISTENER_SHORT_RELAY_IDLE_TIMEOUT_SEC) == -1) {
 		return LISTENER_CONNECTION_ABORT;
 	}

@@ -54,7 +54,8 @@ typedef struct {
 } connection_setup_long_proxy;
 
 /* section: functions (local) */
-static net_error connection_setup_long_connect_outbound(int socket_in, int *socket_out, const connection_setup_snapshot *snapshot, connection_observation *observation) {
+static net_error connection_setup_long_connect_outbound(int socket_in, int *socket_out, const connection_setup_snapshot *snapshot, connection_observation *observation,
+	connection_setup_long_proxy *proxyinfo) {
 	if (socket_out == NULL) {
 		return NET_EARGADDR;
 	}
@@ -105,6 +106,11 @@ static net_error connection_setup_long_connect_outbound(int socket_in, int *sock
 			}
 		}
 		status = connection_dial_step(&dial, ready);
+	}
+	const route_endpoint_target *backup = connection_setup_winning_backup(&snapshot->endpoint, observation);
+	if (backup != NULL) {
+		proxyinfo->address = route_endpoint_target_name(&snapshot->endpoint, backup);
+		proxyinfo->port = backup->port;
 	}
 	*socket_out = dial.winner;
 	return status == CONNECTION_DIAL_CONNECTED ? NET_OK : NET_ECONNECT;
@@ -219,7 +225,7 @@ static connection_setup_long_status connection_setup_long_handle_legacy_login(in
 		close(socket_in);
 		return CONNECTION_SETUP_LONG_REJECTED;
 	}
-	net_error connect_status = connection_setup_long_connect_outbound(socket_in, socket_out, snapshot, observation);
+	net_error connect_status = connection_setup_long_connect_outbound(socket_in, socket_out, snapshot, observation, &proxyinfo);
 	if (observation->result.client_cancelled) {
 		close(socket_in);
 		return CONNECTION_SETUP_LONG_ABORTED;
@@ -307,7 +313,7 @@ static connection_setup_long_status connection_setup_long_handle_modern_handshak
 		close(socket_in);
 		return CONNECTION_SETUP_LONG_REJECTED;
 	}
-	net_error connect_status = connection_setup_long_connect_outbound(socket_in, socket_out, snapshot, observation);
+	net_error connect_status = connection_setup_long_connect_outbound(socket_in, socket_out, snapshot, observation, &proxyinfo);
 	if (observation->result.client_cancelled) {
 		packet_destroy(inbound_info);
 		close(socket_in);

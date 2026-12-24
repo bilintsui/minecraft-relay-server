@@ -76,7 +76,8 @@ static bool connection_setup_short_plan_request_payload(connection_setup_short_p
 	return true;
 }
 
-static bool connection_setup_short_plan_request_legacy(connection_setup_short_plan *plan, const uint8_t *initial, size_t initial_size, size_t packet_size, bool rewrite) {
+static bool connection_setup_short_plan_request_legacy(connection_setup_short_plan *plan, const uint8_t *initial, size_t initial_size, size_t packet_size,
+	const route_endpoint_target *backup) {
 	if (packet_size > initial_size) {
 		return false;
 	}
@@ -85,12 +86,7 @@ static bool connection_setup_short_plan_request_legacy(connection_setup_short_pl
 		packet_destroy_legacy_motd(packet);
 		return false;
 	}
-	if (!rewrite) {
-		bool result = connection_setup_short_plan_request_payload(plan, initial, initial_size);
-		packet_destroy_legacy_motd(packet);
-		return result;
-	}
-	const char *destination = connection_setup_destination(&plan->snapshot.endpoint);
+	const char *destination = backup ? route_endpoint_target_name(&plan->snapshot.endpoint, backup) : connection_setup_destination(&plan->snapshot.endpoint);
 	size_t destination_size = strlen(destination);
 	if (destination_size > UINT16_MAX || destination_size > (SIZE_MAX - 36U) / 2U) {
 		packet_destroy_legacy_motd(packet);
@@ -105,7 +101,7 @@ static bool connection_setup_short_plan_request_legacy(connection_setup_short_pl
 	void *old_address = packet.address;
 	in_port_t old_port = packet.port;
 	packet.address = (void *)destination;
-	packet.port = plan->snapshot.endpoint.port;
+	packet.port = backup ? backup->port : plan->snapshot.endpoint.port;
 	size_t written = packet_write_legacy_motd(payload, packet);
 	packet.address = old_address;
 	packet.port = old_port;
@@ -132,12 +128,10 @@ static bool connection_setup_short_plan_request_legacy(connection_setup_short_pl
 	return result;
 }
 
-static bool connection_setup_short_plan_request_modern(connection_setup_short_plan *plan, const uint8_t *initial, size_t initial_size, size_t packet_size, bool rewrite) {
+static bool connection_setup_short_plan_request_modern(connection_setup_short_plan *plan, const uint8_t *initial, size_t initial_size, size_t packet_size,
+	const route_endpoint_target *backup) {
 	if (packet_size > initial_size) {
 		return false;
-	}
-	if (!rewrite) {
-		return connection_setup_short_plan_request_payload(plan, initial, initial_size);
 	}
 	p_handshake packet = packet_read((void *)initial, (void *)(initial + initial_size));
 	if (packet.address == NULL || packet.nextstate != CLIENT_INTENT_STATUS) {
@@ -151,9 +145,9 @@ static bool connection_setup_short_plan_request_modern(connection_setup_short_pl
 	}
 	void *old_address = packet.address;
 	in_port_t old_port = packet.port;
-	const char *destination = connection_setup_destination(&plan->snapshot.endpoint);
+	const char *destination = backup ? route_endpoint_target_name(&plan->snapshot.endpoint, backup) : connection_setup_destination(&plan->snapshot.endpoint);
 	packet.address = (void *)destination;
-	packet.port = plan->snapshot.endpoint.port;
+	packet.port = backup ? backup->port : plan->snapshot.endpoint.port;
 	packet_remove_origin(&packet);
 	size_t written = packet_write(payload, CONNECTION_SETUP_SHORT_PACKET_SCRATCH_SIZE, packet);
 	packet.address = old_address;
@@ -177,6 +171,12 @@ static bool connection_setup_short_plan_request_modern(connection_setup_short_pl
 	free(combined);
 	free(payload);
 	return result;
+}
+
+static bool connection_setup_short_plan_rewrite(connection_setup_short_plan *plan, const uint8_t *initial, size_t initial_size, size_t packet_size, const route_endpoint_target *backup) {
+	return plan->protocol == PVER_LEGACYM3
+		? connection_setup_short_plan_request_legacy(plan, initial, initial_size, packet_size, backup)
+		: connection_setup_short_plan_request_modern(plan, initial, initial_size, packet_size, backup);
 }
 
 static bool connection_setup_short_plan_response_commit(connection_setup_short_plan *plan, uint8_t *response, size_t response_size) {
@@ -256,6 +256,25 @@ void connection_setup_short_destroy(connection_setup_short_plan *plan) {
 	memset(plan, 0, sizeof(*plan));
 }
 
+bool connection_setup_short_finalize(connection_setup_short_plan *plan, const connection_observation *observation) {
+	if (plan == NULL || observation == NULL || observation->winner == SIZE_MAX) {
+		return false;
+	}
+	if (plan->deferred_packet_size == 0) {
+		return true;
+	}
+	const route_endpoint_target *backup = connection_setup_winning_backup(&plan->snapshot.endpoint, observation);
+	if (observation->result.winner_target && backup == NULL) {
+		return false;
+	}
+	/* The payload builder replaces the saved request only after copying the complete rewritten packet and tail. */
+	if (!connection_setup_short_plan_rewrite(plan, plan->request + plan->pheader_size, plan->request_size - plan->pheader_size, plan->deferred_packet_size, backup)) {
+		return false;
+	}
+	plan->deferred_packet_size = 0;
+	return true;
+}
+
 connection_setup_short_action connection_setup_short_prepare(connection_setup_short_plan *plan, const connection_setup_snapshot *snapshot, net_addrbundle inbound_address,
 	const uint8_t *initial, size_t initial_size) {
 	if (plan == NULL) {
@@ -322,9 +341,12 @@ connection_setup_short_action connection_setup_short_prepare(connection_setup_sh
 			return CONNECTION_SETUP_SHORT_ABORT;
 		}
 	}
-	bool request_result = plan->protocol == PVER_LEGACYM3
-		? connection_setup_short_plan_request_legacy(plan, initial, initial_size, packet_size, snapshot->endpoint.rewrite)
-		: connection_setup_short_plan_request_modern(plan, initial, initial_size, packet_size, snapshot->endpoint.rewrite);
+	if (snapshot->endpoint.rewrite && snapshot->endpoint.backup_count) {
+		plan->deferred_packet_size = packet_size;
+	}
+	bool request_result = snapshot->endpoint.rewrite && !plan->deferred_packet_size
+		? connection_setup_short_plan_rewrite(plan, initial, initial_size, packet_size, NULL)
+		: connection_setup_short_plan_request_payload(plan, initial, initial_size);
 	if (!request_result || !connection_setup_short_plan_response_unavailable(plan, plan->protocol, modern_version, legacy_version)) {
 		return CONNECTION_SETUP_SHORT_ABORT;
 	}

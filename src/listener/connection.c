@@ -441,6 +441,10 @@ int listener_connection_timer_set(listener_connection *connection, listener_conn
 void listener_connections_close_except(listener_connection *connections, const listener_connection *except) {
 	for (listener_connection *connection = connections; connection != NULL; connection = connection->next) {
 		if (connection != except) {
+			/* A long-lived child never needs the other requests' fallback plans. */
+			if (connection->endpoint.backups != NULL) {
+				route_endpoint_snapshot_destroy(&connection->endpoint);
+			}
 			close(connection->socket_fd);
 		}
 		close(connection->timer_fd);

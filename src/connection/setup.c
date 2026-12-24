@@ -53,33 +53,40 @@ const char *connection_setup_destination(const route_endpoint_snapshot *endpoint
 
 void connection_setup_destination_fields(const route_endpoint_snapshot *endpoint, const connection_observation *observation, char fields[CONNECTION_SETUP_DESTINATION_FIELDS_SIZE]) {
 	const size_t capacity = CONNECTION_SETUP_DESTINATION_FIELDS_SIZE;
-	const char *destination = connection_setup_destination(endpoint);
+	const route_endpoint_target *backup = connection_setup_winning_backup(endpoint, observation);
+	const char *destination = backup ? route_endpoint_target_name(endpoint, backup) : connection_setup_destination(endpoint);
 	if (destination == NULL || destination[0] == '\0') {
 		fields[0] = '\0';
 		return;
 	}
-	if (endpoint->port == 0) {
+	in_port_t port = backup ? backup->port : endpoint->port;
+	if (port == 0) {
 		snprintf(fields, capacity, ", dst: %s", destination);
 		return;
 	}
+	const route_candidates *dial = backup ? &backup->dial : &endpoint->dial;
 	const net_addr *selected = &endpoint->address;
-	if (observation != NULL && observation->winner < endpoint->dial.count && observation->winner < ROUTE_CANDIDATE_LIMIT) {
-		selected = &endpoint->dial.items[observation->winner];
+	if (observation != NULL && observation->winner < dial->count && observation->winner < ROUTE_CANDIDATE_LIMIT) {
+		selected = &dial->items[observation->winner];
 	}
 	if (!connection_setup_address_valid(selected)) {
-		snprintf(fields, capacity, ", dst: %s, dst_port: %u", destination, endpoint->port);
+		snprintf(fields, capacity, ", dst: %s, dst_port: %u", destination, port);
 		return;
 	}
 	net_addr configured = net_addr_parse(destination);
 	bool same_address = configured.err == NET_OK && configured.family == selected->family
 		&& (selected->family == AF_INET ? configured.addr.v4 == selected->addr.v4 : memcmp(configured.addr.v6, selected->addr.v6, sizeof(selected->addr.v6)) == 0);
 	const char *family = net_family_name(selected->family);
-	const char *candidates = connection_candidate_name(endpoint->candidates);
+	const char *candidates = connection_candidate_name(backup ? backup->candidates : endpoint->candidates);
 	net_addrp ip = net_ntop(selected->family, &selected->addr);
 	const char *label = same_address ? "" : ", dst_ip: ";
-	int size = snprintf(fields, capacity, ", dst: %s, dst_port: %u%s%s, dst_family: %s, dst_candidates: %s", destination, endpoint->port, label, same_address ? "" : ip.text, family, candidates);
+	int size = snprintf(fields, capacity, ", dst: %s, dst_port: %u%s%s, dst_family: %s, dst_candidates: %s", destination, port, label, same_address ? "" : ip.text, family, candidates);
 	if (observation != NULL && observation->result.count && size > 0 && (size_t)size < capacity) {
-		snprintf(fields + size, capacity - (size_t)size, ", attempts: %" PRIu32 ", connect_ms: %" PRIu64, observation->result.count, observation->dial_ms);
+		size_t remaining = capacity - (size_t)size;
+		int written = snprintf(fields + size, remaining, ", attempts: %" PRIu32 ", connect_ms: %" PRIu64, observation->result.count, observation->dial_ms);
+		if (endpoint->srv_failover && written > 0 && (size_t)written < remaining) {
+			snprintf(fields + size + written, remaining - (size_t)written, ", srv_targets: %u", (unsigned int)observation->result.attempted_targets);
+		}
 	}
 }
 
@@ -130,4 +137,12 @@ bool connection_setup_snapshot_valid(const connection_setup_snapshot *snapshot) 
 		&& memchr(snapshot->log_filename, '\0', sizeof(snapshot->log_filename)) != NULL
 		&& connection_proxy_provenance_valid(&snapshot->proxy)
 		&& snapshot->route_status >= CONNECTION_SETUP_ROUTE_BYPASS && snapshot->route_status <= CONNECTION_SETUP_ROUTE_UNAVAILABLE;
+}
+
+const route_endpoint_target *connection_setup_winning_backup(const route_endpoint_snapshot *endpoint, const connection_observation *observation) {
+	if (endpoint == NULL || observation == NULL || observation->winner == SIZE_MAX) {
+		return NULL;
+	}
+	size_t target = observation->result.winner_target;
+	return target > 0 && target <= endpoint->backup_count ? &endpoint->backups[target - 1] : NULL;
 }
