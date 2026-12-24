@@ -262,6 +262,22 @@ static cJSON *config_proxy_parse(cJSON *src, const conf_validation_log *log) {
 			errno = CONF_ECFIELD;
 			return NULL;
 		}
+		const cJSON *failover = cJSON_GetObjectItemCaseSensitive(single, "srv_failover");
+		if (failover != NULL && !cJSON_IsBool(failover)) {
+			MKSYS_LOG(log->filename, log->maxlevel, log->level, "Invalid configuration entry \"proxy[%d].srv_failover\". Expected a boolean%s", index, log->suffix);
+			errno = CONF_ECFIELD;
+			return NULL;
+		}
+		if (cJSON_IsTrue(failover) && cJSON_GetObjectItemCaseSensitive(single, "port") != NULL) {
+			MKSYS_LOG(log->filename, log->maxlevel, log->level, "Invalid configuration entry \"proxy[%d].srv_failover\". Omit port to use SRV failover%s", index, log->suffix);
+			errno = CONF_ECFIELD;
+			return NULL;
+		}
+		if (cJSON_IsTrue(failover)) {
+			MKSYS_LOG(log->filename, log->maxlevel, log->level, "Invalid configuration entry \"proxy[%d].srv_failover\". SRV failover is unavailable in this build%s", index, log->suffix);
+			errno = CONF_ECFIELD;
+			return NULL;
+		}
 		if (config_proxy_version(cJSON_GetObjectItemCaseSensitive(single, "pheader_version")) == PROXY_PREFIX_OTHER) {
 			MKSYS_LOG(log->filename, log->maxlevel, log->level, "Invalid configuration entry \"proxy[%d].pheader_version\". Expected the number 1 or 2%s", index, log->suffix);
 			errno = CONF_ECFIELD;
@@ -699,6 +715,7 @@ void config_dumper(conf *src) {
 		printf("PHeaderVersion\t%u\n", (unsigned)config_proxy_version(cJSON_GetObjectItemCaseSensitive(single, "pheader_version")));
 		printf("DNSRefresh\t%s\n", config_refresh_modes[config_refresh_mode(cJSON_GetObjectItemCaseSensitive(single, "dns_refresh"), src->dns_refresh.mode)]);
 		printf("HappyEyeballs\t%s\n", cJSON_IsFalse(cJSON_GetObjectItemCaseSensitive(single, "happy_eyeballs")) ? "false" : "true");
+		printf("SRVFailover\t%s\n", cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(single, "srv_failover")) ? "true" : "false");
 		proxy_count++;
 	}
 }
