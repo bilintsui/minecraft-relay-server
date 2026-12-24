@@ -24,6 +24,7 @@
 /* Scheduling budget */
 #define REFRESH_BATCH_LIMIT	16U
 #define REFRESH_BURST		8U
+#define REFRESH_SUPPLEMENT_NAMES	4U
 #define REFRESH_TOKEN_MS	250U
 
 /* Refresh and retry intervals */
@@ -34,18 +35,33 @@
 typedef struct refresh_key {
 	resolver_cache_entry *entry;
 	struct timespec due;
+	struct timespec not_before;
 	size_t heap_index;
 	struct refresh_key *next;
+	struct refresh_request *requests;
 	uint32_t backoff_ms;
+	bool eligible;
 	bool interest;
+	bool periodic;
 	bool required;
 	bool suspended;
 } refresh_key;
+/* Index each outstanding address lookup both by its SRV owner (four shared names) and by key (one publication satisfies every owner). */
+typedef struct refresh_request {
+	uint64_t owner;
+	uint64_t name;
+	struct timespec expires;
+	refresh_key *key;
+	struct refresh_request *by_owner;
+	struct refresh_request *by_key;
+	bool required;
+} refresh_request;
 /* The listener allocates this pool only when a route enables refresh. Touch slots on demand. Each live key holds one cache reference, bounding the pool by the cache entry limit. */
 struct resolver_refresh {
 	refresh_key *buckets[RESOLVER_CACHE_ENTRY_LIMIT];
 	refresh_key *heap[RESOLVER_CACHE_ENTRY_LIMIT];
 	refresh_key keys[RESOLVER_CACHE_ENTRY_LIMIT];
+	refresh_request *requests[RESOLVER_CACHE_ENTRY_LIMIT];
 	size_t allocated;
 	refresh_key *free_list;
 	size_t heap_size;
@@ -78,6 +94,33 @@ static refresh_key *refresh_find(resolver_refresh *state, const resolver_cache_e
 		}
 	}
 	return NULL;
+}
+
+static refresh_key *refresh_get(resolver_refresh *state, resolver_cache_entry *entry) {
+	refresh_key *key = refresh_find(state, entry);
+	if (key != NULL) {
+		return key;
+	}
+	if (state->free_list != NULL) {
+		key = state->free_list;
+		state->free_list = key->next;
+	} else if (state->allocated < RESOLVER_CACHE_ENTRY_LIMIT) {
+		key = &state->keys[state->allocated++];
+	} else {
+		errno = EINVAL;
+		return NULL;
+	}
+	if (!resolver_cache_entry_retain(entry)) {
+		key->next = state->free_list;
+		state->free_list = key;
+		errno = EINVAL;
+		return NULL;
+	}
+	refresh_key **bucket = refresh_bucket(state, entry);
+	*key = (refresh_key){ .entry = entry, .heap_index = SIZE_MAX, .next = *bucket };
+	*bucket = key;
+	state->metrics.entries_current++;
+	return key;
 }
 
 static void refresh_heap_move(resolver_refresh *state, size_t index, refresh_key *key) {
@@ -122,16 +165,44 @@ static void refresh_heap_set(resolver_refresh *state, refresh_key *key, const st
 	refresh_heap_place(state, index, key);
 }
 
+static void refresh_key_release(resolver_refresh *state, refresh_key *key) {
+	refresh_heap_remove(state, key);
+	refresh_key **link = refresh_bucket(state, key->entry);
+	while (*link != key) {
+		link = &(*link)->next;
+	}
+	*link = key->next;
+	resolver_cache_entry_release(key->entry);
+	key->entry = NULL;
+	key->next = state->free_list;
+	state->free_list = key;
+	state->metrics.entries_current--;
+}
+
 static void refresh_next(resolver_refresh *state, refresh_key *key, const struct timespec *now) {
 	struct timespec completed, expires, floor;
 	key->backoff_ms = 0;
 	key->suspended = false;
 	if (!resolver_cache_entry_deadlines(key->entry, &completed, &expires)) {
-		refresh_heap_set(state, key, now);
-	} else if (!timeutil_add_milliseconds(&completed, REFRESH_MIN_MS, &floor)) {
+		if (key->periodic) {
+			refresh_heap_set(state, key, now);
+		} else {
+			refresh_key_release(state, key);
+		}
+		return;
+	}
+	if (!timeutil_add_milliseconds(&completed, REFRESH_MIN_MS, &floor)) {
 		state->time_error = true;
-	} else {
+		return;
+	}
+	key->not_before = floor;
+	if (key->periodic) {
 		refresh_heap_set(state, key, timeutil_compare(&floor, &expires) > 0 ? &floor : &expires);
+	} else if (timeutil_compare(&expires, &floor) < 0 && timeutil_compare(now, &floor) < 0) {
+		/* The cache can discard a short-lived payload before another client requests the same key. */
+		refresh_heap_remove(state, key);
+	} else {
+		refresh_key_release(state, key);
 	}
 }
 
@@ -163,6 +234,27 @@ static bool refresh_refill(resolver_refresh *state, const struct timespec *now) 
 	return timeutil_add_milliseconds(&state->refill, tokens * REFRESH_TOKEN_MS, &state->refill);
 }
 
+static void refresh_requests_prune(resolver_refresh *state, refresh_key *key, const struct timespec *now, bool reconcile) {
+	refresh_request **link = &key->requests;
+	while (*link != NULL) {
+		refresh_request *request = *link;
+		if (now != NULL && (!reconcile || request->required) && timeutil_compare(now, &request->expires) < 0) {
+			if (reconcile) {
+				request->required = false;
+			}
+			link = &request->by_key;
+			continue;
+		}
+		refresh_request **bucket = &state->requests[request->owner % RESOLVER_CACHE_ENTRY_LIMIT];
+		while (*bucket != request) {
+			bucket = &(*bucket)->by_owner;
+		}
+		*bucket = request->by_owner;
+		*link = request->by_key;
+		free(request);
+	}
+}
+
 static void refresh_retry(resolver_refresh *state, refresh_key *key, const struct timespec *now) {
 	uint32_t base = key->backoff_ms == 0 ? REFRESH_MIN_MS : 2 * key->backoff_ms;
 	key->backoff_ms = base < REFRESH_MAX_MS ? base : REFRESH_MAX_MS;
@@ -172,7 +264,12 @@ static void refresh_retry(resolver_refresh *state, refresh_key *key, const struc
 	if (!timeutil_add_milliseconds(now, delay < REFRESH_MIN_MS ? REFRESH_MIN_MS : delay > REFRESH_MAX_MS ? REFRESH_MAX_MS : delay, &due)) {
 		state->time_error = true;
 	} else {
-		refresh_heap_set(state, key, &due);
+		key->not_before = due;
+		if (key->periodic) {
+			refresh_heap_set(state, key, &due);
+		} else {
+			refresh_heap_remove(state, key);
+		}
 	}
 }
 
@@ -183,11 +280,18 @@ bool resolver_refresh_commit(resolver_refresh *state, resolver_supervisor *super
 		if (key->entry == NULL) {
 			continue;
 		}
-		if (key->required) {
-			key->required = false;
+		refresh_requests_prune(state, key, now, true);
+		bool eligible = key->eligible;
+		key->eligible = false;
+		key->periodic = key->required;
+		key->required = false;
+		if (key->periodic) {
 			if (reload && key->suspended) {
 				refresh_next(state, key, now);
 			}
+			continue;
+		}
+		if (key->requests != NULL) {
 			continue;
 		}
 		if (key->interest) {
@@ -196,18 +300,13 @@ bool resolver_refresh_commit(resolver_refresh *state, resolver_supervisor *super
 				errno = status == RESOLVER_SUPERVISOR_RELEASE_IO ? EIO : status == RESOLVER_SUPERVISOR_RELEASE_TIME ? EOVERFLOW : EINVAL;
 				return false;
 			}
+			key->interest = false;
 		}
+		/* A passive limit never wakes the listener. Keep the failure streak across cooldowns, reclaiming it after a long idle period. */
 		refresh_heap_remove(state, key);
-		refresh_key **link = refresh_bucket(state, key->entry);
-		while (*link != key) {
-			link = &(*link)->next;
+		if (!eligible || (timeutil_compare(now, &key->not_before) >= 0 && (key->backoff_ms == 0 || now->tv_sec - key->not_before.tv_sec >= REFRESH_MAX_MS / 1000U))) {
+			refresh_key_release(state, key);
 		}
-		*link = key->next;
-		resolver_cache_entry_release(key->entry);
-		key->entry = NULL;
-		key->next = state->free_list;
-		state->free_list = key;
-		state->metrics.entries_current--;
 	}
 	if (state->time_error) {
 		errno = EOVERFLOW;
@@ -227,6 +326,7 @@ resolver_refresh *resolver_refresh_create(void) {
 void resolver_refresh_destroy(resolver_refresh *state) {
 	if (state != NULL) {
 		for (size_t i = 0; i < state->allocated; i++) {
+			refresh_requests_prune(state, &state->keys[i], NULL, false);
 			resolver_cache_entry_release(state->keys[i].entry);
 		}
 		free(state);
@@ -236,11 +336,14 @@ void resolver_refresh_destroy(resolver_refresh *state) {
 void resolver_refresh_metrics_get(const resolver_refresh *state, const struct timespec *now, resolver_refresh_metrics *result) {
 	*result = state == NULL ? (resolver_refresh_metrics){ 0 } : state->metrics;
 	if (state != NULL) {
-		for (size_t i = 0; i < state->heap_size; i++) {
-			refresh_key *key = state->heap[i];
-			if (timeutil_compare(&key->due, now) <= 0) {
+		for (size_t i = 0; i < state->allocated; i++) {
+			const refresh_key *key = &state->keys[i];
+			if (key->entry == NULL || key->interest) {
+				continue;
+			}
+			if (key->heap_index != SIZE_MAX && timeutil_compare(&key->due, now) <= 0) {
 				result->pending_current++;
-			} else if (key->backoff_ms != 0) {
+			} else if (key->backoff_ms != 0 && timeutil_compare(&key->not_before, now) > 0) {
 				result->backoff_current++;
 			}
 		}
@@ -262,9 +365,12 @@ void resolver_refresh_observe(void *context, resolver_cache_entry *entry, resolv
 		}
 		return;
 	}
-	if (key->interest && event != RESOLVER_SUPERVISOR_REFRESH_DEFERRED && event != RESOLVER_SUPERVISOR_REFRESH_PRESSURE) {
-		uint64_t *counter = event == RESOLVER_SUPERVISOR_REFRESH_FAILED ? &state->metrics.failed_total : &state->metrics.completed_total;
-		(void)metrics_counter_add(counter, 1, &state->metrics.saturation_total);
+	if (event != RESOLVER_SUPERVISOR_REFRESH_DEFERRED && event != RESOLVER_SUPERVISOR_REFRESH_PRESSURE) {
+		refresh_requests_prune(state, key, NULL, false);
+		if (key->interest) {
+			uint64_t *counter = event == RESOLVER_SUPERVISOR_REFRESH_FAILED ? &state->metrics.failed_total : &state->metrics.completed_total;
+			(void)metrics_counter_add(counter, 1, &state->metrics.saturation_total);
+		}
 	}
 	key->interest = false;
 	key->suspended = false;
@@ -285,9 +391,28 @@ void resolver_refresh_observe(void *context, resolver_cache_entry *entry, resolv
 			refresh_heap_remove(state, key);
 			key->backoff_ms = 0;
 			key->suspended = true;
+			if (!timeutil_add_milliseconds(now, REFRESH_MIN_MS, &key->not_before)) {
+				state->time_error = true;
+			}
 			break;
 		case RESOLVER_SUPERVISOR_REFRESH_DISPATCHED:
 			break;
+	}
+}
+
+void resolver_refresh_preserve(resolver_refresh *state, const resolver_cache_entry *owner, const resolver_cache_entry *entry) {
+	refresh_key *key = refresh_find(state, entry);
+	if (key == NULL) {
+		return;
+	}
+	key->eligible = true;
+	uint64_t id = resolver_cache_entry_id(owner);
+	for (refresh_request *request = state->requests[id % RESOLVER_CACHE_ENTRY_LIMIT]; request != NULL; request = request->by_owner) {
+		if (request->owner == id && request->key == key) {
+			struct timespec completed;
+			request->required = resolver_cache_entry_deadlines(owner, &completed, &request->expires);
+			break;
+		}
 	}
 }
 
@@ -301,6 +426,13 @@ bool resolver_refresh_process(resolver_refresh *state, resolver_supervisor *supe
 		if (calls == REFRESH_BATCH_LIMIT || timeutil_compare(&key->due, now) > 0) {
 			refresh_deadline_reduce(deadline, &key->due);
 			break;
+		}
+		if (!key->periodic) {
+			refresh_requests_prune(state, key, now, false);
+			if (key->requests == NULL) {
+				refresh_key_release(state, key);
+				continue;
+			}
 		}
 		/* Admission can dispatch or fail synchronously. Establish ownership before the observer runs. */
 		refresh_heap_remove(state, key);
@@ -325,6 +457,7 @@ bool resolver_refresh_process(resolver_refresh *state, resolver_supervisor *supe
 		}
 		key->interest = false;
 		if (status == RESOLVER_SUPERVISOR_SCHEDULE_FRESH) {
+			refresh_requests_prune(state, key, NULL, false);
 			refresh_next(state, key, now);
 		} else if (status == RESOLVER_SUPERVISOR_SCHEDULE_COMPLETE) {
 			/* Publication was already observed. Preserve retry history and let other keys progress while the listener drains this completion. */
@@ -346,33 +479,92 @@ bool resolver_refresh_process(resolver_refresh *state, resolver_supervisor *supe
 }
 
 bool resolver_refresh_require(resolver_refresh *state, resolver_cache_entry *entry, const struct timespec *now) {
-	refresh_key *key = refresh_find(state, entry);
+	refresh_key *key = refresh_get(state, entry);
 	if (key == NULL) {
-		if (state->free_list != NULL) {
-			key = state->free_list;
-			state->free_list = key->next;
-		} else if (state->allocated < RESOLVER_CACHE_ENTRY_LIMIT) {
-			key = &state->keys[state->allocated++];
-		} else {
-			errno = EINVAL;
-			return false;
+		return false;
+	}
+	if (!key->periodic) {
+		key->periodic = true;
+		if (!key->interest && key->heap_index == SIZE_MAX && !key->suspended) {
+			if (key->backoff_ms != 0 || (timeutil_compare(now, &key->not_before) < 0 && resolver_cache_entry_fresh_status(entry, now) == RESOLVER_CACHE_VIEW_EMPTY)) {
+				refresh_heap_set(state, key, &key->not_before);
+			} else {
+				refresh_next(state, key, now);
+			}
 		}
-		if (!resolver_cache_entry_retain(entry)) {
-			key->next = state->free_list;
-			state->free_list = key;
-			errno = EINVAL;
-			return false;
-		}
-		refresh_key **bucket = refresh_bucket(state, entry);
-		*key = (refresh_key){ .entry = entry, .heap_index = SIZE_MAX, .next = *bucket };
-		*bucket = key;
-		state->metrics.entries_current++;
-		refresh_next(state, key, now);
 	}
 	key->required = true;
 	if (state->time_error) {
 		errno = EOVERFLOW;
 		return false;
+	}
+	return true;
+}
+
+bool resolver_refresh_supplement(resolver_refresh *state, const resolver_cache_entry *owner, resolver_cache_entry *ipv4, resolver_cache_entry *ipv6, const struct timespec *now) {
+	struct timespec completed, expires;
+	if (resolver_cache_entry_fresh_status(owner, now) != RESOLVER_CACHE_VIEW_FRESH_POSITIVE || !resolver_cache_entry_deadlines(owner, &completed, &expires)) {
+		return true;
+	}
+	uint64_t id = resolver_cache_entry_id(owner), name = resolver_cache_entry_id(ipv4);
+	refresh_request **bucket = &state->requests[id % RESOLVER_CACHE_ENTRY_LIMIT];
+	uint64_t names[REFRESH_SUPPLEMENT_NAMES];
+	size_t count = 0;
+	bool reserved = false;
+	resolver_cache_entry *entries[] = { ipv4, ipv6 };
+	for (refresh_request *request = *bucket; request != NULL; request = request->by_owner) {
+		if (request->owner != id) {
+			continue;
+		}
+		if (request->name == name) {
+			reserved = true;
+			entries[request->key->entry == ipv4 ? 0 : 1] = NULL;
+		}
+		size_t i = 0;
+		while (i < count && names[i] != request->name) {
+			i++;
+		}
+		if (i == count) {
+			names[count++] = request->name;
+		}
+	}
+	if (!reserved && count >= REFRESH_SUPPLEMENT_NAMES) {
+		return true;
+	}
+	for (size_t i = 0; i < 2; i++) {
+		resolver_cache_entry *entry = entries[i];
+		if (entry == NULL || resolver_cache_entry_fresh_status(entry, now) != RESOLVER_CACHE_VIEW_EMPTY) {
+			continue;
+		}
+		refresh_key *key = refresh_find(state, entry);
+		if (key != NULL && ((key->periodic && key->suspended) || timeutil_compare(now, &key->not_before) < 0)) {
+			continue;
+		}
+		struct timespec end, floor;
+		if (key == NULL && resolver_cache_entry_deadlines(entry, &completed, &end)) {
+			if (!timeutil_add_milliseconds(&completed, REFRESH_MIN_MS, &floor)) {
+				errno = EOVERFLOW;
+				return false;
+			}
+			if (timeutil_compare(now, &floor) < 0) {
+				continue;
+			}
+		}
+		refresh_request *request = calloc(1, sizeof(*request));
+		if (request == NULL) {
+			continue;
+		}
+		if (key == NULL && (key = refresh_get(state, entry)) == NULL) {
+			free(request);
+			continue;
+		}
+		*request = (refresh_request){ .owner = id, .name = name, .expires = expires, .key = key, .by_key = key->requests, .by_owner = *bucket };
+		key->requests = request;
+		*bucket = request;
+		if (!key->interest && key->heap_index == SIZE_MAX) {
+			key->suspended = false;
+			refresh_heap_set(state, key, now);
+		}
 	}
 	return true;
 }

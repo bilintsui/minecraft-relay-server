@@ -37,9 +37,13 @@ resolver_refresh *resolver_refresh_create(void);
 void resolver_refresh_destroy(resolver_refresh *state);
 void resolver_refresh_metrics_get(const resolver_refresh *state, const struct timespec *now, resolver_refresh_metrics *result);
 void resolver_refresh_observe(void *context, resolver_cache_entry *entry, resolver_supervisor_refresh_event event, const struct timespec *now);
+/* During reconciliation keep outstanding one-time lookups and cooldowns for eligible owner/target pairs. This never initiates work. */
+void resolver_refresh_preserve(resolver_refresh *state, const resolver_cache_entry *owner, const resolver_cache_entry *entry);
 /* Reduce a caller-supplied absolute deadline. A zero timespec means no deadline yet. */
 bool resolver_refresh_process(resolver_refresh *state, resolver_supervisor *supervisor, const struct timespec *now, struct timespec *deadline);
 bool resolver_refresh_require(resolver_refresh *state, resolver_cache_entry *entry, const struct timespec *now);
+/* Request missing families after selection. A full window or local pressure simply skips this optional work. */
+bool resolver_refresh_supplement(resolver_refresh *state, const resolver_cache_entry *owner, resolver_cache_entry *ipv4, resolver_cache_entry *ipv6, const struct timespec *now);
 /* A failed or transient owner no longer keeps its expired dependencies alive. */
 bool resolver_refresh_unavailable(resolver_refresh *state, const resolver_cache_entry *entry, const struct timespec *now);
 

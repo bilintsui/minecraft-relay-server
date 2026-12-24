@@ -331,6 +331,27 @@ static void supervisor_refresh_notify(void *context, resolver_cache_entry *entry
 	counts[event]++;
 }
 
+static bool supervisor_refresh_owner(resolver_cache_entry *owner, const struct timespec *now) {
+	dns_srv_result result = { .record_count = 6 };
+	result.records = calloc(result.record_count, sizeof(*result.records));
+	if (result.records == NULL) {
+		return false;
+	}
+	snprintf(result.question_name, sizeof(result.question_name), "%s", resolver_cache_entry_name(owner));
+	snprintf(result.canonical_name, sizeof(result.canonical_name), "%s", result.question_name);
+	for (size_t i = 0; i < result.record_count; i++) {
+		result.records[i] = (dns_srv_record){ .port = 25565, .effective_ttl = 300, .record_ttl = 300 };
+		if (i == 0) {
+			strcpy(result.records[i].target, "negative.supervisor.test");
+		} else {
+			snprintf(result.records[i].target, sizeof(result.records[i].target), "key%zu.refresh.test", i);
+		}
+	}
+	resolver_cache_publish_status status = resolver_cache_entry_publish_srv(owner, DNS_SRV_LOOKUP_OK, now, &result);
+	dns_srv_result_destroy(&result);
+	return status == RESOLVER_CACHE_PUBLISH_STORED;
+}
+
 static bool supervisor_test_arguments(void) {
 	bool test_result = false;
 	sigset_t signal_mask;
@@ -969,6 +990,167 @@ cleanup:
 	resolver_refresh_destroy(state);
 	resolver_cache_entry_release(failed);
 	resolver_cache_entry_release(other);
+	resolver_cache_destroy(cache);
+	supervisor_fake_reset();
+	return test_result;
+}
+
+static bool supervisor_test_refresh_supplement(void) {
+	bool test_result = false;
+	struct timespec now = { .tv_sec = 800 }, deadline = { 0 };
+	sigset_t mask;
+	sigemptyset(&mask);
+	supervisor_fake_reset();
+	resolver_cache *cache = resolver_cache_create();
+	resolver_supervisor *supervisor = resolver_supervisor_create(&mask, &now);
+	resolver_refresh *state = resolver_refresh_create();
+	resolver_cache_entry *owner = supervisor_cache_entry_create(cache, "_minecraft._tcp.srv.test", ns_t_srv);
+	resolver_cache_entry *a = supervisor_cache_entry_create(cache, "negative.supervisor.test", ns_t_a);
+	resolver_cache_entry *aaaa = supervisor_cache_entry_create(cache, "negative.supervisor.test", ns_t_aaaa);
+	resolver_supervisor_completion completion = { 0 };
+	CHECK(cache && state && supervisor && owner && a && aaaa && supervisor_refresh_owner(owner, &now), "supplement fixture failed");
+	resolver_supervisor_refresh_observe(supervisor, resolver_refresh_observe, state);
+	int peer = supervisor_fake_peer(supervisor, 0);
+	resolver_ipc_request request;
+	resolver_refresh_metrics metrics;
+	resolver_cache_view view;
+	CHECK(resolver_refresh_supplement(state, owner, a, aaaa, &now) && resolver_refresh_process(state, supervisor, &now, &deadline) && supervisor_request_receive(peer, &request)
+		&& request.query_type == ns_t_a && supervisor_response_address_send(peer, &request, &now, 1), "short TTL supplement failed");
+	CHECK(resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_OK && resolver_supervisor_completion_take(supervisor, &completion), "short TTL result missing");
+	supervisor_completion_clear(&completion);
+	CHECK(resolver_refresh_process(state, supervisor, &now, &deadline) && supervisor_request_receive(peer, &request) && request.query_type == ns_t_aaaa
+		&& supervisor_response_address_send(peer, &request, &now, 0), "transient supplement failed");
+	CHECK(resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_OK && resolver_supervisor_completion_take(supervisor, &completion)
+		&& completion.publication == RESOLVER_CACHE_PUBLISH_TRANSIENT, "transient completion missing");
+	supervisor_completion_clear(&completion);
+	now.tv_sec += 4;
+	CHECK(resolver_cache_entry_view(a, &now, &view) && view.status == RESOLVER_CACHE_VIEW_EMPTY, "did not evict expired payload");
+	resolver_refresh_preserve(state, owner, a);
+	resolver_refresh_preserve(state, owner, aaaa);
+	CHECK(resolver_refresh_commit(state, supervisor, &now, false) && resolver_refresh_supplement(state, owner, a, aaaa, &now)
+		&& resolver_refresh_process(state, supervisor, &now, &deadline) && !resolver_supervisor_job_count(supervisor) && !deadline.tv_sec, "background floor lost or self-armed");
+	now.tv_sec++;
+	CHECK(resolver_refresh_process(state, supervisor, &now, &deadline) && !resolver_supervisor_job_count(supervisor) && !deadline.tv_sec, "idle supplement renewed");
+	CHECK(resolver_refresh_supplement(state, owner, a, aaaa, &now) && resolver_refresh_process(state, supervisor, &now, &deadline) && supervisor_request_receive(peer, &request)
+		&& request.query_type == ns_t_a && supervisor_response_negative_send(peer, &request, &now), "negative supplement failed");
+	CHECK(resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_OK && resolver_supervisor_completion_take(supervisor, &completion), "negative result missing");
+	supervisor_completion_clear(&completion);
+	for (unsigned i = 0; i < 2; i++) {
+		CHECK(resolver_refresh_supplement(state, owner, a, aaaa, &now) && resolver_refresh_process(state, supervisor, &now, &deadline)
+			&& resolver_supervisor_job_count(supervisor) == 1 && supervisor_request_receive(peer, &request) && request.query_type == ns_t_aaaa, "negative family re-queried or missing retry");
+		CHECK(supervisor_response_temporary_send(peer, &request, &now) && resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_OK, "failure not observed");
+		resolver_refresh_preserve(state, owner, aaaa);
+		CHECK(resolver_refresh_commit(state, supervisor, &now, false), "reconcile dropped cooldown");
+		now.tv_sec += i == 0 ? 4 : 7;
+		CHECK(resolver_refresh_supplement(state, owner, a, aaaa, &now) && resolver_refresh_process(state, supervisor, &now, &deadline)
+			&& !resolver_supervisor_job_count(supervisor) && !deadline.tv_sec, "lost passive backoff or failure streak");
+		resolver_refresh_metrics_get(state, &now, &metrics);
+		CHECK(metrics.entries_current == 1 && metrics.backoff_current == 1 && !metrics.pending_current && metrics.failed_total == i + 1 && metrics.completed_total == 3, "cooldown counters incorrect");
+		now.tv_sec += 2;
+	}
+	now.tv_sec += 60;
+	resolver_refresh_metrics_get(state, &now, &metrics);
+	CHECK(!metrics.backoff_current && !metrics.pending_current && resolver_refresh_process(state, supervisor, &now, &deadline)
+		&& !resolver_supervisor_job_count(supervisor) && !deadline.tv_sec, "passive cooldown became pending");
+	CHECK(resolver_refresh_supplement(state, owner, a, aaaa, &now) && resolver_refresh_require(state, a, &now), "periodic overlap failed");
+	resolver_refresh_preserve(state, owner, a);
+	CHECK(resolver_refresh_commit(state, supervisor, &now, false) && resolver_refresh_process(state, supervisor, &now, &deadline)
+		&& supervisor_request_receive(peer, &request) && request.query_type == ns_t_a, "retargeted reservation survived");
+	CHECK(supervisor_response_temporary_send(peer, &request, &now) && resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_OK
+		&& resolver_refresh_process(state, supervisor, &now, &deadline) && deadline.tv_sec >= now.tv_sec + 5, "periodic retry was lost");
+	resolver_refresh_preserve(state, owner, a);
+	deadline = (struct timespec){ 0 };
+	CHECK(resolver_refresh_commit(state, supervisor, &now, false) && resolver_refresh_process(state, supervisor, &now, &deadline) && !deadline.tv_sec, "periodic retry survived deactivation");
+	test_result = true;
+cleanup:
+	supervisor_completion_clear(&completion);
+	resolver_supervisor_destroy(supervisor);
+	resolver_refresh_destroy(state);
+	resolver_cache_entry_release(a);
+	resolver_cache_entry_release(aaaa);
+	resolver_cache_entry_release(owner);
+	resolver_cache_destroy(cache);
+	supervisor_fake_reset();
+	return test_result;
+}
+
+static bool supervisor_test_refresh_window(void) {
+	bool test_result = false;
+	struct timespec now = { .tv_sec = 900 }, deadline = { 0 };
+	sigset_t mask;
+	sigemptyset(&mask);
+	supervisor_fake_reset();
+	resolver_cache *cache = resolver_cache_create();
+	resolver_supervisor *supervisor = resolver_supervisor_create(&mask, &now);
+	resolver_refresh *state = resolver_refresh_create();
+	resolver_cache_entry *owners[] = {
+		supervisor_cache_entry_create(cache, "_minecraft._tcp.one.test", ns_t_srv),
+		supervisor_cache_entry_create(cache, "_minecraft._tcp.two.test", ns_t_srv)
+	};
+	resolver_cache_entry *entries[10] = { 0 };
+	resolver_supervisor_completion completion = { 0 };
+	CHECK(cache && state && supervisor && owners[0] && owners[1] && supervisor_refresh_owner(owners[0], &now) && supervisor_refresh_owner(owners[1], &now), "window fixture failed");
+	resolver_supervisor_refresh_observe(supervisor, resolver_refresh_observe, state);
+	for (size_t i = 0; i < 10; i++) {
+		char name[64];
+		snprintf(name, sizeof(name), "key%zu.refresh.test", i / 2 + 1);
+		entries[i] = supervisor_cache_entry_create(cache, name, i % 2 == 0 ? ns_t_a : ns_t_aaaa);
+		CHECK(entries[i], "window entry missing");
+	}
+	resolver_refresh_metrics metrics;
+	supervisor_calloc_failures = 2;
+	CHECK(resolver_refresh_supplement(state, owners[0], entries[0], entries[1], &now), "allocation pressure rejected snapshot");
+	resolver_refresh_metrics_get(state, &now, &metrics);
+	CHECK(!metrics.entries_current, "failed registration leaked a slot");
+	for (size_t round = 0; round < 32; round++) {
+		for (size_t i = 0; i < 10; i += 2) {
+			CHECK(resolver_refresh_supplement(state, owners[0], entries[i], entries[i + 1], &now), "concurrent request failed");
+		}
+		CHECK(resolver_refresh_process(state, supervisor, &now, &deadline) && resolver_supervisor_job_count(supervisor) == 1, "multiple pure lookups dispatched");
+	}
+	resolver_refresh_metrics_get(state, &now, &metrics);
+	CHECK(metrics.entries_current == 8 && metrics.pending_current == 7, "concurrent requests exceeded shared window");
+	int peer = supervisor_fake_peer(supervisor, 0);
+	resolver_ipc_request request;
+	for (size_t i = 0; i < 2; i++) {
+		CHECK(supervisor_request_receive(peer, &request) && supervisor_response_address_send(peer, &request, &now, 300)
+			&& resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_OK && resolver_supervisor_completion_take(supervisor, &completion)
+			&& completion.entry == entries[i], "window completion missing");
+		supervisor_completion_clear(&completion);
+		if (i == 0) {
+			CHECK(resolver_refresh_supplement(state, owners[0], entries[8], entries[9], &now), "partial window refill failed");
+		}
+		CHECK(resolver_refresh_process(state, supervisor, &now, &deadline), "window progress failed");
+		resolver_refresh_metrics_get(state, &now, &metrics);
+		CHECK(metrics.entries_current == 7 - i, "partially active name released or window filled without demand");
+	}
+	CHECK(resolver_refresh_supplement(state, owners[0], entries[8], entries[9], &now)
+		&& resolver_refresh_supplement(state, owners[1], entries[2], entries[3], &now), "window did not advance");
+	resolver_refresh_metrics_get(state, &now, &metrics);
+	CHECK(metrics.entries_current == 8 && metrics.pending_current == 7, "owners failed to share a key");
+	resolver_refresh_preserve(state, owners[1], entries[2]);
+	resolver_refresh_preserve(state, owners[1], entries[3]);
+	CHECK(resolver_refresh_commit(state, supervisor, &now, true), "owner removal failed");
+	resolver_supervisor_job_view job;
+	resolver_refresh_metrics_get(state, &now, &metrics);
+	CHECK(metrics.entries_current == 2 && metrics.pending_current == 1 && resolver_supervisor_entry_view(supervisor, entries[2], &job)
+		&& !job.orphaned && job.refresh_interest_count == 1, "remaining owner lost shared job");
+	CHECK(resolver_refresh_commit(state, supervisor, &now, false) && resolver_supervisor_entry_view(supervisor, entries[2], &job) && job.orphaned, "last owner did not orphan dispatched job");
+	CHECK(resolver_refresh_supplement(state, owners[0], entries[4], entries[5], &now), "expired owner fixture failed");
+	now.tv_sec += 300;
+	CHECK(resolver_refresh_process(state, supervisor, &now, &deadline) && !deadline.tv_sec, "expired owner armed refresh");
+	resolver_refresh_metrics_get(state, &now, &metrics);
+	CHECK(!metrics.entries_current, "expired SRV owner left queued work");
+	test_result = true;
+cleanup:
+	supervisor_completion_clear(&completion);
+	resolver_supervisor_destroy(supervisor);
+	resolver_refresh_destroy(state);
+	for (size_t i = 0; i < 10; i++) {
+		resolver_cache_entry_release(entries[i]);
+	}
+	resolver_cache_entry_release(owners[0]);
+	resolver_cache_entry_release(owners[1]);
 	resolver_cache_destroy(cache);
 	supervisor_fake_reset();
 	return test_result;
@@ -2333,6 +2515,8 @@ int main(int argc, char **argv) {
 	CHECK(supervisor_test_refresh_backoff(), "supervisor refresh backoff tests failed");
 	CHECK(supervisor_test_refresh_budget(), "refresh budget tests failed");
 	CHECK(supervisor_test_refresh_complete(), "refresh pending completion tests failed");
+	CHECK(supervisor_test_refresh_supplement(), "refresh supplemental tests failed");
+	CHECK(supervisor_test_refresh_window(), "refresh window tests failed");
 	CHECK(supervisor_test_release_io(), "supervisor release-IO tests failed");
 	CHECK(supervisor_test_response_clock(), "supervisor response-clock failure tests failed");
 	CHECK(supervisor_test_response_timestamps(), "supervisor response timestamp tests failed");
