@@ -99,6 +99,8 @@ struct resolver_supervisor_job {
 	resolver_cache_entry *entry;
 	resolver_supervisor_job *hash_next;
 	size_t interactive_interest_count;
+	size_t refresh_interest_count;
+	bool refresh_only;
 	bool orphaned;
 	resolver_ipc_assembly *assembly;
 	resolver_supervisor_priority priority;
@@ -144,6 +146,8 @@ struct resolver_supervisor {
 	size_t observation_count;
 	size_t observation_head;
 	resolver_supervisor_observation observations[RESOLVER_SUPERVISOR_OBSERVATION_CAPACITY];
+	void *refresh_context;
+	resolver_supervisor_refresh_observer refresh_observer;
 	bool shutting_down;
 	bool shutdown_prepared;
 	int timer_fd;
@@ -158,7 +162,7 @@ typedef enum {
 static bool resolver_supervisor_completion_empty(const resolver_supervisor_completion *completion) {
 	return completion != NULL && completion->entry == NULL && completion->publication == 0 && completion->response.budget == NULL && completion->response.completed_at.tv_sec == 0
 		&& completion->response.completed_at.tv_nsec == 0 && completion->response.dynamic_bytes == 0 && completion->response.query_id == 0 && completion->response.query_type == 0
-		&& completion->response.status == 0;
+		&& completion->response.status == 0 && !completion->refresh_only;
 }
 
 static uint64_t resolver_supervisor_delay_query_base(uint64_t retry_count) {
@@ -355,6 +359,13 @@ static void resolver_supervisor_job_destroy(resolver_supervisor *supervisor, res
 	free(job);
 }
 
+static size_t *resolver_supervisor_job_interest(resolver_supervisor_job *job, resolver_supervisor_priority priority, bool refresh) {
+	if (refresh) {
+		return &job->refresh_interest_count;
+	}
+	return priority == RESOLVER_SUPERVISOR_PRIORITY_INTERACTIVE ? &job->interactive_interest_count : &job->background_interest_count;
+}
+
 static void resolver_supervisor_job_priority_downgrade(resolver_supervisor *supervisor, resolver_supervisor_job *job) {
 	if (job->priority != RESOLVER_SUPERVISOR_PRIORITY_INTERACTIVE || job->interactive_interest_count != 0) {
 		return;
@@ -380,6 +391,26 @@ static void resolver_supervisor_job_priority_promote(resolver_supervisor *superv
 	job->priority = RESOLVER_SUPERVISOR_PRIORITY_INTERACTIVE;
 	if (queued) {
 		resolver_supervisor_job_queue_append(supervisor, job);
+	}
+}
+
+static bool resolver_supervisor_job_pure_refresh(const resolver_supervisor_job *job) {
+	return job->refresh_interest_count != 0 && job->background_interest_count == 0 && job->interactive_interest_count == 0;
+}
+
+static void resolver_supervisor_job_refresh_notify(resolver_supervisor *supervisor, const resolver_supervisor_job *job, resolver_supervisor_refresh_event event) {
+	if (supervisor->refresh_observer != NULL && !supervisor->shutdown_prepared && !supervisor->shutting_down) {
+		supervisor->refresh_observer(supervisor->refresh_context, job->entry, event, &supervisor->last_now);
+	}
+}
+
+static void resolver_supervisor_job_refresh_result(resolver_supervisor *supervisor, const resolver_supervisor_job *job, resolver_cache_publish_status publication) {
+	if (publication == RESOLVER_CACHE_PUBLISH_STORED) {
+		resolver_supervisor_job_refresh_notify(supervisor, job, RESOLVER_SUPERVISOR_REFRESH_STORED);
+	} else if (publication == RESOLVER_CACHE_PUBLISH_TRANSIENT) {
+		resolver_supervisor_job_refresh_notify(supervisor, job, RESOLVER_SUPERVISOR_REFRESH_TRANSIENT);
+	} else {
+		resolver_supervisor_job_refresh_notify(supervisor, job, RESOLVER_SUPERVISOR_REFRESH_FAILED);
 	}
 }
 
@@ -445,6 +476,9 @@ static void resolver_supervisor_job_complete(resolver_supervisor *supervisor, re
 	if (metrics != NULL) {
 		resolver_supervisor_metrics_increment(supervisor, &metrics->completion_enqueued);
 	}
+	job->refresh_only = resolver_supervisor_job_pure_refresh(job);
+	resolver_supervisor_job_refresh_result(supervisor, job, publication);
+	job->refresh_interest_count = 0;
 	job->background_interest_count = 0;
 	job->interactive_interest_count = 0;
 	job->publication = publication;
@@ -466,6 +500,11 @@ static void resolver_supervisor_job_retry(resolver_supervisor *supervisor, resol
 #else
 	if (job->orphaned) {
 #endif
+		resolver_supervisor_job_destroy(supervisor, job);
+		return;
+	}
+	if (resolver_supervisor_job_pure_refresh(job)) {
+		resolver_supervisor_job_refresh_notify(supervisor, job, RESOLVER_SUPERVISOR_REFRESH_FAILED);
 		resolver_supervisor_job_destroy(supervisor, job);
 		return;
 	}
@@ -574,6 +613,9 @@ static resolver_supervisor_send_status resolver_supervisor_helper_request_send(r
 			job->dispatched_at = *now;
 			job->deadline = deadline;
 			resolver_supervisor_metrics_dispatch_record(supervisor, job, now);
+			if (resolver_supervisor_job_pure_refresh(job)) {
+				resolver_supervisor_job_refresh_notify(supervisor, job, RESOLVER_SUPERVISOR_REFRESH_DISPATCHED);
+			}
 			helper->request_size = 0;
 			helper->state = RESOLVER_SUPERVISOR_HELPER_BUSY;
 			return resolver_supervisor_helper_events_update(supervisor, helper_index) == 0 ? RESOLVER_SUPERVISOR_SEND_OK : RESOLVER_SUPERVISOR_SEND_IO;
@@ -825,6 +867,9 @@ static void resolver_supervisor_helper_fail(resolver_supervisor *supervisor, siz
 		} else if (job->cancelled) {
 			resolver_supervisor_job_destroy(supervisor, job);
 #endif
+		} else if (resolver_supervisor_job_pure_refresh(job)) {
+			resolver_supervisor_job_refresh_notify(supervisor, job, RESOLVER_SUPERVISOR_REFRESH_DEFERRED);
+			resolver_supervisor_job_destroy(supervisor, job);
 		} else {
 			resolver_supervisor_job_queue_prepend(supervisor, job);
 		}
@@ -902,12 +947,19 @@ static void resolver_supervisor_dispatch(resolver_supervisor *supervisor, const 
 		while (helper->state == RESOLVER_SUPERVISOR_HELPER_IDLE && resolver_supervisor_job_queue_first(supervisor) != NULL) {
 			resolver_supervisor_job *job = resolver_supervisor_job_queue_first(supervisor);
 			resolver_supervisor_job_queue_remove(supervisor, job);
+			/* Assignment may fail and destroy a refresh job before its first send. */
+			job->state = RESOLVER_SUPERVISOR_JOB_SENDING;
 			resolver_supervisor_assign_status status = resolver_supervisor_helper_job_assign(supervisor, helper_index, job, now);
 			if (status == RESOLVER_SUPERVISOR_ASSIGN_OK) {
 				break;
 			}
 			if (status == RESOLVER_SUPERVISOR_ASSIGN_RETRY) {
-				resolver_supervisor_job_retry(supervisor, job, now);
+				if (resolver_supervisor_job_pure_refresh(job)) {
+					resolver_supervisor_job_refresh_notify(supervisor, job, RESOLVER_SUPERVISOR_REFRESH_PRESSURE);
+					resolver_supervisor_job_destroy(supervisor, job);
+				} else {
+					resolver_supervisor_job_retry(supervisor, job, now);
+				}
 				continue;
 			}
 			if (status == RESOLVER_SUPERVISOR_ASSIGN_LIMIT) {
@@ -1024,6 +1076,9 @@ static resolver_supervisor_event_status resolver_supervisor_helper_result_finish
 		publication = resolver_supervisor_result_publish(job, &response);
 	}
 	if (job->orphaned) {
+		if (publication == RESOLVER_CACHE_PUBLISH_STORED || publication == RESOLVER_CACHE_PUBLISH_TRANSIENT) {
+			resolver_supervisor_job_refresh_result(supervisor, job, publication);
+		}
 		resolver_ipc_assembly_result_destroy(&response);
 		resolver_supervisor_job_destroy(supervisor, job);
 		return RESOLVER_SUPERVISOR_EVENT_OK;
@@ -1145,7 +1200,8 @@ static int resolver_supervisor_timer_rearm(resolver_supervisor *supervisor) {
 	return timerfd_settime(supervisor->timer_fd, TFD_TIMER_ABSTIME, &timer, NULL);
 }
 
-static resolver_supervisor_release_status resolver_supervisor_entry_release(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now, resolver_supervisor_priority priority) {
+static resolver_supervisor_release_status resolver_supervisor_entry_release(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now,
+	resolver_supervisor_priority priority, bool refresh) {
 	if (supervisor == NULL || entry == NULL || now == NULL || supervisor->shutting_down || (priority != RESOLVER_SUPERVISOR_PRIORITY_BACKGROUND && priority != RESOLVER_SUPERVISOR_PRIORITY_INTERACTIVE)) {
 		return RESOLVER_SUPERVISOR_RELEASE_BAD_ARGUMENT;
 	}
@@ -1156,7 +1212,7 @@ static resolver_supervisor_release_status resolver_supervisor_entry_release(reso
 	if (job == NULL || job->state == RESOLVER_SUPERVISOR_JOB_COMPLETE) {
 		return RESOLVER_SUPERVISOR_RELEASE_SATISFIED;
 	}
-	size_t *interest_count = priority == RESOLVER_SUPERVISOR_PRIORITY_INTERACTIVE ? &job->interactive_interest_count : &job->background_interest_count;
+	size_t *interest_count = resolver_supervisor_job_interest(job, priority, refresh);
 	if (*interest_count == 0) {
 		return RESOLVER_SUPERVISOR_RELEASE_BAD_ARGUMENT;
 	}
@@ -1175,9 +1231,13 @@ static resolver_supervisor_release_status resolver_supervisor_entry_release(reso
 	bool events_updated = true;
 	if (job->background_interest_count == 0 && job->interactive_interest_count == 0) {
 		if (job->state == RESOLVER_SUPERVISOR_JOB_DISPATCHED) {
-			job->orphaned = true;
+			job->orphaned = job->refresh_interest_count == 0;
 			resolver_supervisor_job_priority_downgrade(supervisor, job);
 		} else {
+			if (job->refresh_interest_count != 0) {
+				resolver_supervisor_refresh_event event = job->state == RESOLVER_SUPERVISOR_JOB_RETRY_WAIT ? RESOLVER_SUPERVISOR_REFRESH_FAILED : RESOLVER_SUPERVISOR_REFRESH_DEFERRED;
+				resolver_supervisor_job_refresh_notify(supervisor, job, event);
+			}
 			if (sending_helper != NULL) {
 				sending_helper->job = NULL;
 				sending_helper->request_size = 0;
@@ -1196,7 +1256,7 @@ static resolver_supervisor_release_status resolver_supervisor_entry_release(reso
 }
 
 static resolver_supervisor_schedule_status resolver_supervisor_entry_schedule_priority(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now,
-	resolver_supervisor_priority priority) {
+	resolver_supervisor_priority priority, bool refresh) {
 	if (supervisor == NULL || entry == NULL || now == NULL || supervisor->shutting_down || supervisor->shutdown_prepared
 		|| (priority != RESOLVER_SUPERVISOR_PRIORITY_BACKGROUND && priority != RESOLVER_SUPERVISOR_PRIORITY_INTERACTIVE)) {
 		return RESOLVER_SUPERVISOR_SCHEDULE_BAD_ARGUMENT;
@@ -1216,7 +1276,10 @@ static resolver_supervisor_schedule_status resolver_supervisor_entry_schedule_pr
 		if (existing->state == RESOLVER_SUPERVISOR_JOB_COMPLETE) {
 			return RESOLVER_SUPERVISOR_SCHEDULE_COMPLETE;
 		}
-		size_t *interest_count = priority == RESOLVER_SUPERVISOR_PRIORITY_INTERACTIVE ? &existing->interactive_interest_count : &existing->background_interest_count;
+		size_t *interest_count = resolver_supervisor_job_interest(existing, priority, refresh);
+		if (refresh && *interest_count != 0) {
+			return RESOLVER_SUPERVISOR_SCHEDULE_BAD_ARGUMENT;
+		}
 		if (*interest_count >= RESOLVER_SUPERVISOR_INTEREST_COUNT_LIMIT) {
 			resolver_supervisor_metrics_increment(supervisor, &supervisor->metrics.schedule[priority][resolver_supervisor_metrics_query_type(entry)].limit_interest_count);
 			return RESOLVER_SUPERVISOR_SCHEDULE_LIMIT;
@@ -1227,6 +1290,9 @@ static resolver_supervisor_schedule_status resolver_supervisor_entry_schedule_pr
 #endif
 		existing->orphaned = false;
 		if (priority == RESOLVER_SUPERVISOR_PRIORITY_INTERACTIVE) {
+			if (existing->refresh_interest_count != 0) {
+				resolver_supervisor_metrics_increment(supervisor, &supervisor->metrics.schedule[priority][resolver_supervisor_metrics_query_type(entry)].refresh_joined);
+			}
 			resolver_supervisor_job_priority_promote(supervisor, existing);
 		}
 		return RESOLVER_SUPERVISOR_SCHEDULE_COALESCED;
@@ -1252,7 +1318,8 @@ static resolver_supervisor_schedule_status resolver_supervisor_entry_schedule_pr
 		return RESOLVER_SUPERVISOR_SCHEDULE_LIMIT;
 	}
 	job->entry = entry;
-	job->background_interest_count = priority == RESOLVER_SUPERVISOR_PRIORITY_BACKGROUND ? 1U : 0U;
+	job->background_interest_count = !refresh && priority == RESOLVER_SUPERVISOR_PRIORITY_BACKGROUND ? 1U : 0U;
+	job->refresh_interest_count = refresh ? 1U : 0U;
 	job->interactive_interest_count = priority == RESOLVER_SUPERVISOR_PRIORITY_INTERACTIVE ? 1U : 0U;
 	job->priority = priority;
 	job->dispatch_wait_at = *now;
@@ -1328,6 +1395,7 @@ bool resolver_supervisor_completion_take(resolver_supervisor *supervisor, resolv
 	}
 	resolver_supervisor_job_completion_remove(supervisor, job);
 	resolver_supervisor_job_hash_remove(supervisor, job);
+	completion->refresh_only = job->refresh_only;
 	completion->entry = job->entry;
 	completion->publication = job->publication;
 	completion->response = job->response;
@@ -1412,7 +1480,7 @@ void resolver_supervisor_dispose_in_child(resolver_supervisor *supervisor) {
 }
 
 resolver_supervisor_release_status resolver_supervisor_entry_background_release(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now) {
-	return resolver_supervisor_entry_release(supervisor, entry, now, RESOLVER_SUPERVISOR_PRIORITY_BACKGROUND);
+	return resolver_supervisor_entry_release(supervisor, entry, now, RESOLVER_SUPERVISOR_PRIORITY_BACKGROUND, false);
 }
 
 #ifdef RESOLVER_SUPERVISOR_TEST_API
@@ -1446,19 +1514,58 @@ bool resolver_supervisor_entry_cancel(resolver_supervisor *supervisor, resolver_
 #endif
 
 resolver_supervisor_release_status resolver_supervisor_entry_interactive_release(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now) {
-	return resolver_supervisor_entry_release(supervisor, entry, now, RESOLVER_SUPERVISOR_PRIORITY_INTERACTIVE);
+	return resolver_supervisor_entry_release(supervisor, entry, now, RESOLVER_SUPERVISOR_PRIORITY_INTERACTIVE, false);
+}
+
+resolver_supervisor_release_status resolver_supervisor_entry_refresh_release(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now) {
+	return resolver_supervisor_entry_release(supervisor, entry, now, RESOLVER_SUPERVISOR_PRIORITY_BACKGROUND, true);
 }
 
 resolver_supervisor_schedule_status resolver_supervisor_entry_schedule(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now) {
-	resolver_supervisor_schedule_status status = resolver_supervisor_entry_schedule_priority(supervisor, entry, now, RESOLVER_SUPERVISOR_PRIORITY_BACKGROUND);
+	resolver_supervisor_schedule_status status = resolver_supervisor_entry_schedule_priority(supervisor, entry, now, RESOLVER_SUPERVISOR_PRIORITY_BACKGROUND, false);
 	resolver_supervisor_metrics_schedule_record(supervisor, entry, RESOLVER_SUPERVISOR_PRIORITY_BACKGROUND, status);
 	return status;
 }
 
 resolver_supervisor_schedule_status resolver_supervisor_entry_schedule_interactive(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now) {
-	resolver_supervisor_schedule_status status = resolver_supervisor_entry_schedule_priority(supervisor, entry, now, RESOLVER_SUPERVISOR_PRIORITY_INTERACTIVE);
+	resolver_supervisor_schedule_status status = resolver_supervisor_entry_schedule_priority(supervisor, entry, now, RESOLVER_SUPERVISOR_PRIORITY_INTERACTIVE, false);
 	resolver_supervisor_metrics_schedule_record(supervisor, entry, RESOLVER_SUPERVISOR_PRIORITY_INTERACTIVE, status);
 	return status;
+}
+
+bool resolver_supervisor_entry_schedule_refresh(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now, bool allow_start, resolver_supervisor_schedule_status *status) {
+	if (status == NULL) {
+		return false;
+	}
+	*status = RESOLVER_SUPERVISOR_SCHEDULE_BAD_ARGUMENT;
+	if (supervisor == NULL || entry == NULL || !timeutil_valid(now) || supervisor->shutdown_prepared || supervisor->shutting_down || supervisor->refresh_observer == NULL) {
+		return true;
+	}
+	if (resolver_supervisor_job_find(supervisor, entry) == NULL) {
+		if (!allow_start || resolver_supervisor_job_queue_first(supervisor) != NULL) {
+			return false;
+		}
+		size_t idle = 0;
+		for (size_t i = 0; i < RESOLVER_SUPERVISOR_HELPER_COUNT; i++) {
+			const resolver_supervisor_helper *helper = &supervisor->helpers[i];
+			if (helper->job != NULL && resolver_supervisor_job_pure_refresh(helper->job)) {
+				return false;
+			}
+			idle += helper->state == RESOLVER_SUPERVISOR_HELPER_IDLE;
+		}
+		if (idle < 2) {
+			return false;
+		}
+	}
+	*status = resolver_supervisor_entry_schedule_priority(supervisor, entry, now, RESOLVER_SUPERVISOR_PRIORITY_BACKGROUND, true);
+	resolver_supervisor_metrics_schedule_record(supervisor, entry, RESOLVER_SUPERVISOR_PRIORITY_BACKGROUND, *status);
+	resolver_supervisor_metrics_schedule *metrics = &supervisor->metrics.schedule[RESOLVER_SUPERVISOR_PRIORITY_BACKGROUND][resolver_supervisor_metrics_query_type(entry)];
+	if (*status == RESOLVER_SUPERVISOR_SCHEDULE_STARTED) {
+		resolver_supervisor_metrics_increment(supervisor, &metrics->refresh_started);
+	} else if (*status == RESOLVER_SUPERVISOR_SCHEDULE_COALESCED) {
+		resolver_supervisor_metrics_increment(supervisor, &metrics->refresh_coalesced);
+	}
+	return true;
 }
 
 #ifdef RESOLVER_SUPERVISOR_TEST_API
@@ -1474,6 +1581,7 @@ bool resolver_supervisor_entry_view(const resolver_supervisor *supervisor, const
 	result->deadline = job->deadline;
 	result->dispatched_at = job->dispatched_at;
 	result->interactive_interest_count = job->interactive_interest_count;
+	result->refresh_interest_count = job->refresh_interest_count;
 	result->orphaned = job->orphaned;
 	result->priority = job->priority;
 	result->query_id = job->query_id;
@@ -1638,6 +1746,7 @@ bool resolver_supervisor_metrics_get(const resolver_supervisor *supervisor, reso
 			if (job->state < RESOLVER_SUPERVISOR_JOB_STATE_COUNT) {
 				result->jobs_state_current[job->state]++;
 			}
+			resolver_supervisor_metrics_gauge_add(&result->interests_refresh_current, job->refresh_interest_count);
 			resolver_supervisor_metrics_gauge_add(&result->interests_current[RESOLVER_SUPERVISOR_PRIORITY_BACKGROUND], job->background_interest_count);
 			resolver_supervisor_metrics_gauge_add(&result->interests_current[RESOLVER_SUPERVISOR_PRIORITY_INTERACTIVE], job->interactive_interest_count);
 			metrics_query_type query = resolver_supervisor_metrics_query_type(job->entry);
@@ -1673,6 +1782,13 @@ bool resolver_supervisor_observation_take(resolver_supervisor *supervisor, resol
 	supervisor->observation_head = (supervisor->observation_head + 1U) % RESOLVER_SUPERVISOR_OBSERVATION_CAPACITY;
 	supervisor->observation_count--;
 	return true;
+}
+
+void resolver_supervisor_refresh_observe(resolver_supervisor *supervisor, resolver_supervisor_refresh_observer observer, void *context) {
+	if (supervisor != NULL) {
+		supervisor->refresh_observer = observer;
+		supervisor->refresh_context = context;
+	}
 }
 
 bool resolver_supervisor_shutdown(resolver_supervisor *supervisor, const struct timespec *now) {

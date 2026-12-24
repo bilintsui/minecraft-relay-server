@@ -320,6 +320,13 @@ static uint64_t supervisor_retry_delay_expected(uint64_t entry_id, uint64_t retr
 	return delay < RESOLVER_SUPERVISOR_QUERY_RETRY_MAX_MS ? delay : RESOLVER_SUPERVISOR_QUERY_RETRY_MAX_MS;
 }
 
+static void supervisor_refresh_notify(void *context, resolver_cache_entry *entry, resolver_supervisor_refresh_event event, const struct timespec *now) {
+	(void)entry;
+	(void)now;
+	size_t *counts = context;
+	counts[event]++;
+}
+
 static bool supervisor_test_arguments(void) {
 	bool test_result = false;
 	sigset_t signal_mask;
@@ -677,6 +684,92 @@ cleanup:
 	supervisor_completion_clear(&completion);
 	resolver_supervisor_destroy(supervisor);
 	resolver_cache_entry_release(entry);
+	resolver_cache_destroy(cache);
+	supervisor_fake_reset();
+	return test_result;
+}
+
+static bool supervisor_test_refresh(void) {
+	bool test_result = false;
+	sigset_t mask;
+	sigemptyset(&mask);
+	struct timespec now = { .tv_sec = 300 };
+	supervisor_fake_reset();
+	resolver_supervisor *supervisor = resolver_supervisor_create(&mask, &now);
+	resolver_cache *cache = resolver_cache_create();
+	resolver_cache_entry *a = supervisor_cache_entry_create(cache, "a.refresh.test", ns_t_a);
+	resolver_cache_entry *b = supervisor_cache_entry_create(cache, "b.refresh.test", ns_t_a);
+	resolver_cache_entry *c = supervisor_cache_entry_create(cache, "c.refresh.test", ns_t_a);
+	resolver_supervisor_completion completion = { 0 };
+	resolver_supervisor_job_view view;
+	resolver_supervisor_schedule_status status;
+	size_t counts[RESOLVER_SUPERVISOR_REFRESH_TRANSIENT + 1] = { 0 };
+	CHECK(supervisor && a && b && c, "refresh fixture failed");
+	resolver_supervisor_refresh_observe(supervisor, supervisor_refresh_notify, counts);
+	CHECK(!resolver_supervisor_entry_schedule_refresh(supervisor, a, &now, false, &status), "refresh started without a token");
+	CHECK(resolver_supervisor_entry_schedule_refresh(supervisor, a, &now, true, &status) && status == RESOLVER_SUPERVISOR_SCHEDULE_STARTED, "pure refresh failed");
+	CHECK(!resolver_supervisor_entry_schedule_refresh(supervisor, b, &now, true, &status) && resolver_supervisor_job_count(supervisor) == 1, "refresh claimed the last idle helper");
+	CHECK(resolver_supervisor_entry_schedule_interactive(supervisor, a, &now) == RESOLVER_SUPERVISOR_SCHEDULE_COALESCED, "interactive join failed");
+	CHECK(resolver_supervisor_entry_view(supervisor, a, &view) && view.refresh_interest_count == 1 && view.background_interest_count == 0 && view.interactive_interest_count == 1,
+		"interest classes conflated");
+	CHECK(resolver_supervisor_entry_interactive_release(supervisor, a, &now) == RESOLVER_SUPERVISOR_RELEASE_OK && resolver_supervisor_entry_view(supervisor, a, &view)
+		&& view.state == RESOLVER_SUPERVISOR_JOB_DISPATCHED && !view.orphaned, "in-flight downgrade lost refresh interest");
+	resolver_ipc_request request;
+	int peer = supervisor_fake_peer(supervisor, 0);
+	CHECK(supervisor_request_receive(peer, &request) && supervisor_response_temporary_send(peer, &request, &now), "temporary response failed");
+	CHECK(resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_OK && !resolver_supervisor_completion_take(supervisor, &completion)
+		&& resolver_supervisor_job_count(supervisor) == 0 && counts[RESOLVER_SUPERVISOR_REFRESH_FAILED] == 1, "pure retry leaked into supervisor");
+	CHECK(resolver_supervisor_entry_schedule(supervisor, a, &now) == RESOLVER_SUPERVISOR_SCHEDULE_STARTED
+		&& !resolver_supervisor_entry_schedule_refresh(supervisor, b, &now, true, &status), "busy helper did not block a new refresh");
+	CHECK(resolver_supervisor_entry_schedule_refresh(supervisor, a, &now, false, &status) && status == RESOLVER_SUPERVISOR_SCHEDULE_COALESCED, "refresh could not coalesce");
+	CHECK(supervisor_request_receive(peer, &request) && supervisor_response_temporary_send(peer, &request, &now), "mixed response failed");
+	CHECK(resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_OK && resolver_supervisor_entry_view(supervisor, a, &view)
+		&& view.state == RESOLVER_SUPERVISOR_JOB_RETRY_WAIT, "mixed retry lost");
+	CHECK(resolver_supervisor_entry_background_release(supervisor, a, &now) == RESOLVER_SUPERVISOR_RELEASE_OK && resolver_supervisor_job_count(supervisor) == 0
+		&& counts[RESOLVER_SUPERVISOR_REFRESH_FAILED] == 2, "downgraded retry retained");
+	supervisor_send_blocked = true;
+	CHECK(resolver_supervisor_entry_schedule_interactive(supervisor, a, &now) == RESOLVER_SUPERVISOR_SCHEDULE_STARTED
+		&& resolver_supervisor_entry_schedule(supervisor, b, &now) == RESOLVER_SUPERVISOR_SCHEDULE_STARTED
+		&& resolver_supervisor_entry_schedule_interactive(supervisor, c, &now) == RESOLVER_SUPERVISOR_SCHEDULE_STARTED, "could not block both helpers");
+	CHECK(resolver_supervisor_entry_schedule_refresh(supervisor, a, &now, true, &status) && status == RESOLVER_SUPERVISOR_SCHEDULE_COALESCED
+		&& resolver_supervisor_entry_schedule_refresh(supervisor, c, &now, true, &status) && status == RESOLVER_SUPERVISOR_SCHEDULE_COALESCED, "unsent coalescing failed");
+	CHECK(resolver_supervisor_entry_interactive_release(supervisor, c, &now) == RESOLVER_SUPERVISOR_RELEASE_OK
+		&& resolver_supervisor_entry_interactive_release(supervisor, a, &now) == RESOLVER_SUPERVISOR_RELEASE_OK
+		&& counts[RESOLVER_SUPERVISOR_REFRESH_DEFERRED] == 2 && resolver_supervisor_job_count(supervisor) == 1, "unsent downgrade was dispatched or treated as failure");
+	CHECK(resolver_supervisor_entry_background_release(supervisor, b, &now) == RESOLVER_SUPERVISOR_RELEASE_OK, "blocked helper cleanup failed");
+	supervisor_send_blocked = false;
+	CHECK(resolver_supervisor_entry_schedule_refresh(supervisor, a, &now, true, &status) && status == RESOLVER_SUPERVISOR_SCHEDULE_STARTED, "second pure refresh failed");
+	resolver_supervisor_metrics_snapshot metrics;
+	CHECK(resolver_supervisor_metrics_get(supervisor, &metrics) && metrics.interests_refresh_current == 1 && metrics.jobs_priority_current[RESOLVER_SUPERVISOR_PRIORITY_BACKGROUND] == 1
+		&& metrics.schedule[RESOLVER_SUPERVISOR_PRIORITY_BACKGROUND][METRICS_QUERY_TYPE_A].refresh_started == 2
+		&& metrics.schedule[RESOLVER_SUPERVISOR_PRIORITY_BACKGROUND][METRICS_QUERY_TYPE_A].refresh_coalesced == 3
+		&& metrics.schedule[RESOLVER_SUPERVISOR_PRIORITY_INTERACTIVE][METRICS_QUERY_TYPE_A].refresh_joined == 1, "incorrect schedule subsets");
+	CHECK(supervisor_request_receive(peer, &request) && supervisor_response_address_send(peer, &request, &now, 300)
+		&& resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_OK, "refresh reply failed");
+	CHECK(resolver_supervisor_completion_take(supervisor, &completion) && completion.refresh_only && counts[RESOLVER_SUPERVISOR_REFRESH_STORED] == 1
+		&& counts[RESOLVER_SUPERVISOR_REFRESH_DISPATCHED] == 2, "pure completion lost or duplicated");
+	/* Losing a helper on opposite sides of the atomic send must yield distinct outcomes. */
+	memset(counts, 0, sizeof(counts));
+	uint64_t dispatched = metrics.attempt[METRICS_QUERY_TYPE_A].dispatched;
+	supervisor_send_blocked = true;
+	CHECK(resolver_supervisor_entry_schedule_refresh(supervisor, b, &now, true, &status) && status == RESOLVER_SUPERVISOR_SCHEDULE_STARTED
+		&& resolver_supervisor_entry_view(supervisor, b, &view) && view.state == RESOLVER_SUPERVISOR_JOB_SENDING, "refresh did not block before send");
+	CHECK(supervisor_helper_exit(supervisor, 0, &now) && resolver_supervisor_job_count(supervisor) == 0, "unsent refresh survived helper loss");
+	CHECK(counts[RESOLVER_SUPERVISOR_REFRESH_DEFERRED] == 1 && !counts[RESOLVER_SUPERVISOR_REFRESH_FAILED] && !counts[RESOLVER_SUPERVISOR_REFRESH_DISPATCHED]
+		&& resolver_supervisor_metrics_get(supervisor, &metrics) && metrics.attempt[METRICS_QUERY_TYPE_A].dispatched == dispatched, "unsent refresh counted as an attempt or failure");
+	supervisor_send_blocked = false;
+	CHECK(resolver_supervisor_entry_schedule_refresh(supervisor, b, &now, true, &status) && status == RESOLVER_SUPERVISOR_SCHEDULE_STARTED
+		&& supervisor_request_receive(supervisor_fake_peer(supervisor, 0), &request), "deferred refresh did not dispatch on the replacement helper");
+	CHECK(supervisor_helper_exit(supervisor, 0, &now) && resolver_supervisor_job_count(supervisor) == 0 && counts[RESOLVER_SUPERVISOR_REFRESH_DEFERRED] == 1
+		&& counts[RESOLVER_SUPERVISOR_REFRESH_FAILED] == 1 && counts[RESOLVER_SUPERVISOR_REFRESH_DISPATCHED] == 1, "dispatched refresh lost its helper failure");
+	test_result = true;
+cleanup:
+	supervisor_send_blocked = false;
+	supervisor_completion_clear(&completion);
+	resolver_supervisor_destroy(supervisor);
+	resolver_cache_entry_release(a);
+	resolver_cache_entry_release(b);
+	resolver_cache_entry_release(c);
 	resolver_cache_destroy(cache);
 	supervisor_fake_reset();
 	return test_result;
@@ -2035,6 +2128,7 @@ int main(int argc, char **argv) {
 	CHECK(supervisor_test_priority(), "supervisor priority tests failed");
 	CHECK(supervisor_test_protocol_and_recovery(), "supervisor protocol and recovery tests failed");
 	CHECK(supervisor_test_real_process(), "supervisor real-process tests failed");
+	CHECK(supervisor_test_refresh(), "supervisor refresh tests failed");
 	CHECK(supervisor_test_release_io(), "supervisor release-IO tests failed");
 	CHECK(supervisor_test_response_clock(), "supervisor response-clock failure tests failed");
 	CHECK(supervisor_test_response_timestamps(), "supervisor response timestamp tests failed");

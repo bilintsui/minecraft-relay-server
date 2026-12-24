@@ -76,6 +76,7 @@ typedef struct {
 	resolver_cache_entry *entry;
 	resolver_cache_publish_status publication;
 	resolver_ipc_assembly_result response;
+	bool refresh_only;
 } resolver_supervisor_completion;
 typedef enum {
 	RESOLVER_SUPERVISOR_DNS_OUTCOME_OK,
@@ -202,6 +203,7 @@ typedef struct {
 	struct timespec deadline;
 	struct timespec dispatched_at;
 	size_t interactive_interest_count;
+	size_t refresh_interest_count;
 	bool orphaned;
 	resolver_supervisor_priority priority;
 	uint64_t query_id;
@@ -210,6 +212,15 @@ typedef struct {
 	resolver_supervisor_job_state state;
 } resolver_supervisor_job_view;
 #endif
+typedef enum {
+	RESOLVER_SUPERVISOR_REFRESH_DEFERRED,
+	RESOLVER_SUPERVISOR_REFRESH_DISPATCHED,
+	RESOLVER_SUPERVISOR_REFRESH_FAILED,
+	RESOLVER_SUPERVISOR_REFRESH_PRESSURE,
+	RESOLVER_SUPERVISOR_REFRESH_STORED,
+	RESOLVER_SUPERVISOR_REFRESH_TRANSIENT
+} resolver_supervisor_refresh_event;
+typedef void (*resolver_supervisor_refresh_observer)(void *context, resolver_cache_entry *entry, resolver_supervisor_refresh_event event, const struct timespec *now);
 typedef enum {
 	RESOLVER_SUPERVISOR_RELEASE_OK,
 	RESOLVER_SUPERVISOR_RELEASE_SATISFIED,
@@ -234,6 +245,9 @@ typedef struct {
 	uint64_t limit_entry_reference;
 	uint64_t limit_interest_count;
 	uint64_t limit_total_admission;
+	uint64_t refresh_coalesced;
+	uint64_t refresh_joined;
+	uint64_t refresh_started;
 	uint64_t status[RESOLVER_SUPERVISOR_SCHEDULE_STATUS_COUNT];
 } resolver_supervisor_metrics_schedule;
 typedef struct {
@@ -242,6 +256,7 @@ typedef struct {
 	metrics_histogram_snapshot dispatch_wait[RESOLVER_SUPERVISOR_PRIORITY_COUNT][METRICS_RESOLVER_QUERY_TYPE_COUNT];
 	resolver_supervisor_metrics_helper helper;
 	uint64_t interests_current[RESOLVER_SUPERVISOR_PRIORITY_COUNT];
+	uint64_t interests_refresh_current;
 	uint64_t jobs_current;
 	uint64_t jobs_high_water;
 	uint64_t jobs_priority_current[RESOLVER_SUPERVISOR_PRIORITY_COUNT];
@@ -270,12 +285,15 @@ bool resolver_supervisor_entry_cancel(resolver_supervisor *supervisor, resolver_
 #endif
 /* Release one interest retained by a STARTED or COALESCED interactive schedule. Completion releases every remaining interest implicitly. */
 resolver_supervisor_release_status resolver_supervisor_entry_interactive_release(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now);
+resolver_supervisor_release_status resolver_supervisor_entry_refresh_release(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now);
 /* A STARTED or COALESCED result retains one background interest until release or completion. Background scheduling observes the reserved interactive headroom. A schedule-time IO result
  * means the shared timer source failed and the caller must retire the supervisor without assuming ownership.
  */
 resolver_supervisor_schedule_status resolver_supervisor_entry_schedule(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now);
 /* A STARTED or COALESCED result retains one interactive interest until release or completion. FRESH and COMPLETE retain no interest. */
 resolver_supervisor_schedule_status resolver_supervisor_entry_schedule_interactive(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now);
+/* False means admission deferred without a schedule call. Coalescing is allowed even without a start token. */
+bool resolver_supervisor_entry_schedule_refresh(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now, bool allow_start, resolver_supervisor_schedule_status *status);
 #ifdef RESOLVER_SUPERVISOR_TEST_API
 bool resolver_supervisor_entry_view(const resolver_supervisor *supervisor, const resolver_cache_entry *entry, resolver_supervisor_job_view *result);
 #endif
@@ -292,6 +310,8 @@ bool resolver_supervisor_metrics_assembly_get(const resolver_supervisor *supervi
 bool resolver_supervisor_metrics_get(const resolver_supervisor *supervisor, resolver_supervisor_metrics_snapshot *result);
 uint64_t resolver_supervisor_observation_dropped(const resolver_supervisor *supervisor);
 bool resolver_supervisor_observation_take(resolver_supervisor *supervisor, resolver_supervisor_observation *result);
+/* Synchronous observation while the job owns the entry. The callback must not reenter the supervisor. */
+void resolver_supervisor_refresh_observe(resolver_supervisor *supervisor, resolver_supervisor_refresh_observer observer, void *context);
 bool resolver_supervisor_shutdown(resolver_supervisor *supervisor, const struct timespec *now);
 bool resolver_supervisor_shutdown_complete(const resolver_supervisor *supervisor);
 /* Irreversibly stop scheduling and dispatch before releasing connection interests. Releases remain valid; finish them and call shutdown before processing events again. Idempotent; NULL is ignored. */
