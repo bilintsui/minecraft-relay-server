@@ -306,6 +306,7 @@ class Instance:
     periodic_pairs: int = 0
     reloads: int = 0
     boundaries: list = field(default_factory=list)
+    backlog: object = None
     peaks: dict = field(default_factory=dict)
     unknown: set = field(default_factory=set)
     count: int = 0
@@ -407,6 +408,139 @@ def delivery_review(item, state, cadence):
     return {"verdict": verdict, "reasons": failed + incomplete + review, "cadence_seconds": cadence, "expected_ticks": expected,
             "intervals": state.pairs, "periodic_intervals": state.periodic_pairs, "unscoped_reload_notices": state.reloads,
             "boundary_examples": state.boundaries, **values}
+
+
+class RefreshSample:
+    """Retain only the fields needed for a sliding window and an episode baseline."""
+
+    def __init__(self, batch):
+        row = batch.rows[("capacity", "supervisor")]
+        self.seq = batch.sequence
+        self.time = batch.time
+        self.uptime_ms = batch.rows[("meta",)]["uptime_ms"]
+        self.pending = row.get("refresh_pending_current")
+        self.entries = row.get("refresh_entries_current")
+        self.interests = row.get("interests_refresh_current")
+        self.backoff = row.get("refresh_backoff_current")
+        self.completed = row.get("refresh_completed_total")
+        self.failed = row.get("refresh_failed_total")
+
+    def valid(self):
+        return all(value is not None and value < MAX_U64 for value in (self.uptime_ms, self.pending, self.completed, self.failed))
+
+    def follows(self, old):
+        return self.seq == old.seq + 1 and self.uptime_ms > old.uptime_ms and self.completed >= old.completed and self.failed >= old.failed
+
+
+def backlog_state(first, middle, last):
+    if not last.pending:
+        return "clear"
+    least = min(first.pending, middle.pending, last.pending)
+    reduction = first.pending - last.pending
+    completed = last.completed - first.completed
+    if least and not completed and reduction <= 0:
+        return "stalled"
+    if 4 * reduction > completed:
+        return "draining"
+    # Small queues can line up with the sampling period. The burst size is
+    # a heuristic only for persistent pressure, never for zero progress.
+    return "persistent" if least > 8 else "observed"
+
+
+def backlog_span(state, first, last):
+    return {"state": state, "first_seq": first.seq, "first_time": first.time, "last_seq": last.seq, "last_time": last.time,
+            "span_seconds": (last.uptime_ms - first.uptime_ms) / 1000, "pending_change": last.pending - first.pending,
+            "completed": last.completed - first.completed, "failed": last.failed - first.failed,
+            "backoff_change": last.backoff - first.backoff if first.backoff is not None and last.backoff is not None else None}
+
+
+class RefreshBacklog:
+    severity = ("unknown", "clear", "draining", "observed", "persistent", "stalled")
+
+    def __init__(self):
+        self.available = False
+        self.samples = []
+        self.last = self.peak = self.start = None
+        self.latest = self.longest = None
+        self.state = self.worst = "unknown"
+        self.episodes = Counter()
+
+    def observe(self, batch, boundary=False):
+        row = batch.rows[("capacity", "supervisor")]
+        self.available |= any(key in row for key in REFRESH_GAUGES + REFRESH_COUNTERS)
+        if batch.rows[("meta",)]["reason"] != "periodic":
+            # Preserve the last periodic observation across shutdown cleanup.
+            self.samples.clear()
+            self.start = None
+            return
+        sample = self.last = RefreshSample(batch)
+        if sample.pending is not None and sample.pending < MAX_U64:
+            self.peak = max(self.peak or 0, sample.pending)
+        valid = sample.valid()
+        if boundary or not valid or (self.samples and not sample.follows(self.samples[-1])):
+            self.samples.clear()
+        if valid:
+            self.samples = self.samples[-2:] + [sample]
+        if len(self.samples) < 3:
+            self.state = "unknown"
+            self.latest = self.start = None
+            return
+
+        state = backlog_state(*self.samples)
+        self.latest = backlog_span(state, self.samples[0], sample)
+        if state in ("persistent", "stalled"):
+            if state != self.state or self.start is None:
+                self.episodes[state] += 1
+                self.start = self.samples[0]
+            # Consecutive triples overlap. Measure the union from its original
+            # first sample instead of adding the same interval twice.
+            episode = backlog_span(state, self.start, sample)
+            if self.longest is None or episode["span_seconds"] > self.longest["span_seconds"]:
+                self.longest = episode
+        else:
+            self.start = None
+        self.state = state
+        if self.severity.index(state) > self.severity.index(self.worst):
+            self.worst = state
+
+    def result(self, item):
+        deltas, span = item["counter_deltas"], item["span_seconds"]
+        completed, failed = (deltas.get("capacity/supervisor." + key) for key in REFRESH_COUNTERS)
+        last = self.last if self.available else None
+        return {"available": self.available, "state": self.state if self.available else None, "worst_state": self.worst if self.available else None,
+                "last_seq": last.seq if last else None, "last_time": last.time if last else None, "peak_pending": self.peak,
+                "entries": last.entries if last else None, "interests": last.interests if last else None, "pending": last.pending if last else None,
+                "backoff": last.backoff if last else None, "completed": completed, "failed": failed,
+                "completed_per_second": completed / span if completed is not None and span and span > 0 else None,
+                "persistent_episodes": self.episodes["persistent"] if self.worst != "unknown" else None,
+                "stalled_episodes": self.episodes["stalled"] if self.worst != "unknown" else None,
+                "latest_window": self.latest, "longest_episode": self.longest}
+
+
+def backlog_columns(summary):
+    details = ("latest_window", "longest_episode")
+    columns = {"backlog_" + key: value for key, value in summary.items() if key not in details}
+    for group in details:
+        episode = summary[group] or {}
+        for key in ("state", "first_seq", "first_time", "last_seq", "last_time", "span_seconds", "pending_change", "completed", "failed", "backoff_change"):
+            columns["backlog_" + group + "_" + key] = episode.get(key)
+    return columns
+
+
+def backlog_text(summary):
+    if not summary["available"]:
+        return ["  DNS refresh backlog: N/A"]
+
+    def fields(source, *keys):
+        return " ".join("{}={}".format(key, source[key] if source[key] is not None else "unknown") for key in keys)
+
+    lines = ["  DNS refresh backlog: " + fields(summary, "state", "last_seq", "last_time", "worst_state", "persistent_episodes", "stalled_episodes"),
+             "    " + fields(summary, "entries", "interests", "pending", "peak_pending", "backoff"),
+             "    " + fields(summary, "completed", "failed", "completed_per_second")]
+    for group in ("latest_window", "longest_episode"):
+        if summary[group]:
+            lines.append("    " + group + " " + fields(summary[group], *summary[group]))
+    return lines
 
 
 class Diagnostics:
@@ -721,6 +855,9 @@ class Report(Diagnostics):
                 state.periodic_pairs += 1
         reloads = batch.reload_serial - state.last.reload_serial if state.last else 0
         state.reloads += reloads
+        if state.backlog is None:
+            state.backlog = RefreshBacklog()
+        state.backlog.observe(batch, boundary=bool(reloads) or not adjacent)
         if len(state.boundaries) < 30 and (reloads or reason != "periodic" or (state.last and not adjacent)):
             state.boundaries.append({"previous_seq": state.last.sequence if state.last else None, "seq": batch.sequence,
                                      "time": batch.time, "reason": reason, "reload_notices": reloads})
@@ -801,6 +938,7 @@ class Report(Diagnostics):
                 item["rejected_snapshots"] = state.rejected
             if self.review:
                 item["delivery"] = delivery_review(item, state, self.cadence)
+                item["backlog"] = state.backlog.result(item)
             for label, delta in item["counter_deltas"].items():
                 aggregate[label] = None if delta is None or aggregate.get(label, 0) is None else aggregate.get(label, 0) + delta
             instances.append(item)
@@ -1201,7 +1339,8 @@ def review_rows(result):
         yield {**row, "first_seq": item["first"]["seq"], "last_seq": item["last"]["seq"], "rejected_snapshots": item["rejected_snapshots"],
                "delivery": check["verdict"], "delivery_reasons": " ".join(check["reasons"]), "cadence_seconds": check["cadence_seconds"],
                "expected_ticks": check["expected_ticks"], "intervals": check["intervals"], "periodic_intervals": check["periodic_intervals"],
-               "unscoped_reload_notices": check["unscoped_reload_notices"], "helper_limit": item["limits"]["capacity/supervisor.helper_limit"]}
+               "unscoped_reload_notices": check["unscoped_reload_notices"], "helper_limit": item["limits"]["capacity/supervisor.helper_limit"],
+               **backlog_columns(item["backlog"])}
 
 
 def display(value):
@@ -1223,6 +1362,8 @@ def print_review(result):
         print("  Delivery: {}  {}".format(check["verdict"], " ".join(check["reasons"])))
         for edge in check["boundary_examples"]:
             print("  Boundary at seq {}: {}  unscoped reload notices={}".format(edge["seq"], edge["reason"], edge["reload_notices"]))
+        for line in backlog_text(item["backlog"]):
+            print(line)
         delta = item["counter_deltas"]
         print("  DNS dispatches: " + " ".join("{}={}".format(q, display(delta["attempt/" + q + ".dispatched"])) for q in ("a", "aaaa", "srv")))
         for mode in ("short", "worker"):

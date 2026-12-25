@@ -345,6 +345,93 @@ class MetricsReportTests(unittest.TestCase):
         report = self.run_tool(BATCHES[2] + periodic_batch(4), extra=("--review",), expected=1)
         self.assertIn("sequence_gap", report["instances"][0]["delivery"]["reasons"])
 
+    @staticmethod
+    def backlog_frame(seq, pending, completed=0, failed=0, backoff=0, **meta):
+        return extend_row(periodic_batch(seq, **meta), b" scope=supervisor ", interests_refresh_current=1, refresh_entries_current=16384,
+                          refresh_pending_current=pending, refresh_backoff_current=backoff, refresh_completed_total=completed, refresh_failed_total=failed)
+
+    def backlog_summary(self, data, expected=0):
+        instance, = self.run_tool(data, expected=expected, extra=("--review", "--cadence", "900"))["instances"]
+        return instance["backlog"]
+
+    def test_review_backlog_thresholds(self):
+        for pending, completed, state in (
+                ((1, 1, 1), 18, "observed"),
+                ((1, 1, 1), 0, "stalled"),
+                ((1, 0, 1), 0, "observed"),
+                ((9, 8, 9), 2, "observed"),
+                ((9, 9, 9), 2, "persistent"),
+                ((10, 9, 9), 4, "persistent"),
+                ((10, 9, 9), 3, "draining"),
+                ((8192, 4592, 992), 7200, "draining"),
+                ((1360, 1357, 1362), 7200, "persistent"),
+                ((9, 9, 0), 0, "clear")):
+            with self.subTest(pending=pending, completed=completed):
+                data = b"".join(self.backlog_frame(i + 1, count, i * completed // 2) for i, count in enumerate(pending))
+                summary = self.backlog_summary(data)
+                self.assertEqual((summary["state"], summary["worst_state"]), (state, state))
+                self.assertEqual(summary["latest_window"]["pending_change"], pending[-1] - pending[0])
+                self.assertEqual(summary["latest_window"]["failed"], 0)
+                self.assertEqual(summary["peak_pending"], max(pending))
+
+    def test_review_backlog_episode_history(self):
+        data = b"".join(self.backlog_frame(i, 0 if i == 8 else 20, completed, failed, failed + 1)
+                        for i, (completed, failed) in enumerate(((0, 0), (10, 0), (20, 1), (30, 1), (40, 1), (40, 2), (40, 4), (40, 4)), 1))
+        summary = self.backlog_summary(data)
+        self.assertEqual((summary["state"], summary["worst_state"], summary["persistent_episodes"], summary["stalled_episodes"]), ("clear", "stalled", 1, 1))
+        self.assertEqual((summary["last_seq"], summary["completed"], summary["failed"], summary["peak_pending"]), (8, 40, 4, 20))
+        self.assertAlmostEqual(summary["completed_per_second"], 40 / 6300)
+        span = summary["longest_episode"]
+        self.assertEqual((span["state"], span["first_seq"], span["last_seq"], span["span_seconds"]), ("persistent", 1, 6, 4500))
+        self.assertEqual((span["completed"], span["failed"], span["backoff_change"]), (40, 2, 2))
+        args = ("--review", "--cadence", "900")
+        output = self.run_tool(data, extra=args, format="text").stdout
+        self.assertIn(b"state=clear", output)
+        self.assertIn(b"worst_state=stalled", output)
+        row, = csv.DictReader(io.StringIO(self.run_tool(data, extra=args, format="csv").stdout.decode()))
+        self.assertEqual((row["backlog_latest_window_state"], row["backlog_longest_episode_last_seq"]), ("clear", "6"))
+
+    def test_review_backlog_shutdown_and_failure_evidence(self):
+        data = b"".join(self.backlog_frame(seq, 1, 2, seq * 3, seq) for seq in (1, 2, 3))
+        shutdown = self.backlog_frame(4, 0, 2, 9, reason="shutdown")
+        summary = self.backlog_summary(data + shutdown)
+        self.assertEqual((summary["state"], summary["pending"], summary["backoff"], summary["last_seq"]), ("stalled", 1, 3, 3))
+        self.assertEqual((summary["entries"], summary["interests"]), (16384, 1))
+        span = summary["latest_window"]
+        self.assertEqual((span["failed"], span["completed"], span["backoff_change"]), (6, 0, 2))
+        self.assertEqual(span, summary["longest_episode"])
+
+    def test_review_backlog_discontinuities(self):
+        frame = self.backlog_frame
+        first = frame(1, 12) + frame(2, 12)
+        for reason in ("reconfigure", "disable", "startup"):
+            self.assertEqual(self.backlog_summary(first + frame(3, 12, reason=reason) + frame(4, 12))["state"], "unknown")
+        for message in (b"Configuration reloaded.", b"Local static host table reloaded.", b"Local static host table reloaded automatically."):
+            notice = b"[2020-01-01 09:00:19 UTC+08:00] [INFO] " + message + b"\n"
+            data = first + frame(3, 12) + notice + frame(4, 12) + frame(5, 12)
+            result = self.backlog_summary(data)
+            self.assertEqual((result["state"], result["stalled_episodes"]), ("unknown", 1))
+            result = self.backlog_summary(data + frame(6, 12))
+            self.assertEqual((result["state"], result["stalled_episodes"]), ("stalled", 2))
+        self.assertEqual(self.backlog_summary(first + frame(4, 12), expected=1)["state"], "unknown")
+        self.assertEqual(self.backlog_summary(first + frame(3, 12, uptime_ms=900152))["state"], "unknown")
+        self.assertEqual(self.backlog_summary(frame(1, 10, 2) + frame(2, 10, 1) + frame(3, 10, 2), expected=1)["state"], "unknown")
+        self.assertEqual(self.backlog_summary(first + frame(3, 12, REPORT.MAX_U64))["state"], "unknown")
+
+    def test_review_backlog_unavailable_and_partial(self):
+        data = b"".join(periodic_batch(i) for i in range(1, 4))
+        legacy = self.backlog_summary(data)
+        self.assertFalse(legacy["available"])
+        for key in ("state", "peak_pending", "completed", "completed_per_second", "stalled_episodes", "longest_episode"):
+            self.assertIsNone(legacy[key])
+        self.assertIn(b"DNS refresh backlog: N/A", self.run_tool(data, extra=("--review",), format="text").stdout)
+        data = self.backlog_frame(1, 3) + periodic_batch(2) + self.backlog_frame(3, 3)
+        summary = self.backlog_summary(data)
+        self.assertTrue(summary["available"])
+        self.assertEqual(summary["state"], "unknown")
+        self.assertIsNone(summary["completed"])
+        self.assertIsNone(summary["completed_per_second"])
+
     def test_connect_latency_buckets(self):
         def frame(batch, samples, buckets):
             batch = extend_row(batch, b" family=route ", b" request_mode=short ", connect_ipv4_ok=samples, connect_ipv4_samples=samples, connect_ipv4_sum_us=samples * 1000,

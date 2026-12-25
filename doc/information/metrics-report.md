@@ -58,6 +58,24 @@ With a known cadence, a window shorter than one period has zero expected ticks. 
 
 A successful configuration or hosts reload can occur between samples without changing the Metrics timer. Review records these unscoped notices in input order. A notice alone cannot establish which instance or route changed. Keep delivery and policy windows separate. Inspect the effective configuration when comparing behavior before and after a reload. Verdicts are independent of exit status. For example, a valid short capture returns 0 even with `INCOMPLETE`, and a sequence gap still returns 1.
 
+### DNS refresh backlog
+Each review shows the last periodic observation, peak periodic pending count, tracked keys, outstanding refresh interests and keys in backoff. Completed and failed counts cover the selected snapshot window. Completions per second use the actual positive elapsed time. [Refresh completions](metrics.md#dns-refresh) include transient results. Versions with SRV failover count periodic and on-demand refresh work together. Older builds without these fields show `N/A`.
+
+For each three consecutive complete periodic snapshots, let `D` be the first pending count minus the last, and `C` the increase in completions. Apply the first matching rule.
+
+| State | Observation |
+| --- | --- |
+| `unknown` | Fewer than three usable samples or unreliable measurements |
+| `clear` | Latest pending count is zero |
+| `stalled` | All three counts are positive, no refresh completed and pending stayed level or grew |
+| `draining` | Pending fell by more than one quarter of completions (`4 × D > C`) |
+| `persistent` | All three counts exceed eight and `4 × D ≤ C` |
+| `observed` | Other small or intermittent queues |
+
+A sequence gap, invalid counter, non-increasing uptime, reload or nonperiodic snapshot breaks the series. Shutdown cleanup leaves the last periodic observation intact. A small queue may repeatedly coincide with an expiry wave. The threshold of eight reflects the current burst allowance and applies only to `persistent`. A single pending key can still show no progress. Check failures and backoff changes alongside a stall. Zero completions and failures cannot tell whether a query was dispatched.
+
+The report merges overlapping triples of the same pressure state into one episode. It keeps the worst observed state, counts of persistent and stalled episodes and the longest episode even after recovery. Each span uses its original first and latest observations. Pending and backoff changes are signed end-minus-start differences. Sample times bound the evidence. They cannot prove uninterrupted pressure, identify the bottleneck or establish cache freshness between samples.
+
 ## Interval reports
 Use `--intervals` to see when DNS attempts, refresh work, route waits and connection outcomes occurred. For a listener emitting every 900 seconds, two consecutive periodic snapshots normally cover 15 minutes. The first and last windows can be shorter.
 
