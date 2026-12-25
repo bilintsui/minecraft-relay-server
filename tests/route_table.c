@@ -186,6 +186,7 @@ static bool route_test_routes(void) {
 	CHECK(destination.numeric_address.family == 0 && destination.numeric_address.err == NET_OK, "name destination retained numeric-parser error state");
 	CHECK(route_table_destination_get(table, 3, &destination) && !destination.numeric && strcmp(destination.query_name, "_minecraft._tcp.example.com") == 0 && destination.port == 0 && destination.srv,
 		"SRV owner was not prepared exactly");
+	CHECK(destination.needs_srv_order, "failover demand from a later alias was lost");
 	CHECK(route_table_find(table, "srv-a.example", &route) && route.destination_index == 3 && !route.srv_failover
 		&& route_table_find(table, "srv-b.example", &route) && route.destination_index == 3 && route.srv_failover, "SRV aliases did not retain independent failover settings");
 	CHECK(route_table_destination_get(table, 4, &destination) && !destination.numeric && strcmp(destination.query_name, "example.com") == 0 && destination.port == 25567,

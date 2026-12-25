@@ -34,6 +34,7 @@
 /* section: types */
 typedef struct {
 	size_t hash_next;
+	bool needs_srv_order;
 	bool numeric;
 	net_addr numeric_address;
 	in_port_t port;
@@ -353,6 +354,10 @@ route_table_build_status route_table_build(const conf *source, route_table **res
 		}
 		size_t destination_index;
 		route_table_destination_add(table, buckets, destination_capacity, &candidate, &destination_index);
+		bool failover = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(proxy, "srv_failover"));
+		if (failover) {
+			table->destinations[destination_index].needs_srv_order = true;
+		}
 		cJSON_ArrayForEach(vhost, vhosts) {
 			if (!cJSON_IsString(vhost)) {
 				continue;
@@ -376,7 +381,7 @@ route_table_build_status route_table_build(const conf *source, route_table **res
 			route->happy_eyeballs = !cJSON_IsFalse(racing);
 			route->pheader_version = version;
 			route->rewrite = route_bool_read(cJSON_GetObjectItemCaseSensitive(proxy, "rewrite"));
-			route->srv_failover = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(proxy, "srv_failover"));
+			route->srv_failover = failover;
 			table->route_count++;
 		}
 	}
@@ -403,6 +408,7 @@ bool route_table_destination_get(const route_table *table, size_t destination_in
 		return false;
 	}
 	const route_destination *destination = &table->destinations[destination_index];
+	result->needs_srv_order = destination->needs_srv_order;
 	result->numeric = destination->numeric;
 	result->numeric_address = destination->numeric_address;
 	result->port = destination->port;

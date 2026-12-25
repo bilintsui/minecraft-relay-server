@@ -31,6 +31,7 @@ typedef struct {
 	size_t address_count;
 	resolver_cache_entry *ipv4_entry;
 	resolver_cache_entry *ipv6_entry;
+	bool needs_srv_order;
 	net_addr numeric_address;
 	in_port_t port;
 	resolver_cache_entry *srv_entry;

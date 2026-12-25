@@ -114,6 +114,7 @@ typedef struct {
 struct route_resolution_destination {
 	bool expanded;
 	bool first_terminal;
+	bool needs_srv_order;
 	route_resolution_dependency owner_dependencies[2];
 	size_t owner_dependency_count;
 	size_t pending_entry_count;
@@ -905,6 +906,7 @@ route_resolution_build_status route_resolution_build(const route_bindings *bindi
 			route_resolution_destroy(resolution);
 			return ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT;
 		}
+		destination->needs_srv_order = binding.needs_srv_order;
 		destination->owner_dependency_count = 1;
 		destination->pending_entry_count = 1;
 		destination->srv = true;

@@ -26,6 +26,7 @@ typedef struct {
 	resolver_cache_entry *ipv4_entry;
 	resolver_cache_entry *ipv6_entry;
 	hosts_address_result hosts;
+	bool needs_srv_order;
 	net_addr numeric_address;
 	in_port_t port;
 	resolver_cache_entry *srv_entry;
@@ -80,6 +81,7 @@ static route_bindings_entry_status route_bindings_cache_entry_acquire(route_bind
 
 static route_bindings_build_status route_bindings_destination_prepare(route_bindings *bindings, route_binding *binding, const route_destination_view *destination,
 	const hosts_table *hosts, resolver_cache *cache) {
+	binding->needs_srv_order = destination->needs_srv_order;
 	binding->port = destination->port;
 	if (destination->numeric) {
 		binding->numeric_address = destination->numeric_address;
@@ -185,6 +187,7 @@ bool route_bindings_destination_get(const route_bindings *bindings, size_t desti
 	result->address_count = binding->hosts.address_count;
 	result->ipv4_entry = binding->ipv4_entry;
 	result->ipv6_entry = binding->ipv6_entry;
+	result->needs_srv_order = binding->needs_srv_order;
 	result->numeric_address = binding->numeric_address;
 	result->port = binding->port;
 	result->srv_entry = binding->srv_entry;

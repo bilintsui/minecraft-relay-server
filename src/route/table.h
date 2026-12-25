@@ -29,6 +29,7 @@ typedef struct {
 	bool tracks_activity; /* Effective mode in the published generation, including for workers attached before a reload. */
 } route_activity;
 typedef struct {
+	bool needs_srv_order;
 	bool numeric;
 	net_addr numeric_address;
 	in_port_t port;
