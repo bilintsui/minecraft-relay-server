@@ -1,5 +1,5 @@
 /*
- * resolver/refresh.c: Expiry heap and admission budget for proactive lookups
+ * resolver/refresh.c: Expiry heaps and admission budget for proactive lookups
  *
  * SPDX-License-Identifier: GPL-3.0-only
  * Copyright (C) 2020-2026 Bilin Tsui
@@ -32,6 +32,11 @@
 #define REFRESH_MAX_MS		300000U
 
 /* section: types */
+typedef enum {
+	REFRESH_PERIODIC,
+	REFRESH_SUPPLEMENTAL,
+	REFRESH_CLASS_COUNT
+} refresh_class;
 typedef struct refresh_key {
 	resolver_cache_entry *entry;
 	struct timespec due;
@@ -40,6 +45,7 @@ typedef struct refresh_key {
 	struct refresh_key *next;
 	struct refresh_request *requests;
 	uint32_t backoff_ms;
+	refresh_class heap;
 	bool eligible;
 	bool interest;
 	bool periodic;
@@ -64,7 +70,7 @@ struct resolver_refresh {
 	refresh_request *requests[RESOLVER_CACHE_ENTRY_LIMIT];
 	size_t allocated;
 	refresh_key *free_list;
-	size_t heap_size;
+	size_t heap_size[REFRESH_CLASS_COUNT];
 	resolver_refresh_metrics metrics;
 	struct timespec refill;
 	unsigned tokens;
@@ -123,26 +129,38 @@ static refresh_key *refresh_get(resolver_refresh *state, resolver_cache_entry *e
 	return key;
 }
 
+/* Logical indices grow from opposite ends. Each retained cache key occupies at most one slot across both heaps. */
+static refresh_key **refresh_heap_slot(resolver_refresh *state, refresh_class heap, size_t index) {
+	return &state->heap[heap == REFRESH_PERIODIC ? index : RESOLVER_CACHE_ENTRY_LIMIT - 1 - index];
+}
+
 static void refresh_heap_move(resolver_refresh *state, size_t index, refresh_key *key) {
-	state->heap[index] = key;
+	*refresh_heap_slot(state, key->heap, index) = key;
 	key->heap_index = index;
 }
 
 static void refresh_heap_place(resolver_refresh *state, size_t index, refresh_key *key) {
-	while (index > 0 && refresh_before(key, state->heap[(index - 1) / 2])) {
+	refresh_class heap = key->heap;
+	size_t size = state->heap_size[heap];
+	while (index > 0) {
 		size_t parent = (index - 1) / 2;
-		refresh_heap_move(state, index, state->heap[parent]);
-		index = parent;
-	}
-	while (2 * index + 1 < state->heap_size) {
-		size_t child = 2 * index + 1;
-		if (child + 1 < state->heap_size && refresh_before(state->heap[child + 1], state->heap[child])) {
-			child++;
-		}
-		if (!refresh_before(state->heap[child], key)) {
+		refresh_key *above = *refresh_heap_slot(state, heap, parent);
+		if (!refresh_before(key, above)) {
 			break;
 		}
-		refresh_heap_move(state, index, state->heap[child]);
+		refresh_heap_move(state, index, above);
+		index = parent;
+	}
+	while (2 * index + 1 < size) {
+		size_t child = 2 * index + 1;
+		refresh_key *below = *refresh_heap_slot(state, heap, child);
+		if (child + 1 < size && refresh_before(*refresh_heap_slot(state, heap, child + 1), below)) {
+			below = *refresh_heap_slot(state, heap, ++child);
+		}
+		if (!refresh_before(below, key)) {
+			break;
+		}
+		refresh_heap_move(state, index, below);
 		index = child;
 	}
 	refresh_heap_move(state, index, key);
@@ -154,15 +172,27 @@ static void refresh_heap_remove(resolver_refresh *state, refresh_key *key) {
 	}
 	size_t index = key->heap_index;
 	key->heap_index = SIZE_MAX;
-	if (index < --state->heap_size) {
-		refresh_heap_place(state, index, state->heap[state->heap_size]);
+	size_t last = --state->heap_size[key->heap];
+	refresh_key **slot = refresh_heap_slot(state, key->heap, last);
+	if (index < last) {
+		refresh_heap_place(state, index, *slot);
 	}
+	*slot = NULL;
 }
 
 static void refresh_heap_set(resolver_refresh *state, refresh_key *key, const struct timespec *due) {
+	refresh_class heap = key->requests == NULL ? REFRESH_PERIODIC : REFRESH_SUPPLEMENTAL;
+	if (key->heap != heap) {
+		refresh_heap_remove(state, key);
+		key->heap = heap;
+	}
 	key->due = *due;
-	size_t index = key->heap_index == SIZE_MAX ? state->heap_size++ : key->heap_index;
+	size_t index = key->heap_index == SIZE_MAX ? state->heap_size[heap]++ : key->heap_index;
 	refresh_heap_place(state, index, key);
+}
+
+static refresh_key *refresh_heap_top(resolver_refresh *state, refresh_class heap) {
+	return state->heap_size[heap] == 0 ? NULL : *refresh_heap_slot(state, heap, 0);
 }
 
 static void refresh_key_release(resolver_refresh *state, refresh_key *key) {
@@ -288,6 +318,8 @@ bool resolver_refresh_commit(resolver_refresh *state, resolver_supervisor *super
 		if (key->periodic) {
 			if (reload && key->suspended) {
 				refresh_next(state, key, now);
+			} else if (key->requests == NULL && key->heap == REFRESH_SUPPLEMENTAL && key->heap_index != SIZE_MAX) {
+				refresh_heap_set(state, key, &key->due);
 			}
 			continue;
 		}
@@ -421,16 +453,27 @@ bool resolver_refresh_process(resolver_refresh *state, resolver_supervisor *supe
 		errno = EOVERFLOW;
 		return false;
 	}
-	for (size_t calls = 0; state->heap_size != 0; calls++) {
-		refresh_key *key = state->heap[0];
+	for (size_t calls = 0; ; calls++) {
+		refresh_key *key = refresh_heap_top(state, REFRESH_PERIODIC);
+		refresh_key *supplement = refresh_heap_top(state, REFRESH_SUPPLEMENTAL);
+		if (supplement != NULL && (key == NULL || refresh_before(supplement, key))) {
+			key = supplement;
+		}
+		if (key == NULL) {
+			break;
+		}
 		if (calls == REFRESH_BATCH_LIMIT || timeutil_compare(&key->due, now) > 0) {
 			refresh_deadline_reduce(deadline, &key->due);
 			break;
 		}
-		if (!key->periodic) {
+		if (key->heap == REFRESH_SUPPLEMENTAL) {
 			refresh_requests_prune(state, key, now, false);
 			if (key->requests == NULL) {
-				refresh_key_release(state, key);
+				if (key->periodic) {
+					refresh_heap_set(state, key, &key->due);
+				} else {
+					refresh_key_release(state, key);
+				}
 				continue;
 			}
 		}
@@ -564,6 +607,8 @@ bool resolver_refresh_supplement(resolver_refresh *state, const resolver_cache_e
 		if (!key->interest && key->heap_index == SIZE_MAX) {
 			key->suspended = false;
 			refresh_heap_set(state, key, now);
+		} else if (key->heap_index != SIZE_MAX && key->heap == REFRESH_PERIODIC) {
+			refresh_heap_set(state, key, &key->due);
 		}
 	}
 	return true;
