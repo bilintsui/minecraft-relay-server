@@ -1104,8 +1104,9 @@ def valid_session_level(level, status, fields):
 
 
 class SessionReport(Diagnostics):
-    def __init__(self, max_sessions):
+    def __init__(self, max_sessions, by_backend=False):
         super().__init__()
+        self.by_backend = by_backend
         self.max_sessions = max_sessions
         self.sessions = {}
         self.counts = Counter(input_bytes=0, physical_lines=0, ignored_lines=0, session_lines=0, session_bytes=0, unkeyed_lines=0, ambiguous_lines=0, duplicate_lines=0,
@@ -1204,7 +1205,9 @@ class SessionReport(Diagnostics):
         if not rows:
             self.issue("no_sessions", {})
         end_statuses, disconnect_reasons = Counter(), Counter()
-        groups = {"type": {}, "vhost": {}}
+        groups = {"type": {}}
+        if not self.by_backend:
+            groups["vhost"] = {}
         destinations = {}
         durations = []
         for row in rows:
@@ -1223,14 +1226,46 @@ class SessionReport(Diagnostics):
             if row["duration_seconds"] is not None:
                 durations.append(row["duration_seconds"])
         self.counts["sessions"] = len(rows)
+        if self.by_backend:
+            details = {"by_backend": list(backend_groups(rows))}
+        else:
+            details = {"by_vhost": [{"vhost": key, **counts} for key, counts in groups["vhost"].items()], "sessions": rows}
         return {"report_schema": 1, "mode": "sessions", "ok": not self.errors, "counts": dict(self.counts),
                 "errors": dict(self.errors), "warnings": dict(self.warnings), "issue_examples": self.examples,
                 "end_statuses": dict(end_statuses), "disconnect_reasons": dict(disconnect_reasons),
                 "duration_seconds": {"samples": len(durations), "min": min(durations, default=None),
                                      "mean": sum(durations) / len(durations) if durations else None, "max": max(durations, default=None)},
                 "by_destination_family": [{"dst_candidates": candidates, "dst_family": family, **counts} for (candidates, family), counts in sorted(destinations.items())],
-                "by_type": [{"type": key, **counts} for key, counts in groups["type"].items()],
-                "by_vhost": [{"vhost": key, **counts} for key, counts in groups["vhost"].items()], "sessions": rows}
+                "by_type": [{"type": key, **counts} for key, counts in groups["type"].items()], **details}
+
+
+def backend_groups(sessions):
+    groups = {}
+    for row in sessions:
+        endpoint = (row["dst"], row["dst_port"]) if row["dst"] and row["dst"] != "[REDACTED]" else (None, None)
+        counts = groups.setdefault(endpoint, Counter())
+        counts[row["coverage"]] += 1
+        end = row["end_status"] or ""
+        counts["rejected"] += end.startswith("reject_")
+        # A post-connect rejection can survive log-level filtering of INFO accept.
+        connected = row["coverage"] != "end_only" or end in ("disconnect", "reject_seedoverflow", "reject_rewritefailed")
+        if connected:
+            counts[row["dst_family"] or "family_unknown"] += 1
+        if row["attempts"] is not None:
+            counts["attempts_reported"] += 1
+            counts["multi_attempt"] += row["attempts"] >= 2
+        if row["srv_targets"] is not None:
+            counts["srv_targets_reported"] += 1
+            counts["srv_failover_ok"] += connected and row["srv_targets"] >= 2
+
+    for (dst, port), counts in groups.items():
+        accepted = counts["paired"] + counts["accept_only"]
+        families = counts["ipv4"] + counts["ipv6"]
+        yield {"dst": dst, "dst_port": port, "sessions": accepted + counts["end_only"], "accepted": accepted,
+               "paired": counts["paired"], "accept_only": counts["accept_only"], "end_only": counts["end_only"], "rejected": counts["rejected"],
+               "connected": families + counts["family_unknown"], "ipv4": counts["ipv4"] if families else None, "ipv6": counts["ipv6"] if families else None,
+               "family_unknown": counts["family_unknown"], "attempts_reported": counts["attempts_reported"], "multi_attempt": counts.get("multi_attempt"),
+               "srv_targets_reported": counts["srv_targets_reported"], "srv_failover_ok": counts.get("srv_failover_ok")}
 
 
 def expand_inputs(paths, log_name):
@@ -1477,9 +1512,24 @@ def interval_report(paths, args):
 
 
 def session_csv_rows(result):
-    for row in result["sessions"]:
-        escaped = {key: "'" + row[key] for key in ("vhost", "dst", "dst_ip") if row[key] is not None and row[key].lstrip().startswith(("=", "+", "-", "@"))}
+    rows = result["by_backend"] if "by_backend" in result else result["sessions"]
+    for row in rows:
+        escaped = {key: "'" + row[key] for key in ("vhost", "dst", "dst_ip") if row.get(key) is not None and row[key].lstrip().startswith(("=", "+", "-", "@"))}
         yield {**row, **escaped}
+
+
+def print_backend_groups(groups):
+    print("Long sessions by backend")
+    for row in groups:
+        label = row["dst"] or "Unknown"
+        if row["dst_port"] is not None:
+            if ":" in label and not label.startswith("["):
+                label = "[" + label + "]"
+            label += ":" + str(row["dst_port"])
+        fields = {key: value if value is not None else "N/A" for key, value in row.items()}
+        print("  {}  sessions={sessions}, accepted={accepted}, paired={paired}, accept-only={accept_only}, end-only={end_only}, rejected={rejected}".format(label, **fields))
+        print("    TCP connected={connected} (IPv4={ipv4}, IPv6={ipv6}, unknown={family_unknown}), "
+              "multi-attempt={multi_attempt} (n={attempts_reported}), SRV failover OK={srv_failover_ok} (n={srv_targets_reported})".format(**fields))
 
 
 def print_session_summary(result):
@@ -1498,8 +1548,10 @@ def print_session_summary(result):
         print("Backend candidates and selected family")
         for row in result["by_destination_family"]:
             print("  {dst_candidates} -> {dst_family}: {accept} accepted, {reject_dstnoconnect} connect failures".format(**row))
+    if "by_backend" in result:
+        print_backend_groups(result["by_backend"])
     for key, title in (("type", "Request type"), ("vhost", "Virtual host")):
-        if result["by_" + key]:
+        if result.get("by_" + key):
             print(title)
             for row in result["by_" + key]:
                 label = repr(row[key]) if row[key] is not None else "unknown"
@@ -1649,10 +1701,13 @@ def main(argv=None):
     parser.add_argument("--cadence", type=int, help="expected Metrics interval in seconds for --review (300 through 86400)")
     mode.add_argument("--compare", action="store_true", help="compare two single-instance review JSON files in before/after order")
     mode.add_argument("--review", action="store_true", help="check seven-day delivery and summarize each selected Metrics window")
+    parser.add_argument("--by-backend", action="store_true", help="group --sessions by logged destination and port")
     mode.add_argument("--sessions", action="store_true", help="report LOGIN and TRANSFER worker sessions instead of aggregate Metrics")
     mode.add_argument("--intervals", action="store_true", help="compare consecutive complete Metrics snapshots within each instance")
     parser.add_argument("--max-sessions", type=int, help="bound retained session IDs with --sessions (default: 100000)")
     args = parser.parse_args(argv)
+    if args.by_backend and not args.sessions:
+        parser.error("--by-backend requires --sessions")
     if args.compare and (len(args.logs) != 2 or any(option is not None for option in (args.instance, args.since, args.until, args.log_name, args.max_instances, args.max_sessions))):
         parser.error("--compare takes two review files and no log options")
     if args.max_sessions is not None and not args.sessions:
@@ -1686,7 +1741,10 @@ def main(argv=None):
         paths = expand_inputs(args.logs, args.log_name)
         if args.intervals:
             return interval_report(paths, args)
-        report = SessionReport(args.max_sessions) if args.sessions else Report(args.max_instances, selection=args.selection, review=args.review, cadence=args.cadence)
+        if args.sessions:
+            report = SessionReport(args.max_sessions, args.by_backend)
+        else:
+            report = Report(args.max_instances, selection=args.selection, review=args.review, cadence=args.cadence)
         read_inputs(paths, report)
         result = report.result()
     except BrokenPipeError:

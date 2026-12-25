@@ -136,6 +136,26 @@ Session JSON and CSV include `attempts`, `connect_ms` and `srv_targets` when log
 
 Session mode exits with 0 for a report with at least one recognized session and no data errors. It returns 1 for data errors or when there are no recognizable session IDs, and 2 for input or usage errors. `--max-sessions` bounds the number of retained IDs at 100,000 by default. Raise the limit for an intentionally larger analysis.
 
+### Group long sessions by backend
+Add `--by-backend` to group the complete session input by the logged destination and port. Supply all rotations together so a restart or reload between records does not cut a pair. STATUS requests have no worker session.
+
+```sh
+python3 tools/metrics-report.py --sessions --by-backend /var/log/mcrelay
+python3 tools/metrics-report.py --sessions --by-backend --format csv access.log.1.gz access.log > backends.csv
+```
+
+JSON replaces the individual sessions and virtual-host groups with a `by_backend` array. CSV writes one row per group. Both keep `dst` and `dst_port` separate. Text combines them when the port is available, for example `[2001:db8::1]:25565`. A known name without a port stays separate from the same name with a port. Missing destinations, historical combined endpoints and the fixed `[REDACTED]` mask share an unknown group. [Numbered aliases](logging.md#keep-selected-fields) such as `[BACKEND-1]` and `[IP-1]` remain distinct. Process each independent redaction run separately because another run can reuse the same numbers.
+
+| Fields | Interpretation |
+| --- | --- |
+| `sessions`, `accepted`, `paired`, `accept_only`, `end_only` | Each valid session contributes once. `accepted` counts sessions with a visible `accept` record. |
+| `rejected`, `connected` | An observed rejection counts once. An accept, disconnect, `reject_seedoverflow` or `reject_rewritefailed` confirms a successful upstream TCP connection. A post-connect rejection can count in both columns even when the log level hides the accept. |
+| `ipv4`, `ipv6`, `family_unknown` | Selected address family for connected sessions. Missing family information contributes to `family_unknown`. |
+| `multi_attempt`, `attempts_reported` | Sessions reporting at least two attempts, alongside the number reporting any attempt count. The first attempt can still win. Only aggregate Metrics report `dial_fallback_ok`. |
+| `srv_failover_ok`, `srv_targets_reported` | Confirmed TCP connections after trying at least two SRV targets, alongside the number reporting a target count, including failures. |
+
+For successful connections the group identifies the winner. When all attempts fail, the log names only the first endpoint. It cannot identify the full sequence or each target's delay. With no observations of a family or an optional attempt field, the corresponding counts are unavailable (`N/A` in text, JSON `null`, empty CSV cells). An explicit zero means the field was observed.
+
 ## Validation and exit status
 The consumer recognizes metrics/helper records only after an exact logger prefix at the start of a physical LF-delimited line. Text embedded in an ordinary access record is ignored. It validates schema 1's required key order, unique keys, dimensions, unsigned values, row order, all 48 rows, and the documented gauge/route/histogram relationships. Unique optional trailing keys are accepted; unknown schema versions are reported without being interpreted as schema 1. Helper events use their separate closed grammar.
 

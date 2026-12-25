@@ -59,6 +59,20 @@ def worker_record(status, fields="", suffix="", session=SESSION, pid=18432, time
     return "[{}] [{}] {}{}, worker_pid: {}{}, status: {}{}\n".format(time, level, source, fields, pid, identity, status, suffix).encode("ascii")
 
 
+def backend_record(session, dst="play.example", port=25565, family="ipv4", attempts=None, targets=None, status="accept", kind="game"):
+    setup = ", type: " + kind
+    if status != "reject_rewritefailed":
+        setup += ", vhost: front.example"
+    setup += ", dst: " + dst
+    if port is not None:
+        setup += f", dst_port: {port}, dst_family: {family}, dst_candidates: dual"
+    if attempts is not None:
+        setup += f", attempts: {attempts}, connect_ms: 260"
+    if targets is not None:
+        setup += f", srv_targets: {targets}"
+    return worker_record(status, setup, LOGIN_NAME, session=session, source="src: 192.0.2.10, src_port: 51024, src_family: ipv4", level="INFO" if status == "accept" else "WARN")
+
+
 def extend_row(batch, *selectors, **fields):
     lines = batch.splitlines(keepends=True)
     index, = (i for i, line in enumerate(lines) if all(part in line for part in selectors))
@@ -1173,6 +1187,71 @@ class MetricsReportTests(unittest.TestCase):
         self.assertEqual(report["by_destination_family"], [])
         self.assertIsNone(legacy["dst_family"])
         self.assertIsNone(legacy["dst_ip"])
+
+    def test_session_backend_counts_sessions_once_across_reload_and_rotation(self):
+        options = ("--sessions", "--by-backend")
+        first = backend_record(SESSION, attempts=2, family="ipv6")
+        old = self.root / "access.log.1.gz"
+        active = self.root / "access.log"
+        old.write_bytes(gzip.compress(first + b"[2026-12-07 15:00:01 UTC+08:00] [INFO] Configuration reloaded.\n"))
+        active.write_bytes(first + worker_record("disconnect", ", type: game", ", reason: closed")
+                           + backend_record(NEXT_SESSION, attempts=2, targets=2, kind="transfer")
+                           + backend_record(SESSION + "1", attempts=3, targets=2, status="reject_dstnoconnect")
+                           + worker_record("worker_exit", suffix=", exit_code: 0", session=SESSION + "1")
+                           + backend_record(SESSION + "2", port=25566, attempts=1, targets=1))
+        report = self.run_tool(paths=[active, old], extra=options)
+        self.assertEqual(report["counts"]["duplicate_lines"], 1)
+        self.assertNotIn("sessions", report)
+        self.assertNotIn("by_vhost", report)
+        group, single = report["by_backend"]
+        self.assertEqual(group, {"dst": "play.example", "dst_port": 25565, "sessions": 3, "accepted": 2, "paired": 1, "accept_only": 1, "end_only": 1,
+                                 "rejected": 1, "connected": 2, "ipv4": 1, "ipv6": 1, "family_unknown": 0, "attempts_reported": 3,
+                                 "multi_attempt": 3, "srv_targets_reported": 2, "srv_failover_ok": 1})
+        self.assertEqual((single["dst_port"], single["multi_attempt"], single["srv_failover_ok"]), (25566, 0, 0))
+        self.assertEqual(sum(row["sessions"] for row in report["by_backend"]), report["counts"]["sessions"])
+
+    def test_session_backend_preserves_aliases_ports_and_missing_evidence(self):
+        options = ("--sessions", "--by-backend")
+        data = (backend_record(SESSION, "[BACKEND-1]") + backend_record(NEXT_SESSION, "[BACKEND-2]")
+                + backend_record(SESSION + "1", "[IP-1]") + backend_record(SESSION + "2", "[REDACTED]")
+                + worker_record("accept", GAME_ROUTE, LOGIN_NAME, session=SESSION + "3")
+                + worker_record("worker_exit", suffix=", signal: SIGKILL", session=SESSION + "4", level="WARN")
+                + backend_record(SESSION + "5", port=None, status="reject_dstnoresolve"))
+        groups = self.run_tool(data, extra=options)["by_backend"]
+        self.assertEqual([row["dst"] for row in groups], ["[BACKEND-1]", "[BACKEND-2]", "[IP-1]", None, "play.example"])
+        unknown = groups[3]
+        self.assertEqual((unknown["dst_port"], unknown["sessions"], unknown["rejected"], unknown["family_unknown"]), (None, 3, 0, 1))
+        self.assertEqual((unknown["attempts_reported"], unknown["multi_attempt"], unknown["srv_targets_reported"], unknown["srv_failover_ok"]), (0, None, 0, None))
+        self.assertEqual((groups[4]["dst_port"], groups[4]["ipv4"], groups[4]["ipv6"], groups[4]["rejected"]), (None, None, None, 1))
+
+    def test_session_backend_distinguishes_tcp_success_and_accepted_records(self):
+        data = (backend_record(SESSION, attempts=2, targets=2, status="reject_rewritefailed")
+                + backend_record(NEXT_SESSION, attempts=2, targets=2, status="reject_seedoverflow")
+                + backend_record(SESSION + "1", attempts=2, targets=2, status="reject_dstnoconnect")
+                + backend_record(SESSION + "2", attempts=1)
+                + backend_record(SESSION + "2", attempts=1, status="reject_seedoverflow"))
+        group, = self.run_tool(data, extra=("--sessions", "--by-backend"))["by_backend"]
+        self.assertEqual((group["connected"], group["accepted"], group["rejected"], group["paired"]), (3, 1, 4, 1))
+        self.assertEqual((group["ipv4"], group["ipv6"], group["multi_attempt"], group["srv_targets_reported"], group["srv_failover_ok"]), (3, 0, 3, 3, 2))
+
+    def test_session_backend_display_and_validation(self):
+        options = ("--sessions", "--by-backend")
+        data = (backend_record(SESSION, "2001:db8::20", family="ipv6", attempts=2)
+                + backend_record(NEXT_SESSION, "=example") + backend_record(SESSION + "1", "2001:db8::30", port=None, status="reject_dstnoresolve"))
+        text = self.run_tool(data, extra=options, format="text").stdout
+        self.assertIn(b"[2001:db8::20]:25565", text)
+        self.assertIn(b"multi-attempt=1 (n=1), SRV failover OK=N/A (n=0)", text)
+        self.assertIn(b"2001:db8::30  sessions=1", text)
+        self.assertNotIn(b"front.example", text)
+        csv_data = self.run_tool(data, extra=options, format="csv").stdout
+        rows = list(csv.DictReader(io.StringIO(csv_data.decode())))
+        self.assertEqual([(row["dst"], row["dst_port"]) for row in rows], [("2001:db8::20", "25565"), ("'=example", "25565"), ("2001:db8::30", "")])
+        self.assertEqual((rows[0]["multi_attempt"], rows[0]["srv_failover_ok"], rows[1]["multi_attempt"]), ("1", "", ""))
+        self.run_tool(data, extra=("--by-backend",), expected=2)
+        self.run_tool(data, extra=(*options, "--max-sessions", "1"), expected=2)
+        report = self.run_tool(data + backend_record(SESSION, "other.example"), extra=options, expected=1)
+        self.assertEqual(report["errors"], {"conflicting_session_records": 1})
+        self.assertEqual(sum(row["sessions"] for row in report["by_backend"]), 2)
 
     def test_session_candidate_families_survive_redaction_and_distinguish_identical_dials(self):
         source = "src: 192.0.2.10, src_port: 51024, src_family: ipv4"
