@@ -37,6 +37,27 @@ Keep rotations containing startup records. The reader validates all inputs and b
 
 Use `--intervals` with the same selectors to include only complete pairs fully inside the window. Trustworthy cumulative counters retain their first-to-last difference across a sequence gap. The gap remains a validation error and breaks interval pairing. Disconnected selections or decreasing uptime invalidate the combined duration and deltas. A wall-clock second may contain multiple snapshots. Rates use elapsed monotonic uptime. The reader never prorates a partial interval. `--sessions` rejects these selectors so it can pair events across the entire input.
 
+## Review delivery
+```sh
+python3 tools/metrics-report.py --review --cadence 900 /var/log/mcrelay
+python3 tools/metrics-report.py --review --instance 520-13-472639800 --cadence 900 --format json access.log > review.json
+```
+
+Use the configured Metrics interval in seconds (300–86400) as `--cadence`. The tool never infers the intended period from observed spacing. This mode accepts the same window selectors as the summary. It returns one verdict per instance with the observed endpoints, delivery deltas, periodic spacing and interval coverage. JSON identifies `mode=review` and `review_schema=1`. CSV adds the delivery fields to each instance row.
+
+| Verdict | Meaning |
+| --- | --- |
+| `FAIL` | A known violation such as cadence over one hour, format drops, scheduler failures or more than 1% missed ticks. |
+| `INCOMPLETE` | Fewer than seven elapsed days or 168 complete snapshots, missing cadence or unavailable required deltas. |
+| `REVIEW` | Check gaps, rejected snapshots, timing, recovered logger errors or Metrics transitions. |
+| `PASS` | The saved window meets these delivery checks. Evaluate traffic, resource costs and log volume separately. |
+
+The first applicable verdict wins. All reasons remain visible. The reader counts complete cadence periods in the monotonic span and checks the 1% limit before rounding. A regular seven-day run at 900 s normally has 673 snapshots including the baseline. Startup, reconfiguration, disable and shutdown snapshots do not count as periodic ticks.
+
+With a known cadence, a window shorter than one period has zero expected ticks. Any recorded increase in missed ticks then gives `FAIL`. The reader allows one tick of rounding uncertainty when comparing periodic intervals plus misses with expected ticks. A larger discrepancy adds `check_cadence`, even in a short window. Without `--cadence`, both checks remain unavailable.
+
+A successful configuration or hosts reload can occur between samples without changing the Metrics timer. Review records these unscoped notices in input order. A notice alone cannot establish which instance or route changed. Keep delivery and policy windows separate. Inspect the effective configuration when comparing behavior before and after a reload. Verdicts are independent of exit status. For example, a valid short capture returns 0 even with `INCOMPLETE`, and a sequence gap still returns 1.
+
 ## Interval reports
 Use `--intervals` to see when DNS attempts, refresh work, route waits and connection outcomes occurred. For a listener emitting every 900 seconds, two consecutive periodic snapshots normally cover 15 minutes. The first and last windows can be shorter.
 

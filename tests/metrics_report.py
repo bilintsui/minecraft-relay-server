@@ -242,6 +242,109 @@ class MetricsReportTests(unittest.TestCase):
         self.assertIn("missing_window_time", result["warnings"])
         self.assertFalse(result["instances"])
 
+    def test_review_one_week(self):
+        hour = 3600000
+        data = BATCHES[2] + b"".join(periodic_batch(n, uptime_ms=(n - 1) * hour + 152) for n in range(2, 170))
+        flags = ("--review", "--cadence", "3600")
+        review = self.run_tool(data, extra=flags)
+        self.assertEqual((review["mode"], review["review_schema"]), ("review", 1))
+        result, = review["instances"]
+        self.assertEqual(result["delivery"]["verdict"], "PASS")
+        self.assertEqual(result["delivery"]["intervals"], 168)
+        self.assertEqual(result["span_seconds"], 604800)
+        late = self.run_tool(data + BATCHES[3].splitlines(keepends=True)[0], extra=flags, expected=1)
+        self.assertEqual(late["instances"][0]["delivery"]["verdict"], "REVIEW")
+        self.assertIn("out_of_order_sequence", late["instances"][0]["delivery"]["reasons"])
+        check = self.run_tool(data[:data.index(b" seq=169 ")].rsplit(b"\n", 1)[0] + b"\n", extra=flags)
+        self.assertEqual(check["instances"][0]["delivery"]["verdict"], "INCOMPLETE")
+
+    def test_review_input_diagnostics_do_not_cross_instance_or_window(self):
+        late = BATCHES[2].splitlines(keepends=True)[0]
+        for selector in (("--instance", "101-1000-0"), ("--since", "2020-01-01T09:00:19+08:00")):
+            report = self.run_tool(DATA + late, extra=("--review",) + selector, expected=1)
+            self.assertIn("out_of_order_sequence", report["errors"])
+            self.assertNotIn("out_of_order_sequence", report["instances"][0]["delivery"]["reasons"])
+        report = self.run_tool(BATCHES[2] + periodic_batch(2, reason="startup"), extra=("--review",))
+        self.assertIn("unexpected_startup", report["instances"][0]["delivery"]["reasons"])
+
+    def test_review_rules(self):
+        def verdict(count=201, cadence=3600, **meta):
+            state = REPORT.Instance("1-2-3", None, None, count=count, periodic_pairs=count - 1 - meta.get("missed_intervals", 0))
+            state.first = REPORT.Batch(1, {}, None, rows={("meta",): {"uptime_ms": 0}})
+            state.last = REPORT.Batch(count, {}, None, rows={("meta",): {"uptime_ms": 720000000}})
+            item = {"counter_deltas": {"meta." + key: meta.get(key, 0) for key in REPORT.DELIVERY}, "span_seconds": 720000}
+            return REPORT.delivery_review(item, state, cadence)
+
+        self.assertEqual(verdict(missed_intervals=2)["verdict"], "PASS")
+        self.assertEqual(verdict(missed_intervals=3)["verdict"], "FAIL")
+        self.assertEqual(verdict(count=167)["verdict"], "INCOMPLETE")
+        self.assertEqual(verdict(count=168)["verdict"], "REVIEW")
+        self.assertEqual(verdict(cadence=None)["verdict"], "INCOMPLETE")
+        self.assertEqual(verdict(cadence=3601)["verdict"], "FAIL")
+        self.assertEqual(verdict(logger_errors=1)["verdict"], "REVIEW")
+        self.assertEqual(verdict(scheduler_failures=None)["verdict"], "INCOMPLETE")
+        for field in ("scheduler_failures", "format_drops"):
+            self.assertEqual(verdict(**{field: 1})["verdict"], "FAIL")
+
+    def test_review_before_first_expected_tick(self):
+        def frame(seq, minute, missed=0):
+            data = periodic_batch(seq, uptime_ms=minute * 60000, missed_intervals=missed)
+            return data.replace(b"09:00:19", b"09:%02d:19" % minute)
+
+        def review(data, *flags):
+            report = self.run_tool(data, extra=("--review",) + flags)
+            return report["instances"][0]["delivery"]
+
+        cadence = ("--cadence", "3600")
+        first = frame(1, 0)
+        regular = first + frame(2, 5)
+        for data in (first, regular):
+            check = review(data, *cadence)
+            self.assertEqual((check["expected_ticks"], check["verdict"]), (0, "INCOMPLETE"))
+            self.assertNotIn("check_cadence", check["reasons"])
+
+        mismatch = review(regular + frame(3, 10) + frame(4, 15), *cadence)
+        self.assertEqual((mismatch["expected_ticks"], mismatch["periodic_intervals"], mismatch["verdict"]), (0, 3, "INCOMPLETE"))
+        self.assertIn("check_cadence", mismatch["reasons"])
+
+        missed = first + frame(2, 10, missed=1)
+        failure = review(missed, *cadence)
+        self.assertEqual((failure["expected_ticks"], failure["verdict"]), (0, "FAIL"))
+        for reason in ("missed_over_one_percent", "check_cadence", "less_than_seven_days"):
+            self.assertIn(reason, failure["reasons"])
+
+        unknown = review(missed)
+        self.assertIsNone(unknown["expected_ticks"])
+        self.assertEqual(unknown["verdict"], "INCOMPLETE")
+        self.assertIn("missing_cadence", unknown["reasons"])
+        self.assertNotIn("missed_over_one_percent", unknown["reasons"])
+        self.assertNotIn("check_cadence", unknown["reasons"])
+
+    def test_review_reload_and_delivery_evidence(self):
+        notices = b"".join(b"[2020-01-01 08:55:00 UTC+08:00] [INFO] " + line + b"\n" for line in REPORT.RELOADS)
+        data = BATCHES[2] + notices + BATCHES[3] + periodic_batch(3, reason="reconfigure") + periodic_batch(4, reason="disable", format_drops=1)
+        flags = ("--review", "--cadence", "900")
+        result = self.run_tool(data, extra=flags)
+        check = result["instances"][0]["delivery"]
+        self.assertEqual(check["unscoped_reload_notices"], 3)
+        self.assertEqual(check["boundary_examples"][1]["seq"], 2)
+        self.assertEqual(check["boundary_examples"][1]["reload_notices"], 3)
+        self.assertIn("metrics_transition", check["reasons"])
+        self.assertIn("format_drops", check["reasons"])
+        self.assertEqual(check["verdict"], "FAIL")
+        self.assertIn(b"Delivery: FAIL", self.run_tool(data, extra=flags, format="text").stdout)
+        row, = csv.DictReader(io.StringIO(self.run_tool(data, extra=flags, format="csv").stdout.decode()))
+        self.assertEqual((row["delivery"], row["intervals"]), ("FAIL", "3"))
+
+    def test_review_input_errors(self):
+        for flag in ("--intervals", "--sessions"):
+            self.run_tool(extra=("--review", flag), expected=2)
+        for opts in (("--cadence", "900"), ("--review", "--cadence", "0"), ("--review", "--cadence", "86401")):
+            self.run_tool(extra=opts, expected=2)
+        self.assertEqual(self.run_tool(gzip.compress(DATA)[:-6], extra=("--review",), expected=2).stdout, b"")
+        report = self.run_tool(BATCHES[2] + periodic_batch(4), extra=("--review",), expected=1)
+        self.assertIn("sequence_gap", report["instances"][0]["delivery"]["reasons"])
+
     def test_connect_latency_buckets(self):
         def frame(batch, samples, buckets):
             batch = extend_row(batch, b" family=route ", b" request_mode=short ", connect_ipv4_ok=samples, connect_ipv4_samples=samples, connect_ipv4_sum_us=samples * 1000,

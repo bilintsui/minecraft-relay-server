@@ -125,6 +125,7 @@ TOKEN = re.compile(r"^[a-z][a-z0-9_]*=[!-<>-~]+$")
 DECIMAL = re.compile(r"^[0-9]{1,20}$")
 INSTANCE = re.compile(r"^([0-9]{1,20})-([0-9]{1,20})-([0-9]{1,20})$")
 STARTUP = re.compile(r"^Starting mcrelay (v[!-~]+) on PID ([0-9]+)\.\.\.$")
+RELOADS = {b"Configuration reloaded.": "configuration", b"Local static host table reloaded.": "hosts", b"Local static host table reloaded automatically.": "hosts_auto"}
 REASONS = {"startup", "periodic", "reconfigure", "disable", "shutdown"}
 # Client endpoint text can be redacted. The report retains its address family.
 ACCESS_ENDPOINT = rb"[^,]*(?:,(?! )[^,]*)*"
@@ -286,6 +287,7 @@ class Batch:
     rows: dict = field(default_factory=dict)
     bad: bool = False
     byte_count: int = 0
+    reload_serial: int = 0
 
 
 @dataclass
@@ -300,6 +302,10 @@ class Instance:
     last: object = None
     timing: set = field(default_factory=set)
     rejected: int = 0
+    pairs: int = 0
+    periodic_pairs: int = 0
+    reloads: int = 0
+    boundaries: list = field(default_factory=list)
     peaks: dict = field(default_factory=dict)
     unknown: set = field(default_factory=set)
     count: int = 0
@@ -363,6 +369,46 @@ def snapshot_window(state, first, last, unknown, interval=False):
     }
 
 
+def delivery_review(item, state, cadence):
+    failed, incomplete, review = [], [], sorted(state.timing)
+    span = state.last.rows[("meta",)]["uptime_ms"] - state.first.rows[("meta",)]["uptime_ms"] if item["span_seconds"] is not None else None
+    expected = span // (cadence * 1000) if cadence and span is not None else None
+    if cadence is None:
+        incomplete.append("missing_cadence")
+    elif cadence > 3600:
+        failed.append("cadence_over_one_hour")
+    if span is None or span < 604800000:
+        incomplete.append("less_than_seven_days")
+    if state.count < 168:
+        incomplete.append("less_than_168_snapshots")
+    if state.gaps:
+        review.append("sequence_gap")
+    if state.rejected:
+        review.append("rejected_snapshot")
+    if state.reasons["reconfigure"] or state.reasons["disable"]:
+        review.append("metrics_transition")
+    values = {key: item["counter_deltas"]["meta." + key] for key in DELIVERY}
+    for key, value in values.items():
+        if value is None:
+            incomplete.append("unknown_" + key)
+        elif key in ("format_drops", "scheduler_failures") and value:
+            failed.append(key)
+        elif key == "logger_errors" and value:
+            review.append(key)
+    missed = values["missed_intervals"]
+    if expected is not None and missed is not None:
+        if missed * 100 > expected:
+            failed.append("missed_over_one_percent")
+        # Timestamps can straddle a tick by milliseconds. Do not credit an
+        # extra startup, shutdown or reconfiguration as a periodic tick.
+        if abs(state.periodic_pairs + missed - expected) > 1:
+            review.append("check_cadence")
+    verdict = "FAIL" if failed else "INCOMPLETE" if incomplete else "REVIEW" if review else "PASS"
+    return {"verdict": verdict, "reasons": failed + incomplete + review, "cadence_seconds": cadence, "expected_ticks": expected,
+            "intervals": state.pairs, "periodic_intervals": state.periodic_pairs, "unscoped_reload_notices": state.reloads,
+            "boundary_examples": state.boundaries, **values}
+
+
 class Diagnostics:
     def __init__(self):
         self.errors = Counter()
@@ -376,9 +422,13 @@ class Diagnostics:
 
 
 class Report(Diagnostics):
-    def __init__(self, max_instances=1024, interval_sink=None, selection=None):
+    def __init__(self, max_instances=1024, interval_sink=None, selection=None, review=False, cadence=None):
         super().__init__()
-        self.selection = selection
+        self.review = review
+        self.cadence = cadence
+        self.selection = selection or (Selection() if review else None)
+        self.reload_serial = 0
+        self.reload_examples = []
         self.interval_sink = interval_sink
         self.max_instances = max_instances
         self.instances = {}
@@ -397,11 +447,13 @@ class Report(Diagnostics):
             pid = int(name.split("-", 1)[0])
             state = self.instances[name] = Instance(name, None, None, startup=self.banners.pop(pid, None))
         if state.batch is not None and sequence < state.batch.sequence:
+            if self.selection and self.selection.matches(name, time):
+                state.timing.add("out_of_order_sequence")
             self.issue("out_of_order_sequence", location, name)
             return None
         if state.batch is None or sequence != state.batch.sequence:
             self.close_batch(state)
-            state.batch = Batch(sequence, location, time)
+            state.batch = Batch(sequence, location, time, reload_serial=self.reload_serial)
         return state.batch
 
     def bad_record(self, code, location, message, time):
@@ -428,6 +480,12 @@ class Report(Diagnostics):
         if encoded.startswith(b"metrics schema="):
             self.counts["metrics_bytes"] += byte_count
         elif not encoded.startswith((b"resolver_helper", b"Starting mcrelay ")):
+            if self.review and terminated and level == b"INFO" and encoded in RELOADS:
+                # These notices carry no instance ID. Anchor them in stream order,
+                # before the next snapshot starts, even across a file boundary.
+                self.reload_serial += 1
+                if len(self.reload_examples) < 30:
+                    self.reload_examples.append(dict(location, kind=RELOADS[encoded], timestamp=stamp.decode("ascii", "replace")))
             self.counts["ignored_lines"] += 1
             return
         try:
@@ -635,6 +693,8 @@ class Report(Diagnostics):
             if self.interval_sink is not None and adjacent:
                 self.interval_sink(snapshot_window(state, prior, batch, unknown, interval=True))
                 self.counts["intervals"] += 1
+        if self.review:
+            self.observe_review(state, batch, adjacent and state.last is prior and prior is not None)
         state.snapshot_bytes += batch.byte_count
         for identity, row in batch.rows.items():
             for key, value in row.items():
@@ -646,6 +706,24 @@ class Report(Diagnostics):
         state.last = batch
         state.count += 1
         state.reasons[batch.rows[("meta",)]["reason"]] += 1
+
+    def observe_review(self, state, batch, adjacent):
+        reason = batch.rows[("meta",)]["reason"]
+        if batch.time is None:
+            state.timing.add("missing_time")
+        if reason == "startup" and (state.last or batch.sequence != 1):
+            state.timing.add("unexpected_startup")
+        if state.last and state.last.rows[("meta",)]["reason"] == "shutdown":
+            state.timing.add("after_shutdown")
+        if adjacent:
+            state.pairs += 1
+            if reason == "periodic":
+                state.periodic_pairs += 1
+        reloads = batch.reload_serial - state.last.reload_serial if state.last else 0
+        state.reloads += reloads
+        if len(state.boundaries) < 30 and (reloads or reason != "periodic" or (state.last and not adjacent)):
+            state.boundaries.append({"previous_seq": state.last.sequence if state.last else None, "seq": batch.sequence,
+                                     "time": batch.time, "reason": reason, "reload_notices": reloads})
 
     def validate_deltas(self, batch, prior):
         unknown = set()
@@ -721,6 +799,8 @@ class Report(Diagnostics):
                     item["span_seconds"] = None
                 item["timing_issues"] = sorted(state.timing)
                 item["rejected_snapshots"] = state.rejected
+            if self.review:
+                item["delivery"] = delivery_review(item, state, self.cadence)
             for label, delta in item["counter_deltas"].items():
                 aggregate[label] = None if delta is None or aggregate.get(label, 0) is None else aggregate.get(label, 0) + delta
             instances.append(item)
@@ -729,6 +809,8 @@ class Report(Diagnostics):
             if not instances and self.counts["complete_snapshots"]:
                 self.issue("no_matching_snapshots", {})
             selection = {"selection": {**self.selection.bounds(), "complete_snapshots": sum(item["complete_snapshots"] for item in instances)}}
+        if self.review:
+            selection.update(mode="review", review_schema=1, reload_notices=self.reload_serial, reload_examples=self.reload_examples)
         input_bytes = self.counts["input_bytes"]
         return {**selection, "report_schema": 1, "ok": not self.errors, "counts": dict(self.counts), "errors": dict(self.errors), "warnings": dict(self.warnings),
                 "metrics_byte_percent": 100 * self.counts["metrics_bytes"] / input_bytes if input_bytes else None,
@@ -1113,6 +1195,44 @@ def compact_rows(report):
                **optional_columns(item)}
 
 
+def review_rows(result):
+    for row, item in zip(compact_rows(result), result["instances"]):
+        check = item["delivery"]
+        yield {**row, "first_seq": item["first"]["seq"], "last_seq": item["last"]["seq"], "rejected_snapshots": item["rejected_snapshots"],
+               "delivery": check["verdict"], "delivery_reasons": " ".join(check["reasons"]), "cadence_seconds": check["cadence_seconds"],
+               "expected_ticks": check["expected_ticks"], "intervals": check["intervals"], "periodic_intervals": check["periodic_intervals"],
+               "unscoped_reload_notices": check["unscoped_reload_notices"], "helper_limit": item["limits"]["capacity/supervisor.helper_limit"]}
+
+
+def display(value):
+    return "N/A" if value is None else format(value, ".6g") if isinstance(value, float) else str(value)
+
+
+def print_review(result):
+    window = result["selection"]
+    print("Metrics review   {} to {}   {} selected snapshots".format(window["since"] or "start", window["until"] or "end", window["complete_snapshots"]))
+    print("Full input: {} validation errors, {} warnings, {} unscoped reload notices".format(sum(result["errors"].values()), sum(result["warnings"].values()), result["reload_notices"]))
+    for item in result["instances"]:
+        first, last, check = item["first"], item["last"], item["delivery"]
+        print("\n{}  build={}  helper slots={}".format(item["instance"], item["version"] or "unknown", item["limits"]["capacity/supervisor.helper_limit"]))
+        print("  seq {} to {}  {} to {}  {} s".format(first["seq"], last["seq"], display(first["time"]), display(last["time"]), display(item["span_seconds"])))
+        print("  Snapshots: {} complete, {} rejected, {} missing, {} adjacent intervals".format(item["complete_snapshots"], item["rejected_snapshots"], item["sequence_gaps"], check["intervals"]))
+        print("  Cadence: {} s, {} expected ticks, {} periodic intervals, spacing {} to {} ms".format(
+            display(check["cadence_seconds"]), display(check["expected_ticks"]), check["periodic_intervals"], *map(display, item["periodic_spacing_ms"].values())))
+        print("  " + " ".join("{}={}".format(key, display(check[key])) for key in DELIVERY))
+        print("  Delivery: {}  {}".format(check["verdict"], " ".join(check["reasons"])))
+        for edge in check["boundary_examples"]:
+            print("  Boundary at seq {}: {}  unscoped reload notices={}".format(edge["seq"], edge["reason"], edge["reload_notices"]))
+        delta = item["counter_deltas"]
+        print("  DNS dispatches: " + " ".join("{}={}".format(q, display(delta["attempt/" + q + ".dispatched"])) for q in ("a", "aaaa", "srv")))
+        for mode in ("short", "worker"):
+            prefix = "route/" + mode + "."
+            fields = ("requests_started", "resolution_waited", "connect_ipv4_ok", "connect_ipv6_ok", "dial_multiple", "dial_fallback_ok")
+            print("  {}: ".format(mode) + " ".join("{}={}".format(key, display(delta.get(prefix + key))) for key in fields))
+    for issue in result["issue_examples"]:
+        print("{}: {}:{} {}".format(issue["severity"], issue.get("input", "-"), issue.get("line", "-"), issue["code"]))
+    print("Delivery covers saved snapshots only. Check workload, service resources and log volume separately.")
+
 def interval_csv_row(item):
     first, last, delta = item["first"], item["last"], item["counter_deltas"]
     row = {"instance": item["instance"], "version": item["version"], "first_seq": first["seq"], "last_seq": last["seq"],
@@ -1257,10 +1377,14 @@ def main(argv=None):
     parser.add_argument("--since", type=parse_bound, help="inclusive start timestamp with time zone")
     parser.add_argument("--until", type=parse_bound, help="inclusive end timestamp with time zone")
     mode = parser.add_mutually_exclusive_group()
+    parser.add_argument("--cadence", type=int, help="expected Metrics interval in seconds for --review (300 through 86400)")
+    mode.add_argument("--review", action="store_true", help="check seven-day delivery and summarize each selected Metrics window")
     mode.add_argument("--sessions", action="store_true", help="report LOGIN and TRANSFER worker sessions instead of aggregate Metrics")
     mode.add_argument("--intervals", action="store_true", help="compare consecutive complete Metrics snapshots within each instance")
     parser.add_argument("--max-sessions", type=int, default=100000, help="bound retained session IDs with --sessions (default: 100000)")
     args = parser.parse_args(argv)
+    if args.cadence is not None and (not args.review or not 300 <= args.cadence <= 86400):
+        parser.error("--cadence requires --review and an interval of 300 through 86400 seconds")
     args.selection = None
     if args.instance is not None or args.since or args.until:
         if args.sessions:
@@ -1278,7 +1402,7 @@ def main(argv=None):
         paths = expand_inputs(args.logs, args.log_name)
         if args.intervals:
             return interval_report(paths, args)
-        report = SessionReport(args.max_sessions) if args.sessions else Report(args.max_instances, selection=args.selection)
+        report = SessionReport(args.max_sessions) if args.sessions else Report(args.max_instances, selection=args.selection, review=args.review, cadence=args.cadence)
         read_inputs(paths, report)
         result = report.result()
     except BrokenPipeError:
@@ -1290,7 +1414,7 @@ def main(argv=None):
         json.dump(result, sys.stdout, indent=2, ensure_ascii=True)
         print()
     elif args.format == "csv":
-        rows = list(session_csv_rows(result) if args.sessions else compact_rows(result))
+        rows = list(session_csv_rows(result) if args.sessions else review_rows(result) if args.review else compact_rows(result))
         if rows:
             writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]))
             writer.writeheader()
@@ -1299,6 +1423,8 @@ def main(argv=None):
             print("metrics-report: {} validation errors; use --format json for details".format(sum(result["errors"].values())), file=sys.stderr)
         if args.sessions and result["warnings"]:
             print("metrics-report: {} validation warnings; use --format json for details".format(sum(result["warnings"].values())), file=sys.stderr)
+    elif args.review:
+        print_review(result)
     elif args.sessions:
         print_session_summary(result)
     else:
