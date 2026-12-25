@@ -169,6 +169,8 @@ With [`srv_failover`](../configuration/mcrelay/config.jsonc) enabled, selecting 
 
 One-time lookups use the same refresh budget and counters as periodic lookups. A stored answer ends the one-time lookup. A short TTL or an uncacheable result still requires a five-second minimum interval between background lookups of that key. Failures use the same 5–300 second backoff. Once the delay expires, another request must trigger the next lookup unless a route also requires periodic refresh. No idle retry or renewal follows a one-time lookup alone.
 
+When periodic refresh and one-time lookups both have ready work, the listener dispatches three periodic lookups for each one-time lookup. Either class can use the full budget while the other has no ready work. A shared key with a pending backup request uses the one-time share and is dispatched only once. Joining a job or waiting for a helper to accept it consumes no dispatch credit. The ratio applies to actual background dispatches and gives no fixed bound on DNS response time.
+
 Pure refresh has lower priority than client lookups and generation warm-up. It requires two idle helpers and uses one, with a burst of eight dispatches and four more per second. A backlog waits outside supervisor job counts and dispatch-wait timings. Admitted pure refresh jobs count toward `jobs_background`. A client joining such a job promotes it to interactive priority.
 
 The following optional fields appear in order at the end of the existing schema-1 rows. The batch still contains 48 rows.
