@@ -25,6 +25,18 @@ The default text report summarizes delivery health, log volume, periodic spacing
 
 Debian packages also include the optional script at `/usr/share/doc/mcrelay/examples/metrics-report.py`; use that path with `python3` when running the packaged copy.
 
+## Select a Metrics window
+Select a full instance ID and either or both inclusive time bounds. Use an explicit timezone offset, UTC `Z` or `z`, or a timestamp copied from the log prefix without its brackets.
+
+```sh
+python3 tools/metrics-report.py --instance 520-13-472639800 --since 2026-12-16T08:47:29Z \
+  --until '2026-12-23 16:47:29 UTC+08:00' /var/log/mcrelay
+```
+
+Keep rotations containing startup records. The reader validates all inputs and binds the build before applying selectors. JSON `counts`, helper events, byte shares and diagnostics cover the input. `selection` describes the requested window and matching count. Instance summaries, their byte counts and aggregate deltas cover only selected complete snapshots. A time filter excludes snapshots with no timestamp. Ambiguous coverage produces diagnostics. Errors outside the window still affect the exit status.
+
+Use `--intervals` with the same selectors to include only complete pairs fully inside the window. Trustworthy cumulative counters retain their first-to-last difference across a sequence gap. The gap remains a validation error and breaks interval pairing. Disconnected selections or decreasing uptime invalidate the combined duration and deltas. A wall-clock second may contain multiple snapshots. Rates use elapsed monotonic uptime. The reader never prorates a partial interval. `--sessions` rejects these selectors so it can pair events across the entire input.
+
 ## Interval reports
 Use `--intervals` to see when DNS attempts, refresh work, route waits and connection outcomes occurred. For a listener emitting every 900 seconds, two consecutive periodic snapshots normally cover 15 minutes. The first and last windows can be shorter.
 

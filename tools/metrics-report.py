@@ -243,6 +243,37 @@ def timestamp(text):
     return datetime.strptime(text, "%Y-%m-%d %H:%M:%S UTC%z").isoformat()
 
 
+def parse_bound(text):
+    try:
+        if " UTC" in text:
+            return datetime.strptime(text, "%Y-%m-%d %H:%M:%S UTC%z")
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]{1,6})?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})", text):
+            return datetime.strptime(re.sub("[Zz]$", "+00:00", text.replace("T", " ")), "%Y-%m-%d %H:%M:%S" + (".%f" if "." in text else "") + "%z")
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected a timestamp with an explicit time zone")
+
+
+@dataclass(frozen=True)
+class Selection:
+    instance: object = None
+    since: object = None
+    until: object = None
+
+    def matches(self, name, time):
+        if self.instance and self.instance != name:
+            return False
+        if self.since is None and self.until is None:
+            return True
+        if not time:
+            return False
+        instant = datetime.fromisoformat(time)
+        return (self.since is None or instant >= self.since) and (self.until is None or instant <= self.until)
+
+    def bounds(self):
+        return {"instance": self.instance, "since": self.since and self.since.isoformat(), "until": self.until and self.until.isoformat()}
+
+
 def numbers(values):
     return all(DECIMAL.fullmatch(value) and int(value) <= MAX_U64 for value in values)
 
@@ -264,8 +295,11 @@ class Instance:
     version_source: object
     startup: object = None
     batch: object = None
+    previous: object = None  # Full input, including snapshots outside the requested window.
     first: object = None
     last: object = None
+    timing: set = field(default_factory=set)
+    rejected: int = 0
     peaks: dict = field(default_factory=dict)
     unknown: set = field(default_factory=set)
     count: int = 0
@@ -342,8 +376,9 @@ class Diagnostics:
 
 
 class Report(Diagnostics):
-    def __init__(self, max_instances=1024, interval_sink=None):
+    def __init__(self, max_instances=1024, interval_sink=None, selection=None):
         super().__init__()
+        self.selection = selection
         self.interval_sink = interval_sink
         self.max_instances = max_instances
         self.instances = {}
@@ -550,35 +585,73 @@ class Report(Diagnostics):
             for check in self.invariant_errors(state, batch):
                 self.issue("invariant_violation", batch.location, check)
                 batch.bad = True
+        if self.selection and (not self.selection.instance or self.selection.instance == state.name) and not batch.time and (self.selection.since or self.selection.until):
+            state.timing.add("missing_time")
+            self.issue("missing_window_time", batch.location, state.name, warning=True)
+        selected = self.selection is None or self.selection.matches(state.name, batch.time)
         if batch.bad:
             self.counts["rejected_snapshots"] += 1
+            if selected:
+                state.rejected += 1
             return
-        state.snapshot_bytes += batch.byte_count
-        if state.first is None:
+
+        prior = state.previous
+        if prior is None:
             if batch.sequence == 1 and batch.rows[("meta",)]["reason"] == "startup" and state.startup is not None:
                 state.version, state.version_source = state.startup
             state.startup = None
         self.counts["complete_snapshots"] += 1
         adjacent = False
-        if state.last is not None:
-            adjacent = batch.sequence == state.last.sequence + 1
+        if prior is not None:
+            adjacent = batch.sequence == prior.sequence + 1
             if not adjacent:
-                missing = batch.sequence - state.last.sequence - 1
-                self.issue("sequence_gap", batch.location, "{} missing={}".format(state.name, missing))
-                state.gaps += missing
-            elapsed = batch.rows[("meta",)]["uptime_ms"] - state.last.rows[("meta",)]["uptime_ms"]
+                self.issue("sequence_gap", batch.location, "{} missing={}".format(state.name, batch.sequence - prior.sequence - 1))
+            elapsed = batch.rows[("meta",)]["uptime_ms"] - prior.rows[("meta",)]["uptime_ms"]
             if elapsed < 0:
                 self.issue("uptime_decreased", batch.location, state.name)
                 adjacent = False
+            if self.selection and (selected or prior is state.last) and batch.time and prior.time and datetime.fromisoformat(batch.time) < datetime.fromisoformat(prior.time):
+                state.timing.add("clock_reversed")
+                self.issue("window_clock_reversed", batch.location, state.name, warning=True)
+        unknown = self.validate_deltas(batch, prior)
+        state.previous = batch
+        if not selected:
+            return
+
+        # The first selected snapshot is a new baseline. Validation of the preceding
+        # pair belongs to the input diagnostics, not the selected deltas.
+        if state.last is None:
+            unknown = {"/".join(identity) + "." + key for identity, row in batch.rows.items() for key, value in row.items() if value == MAX_U64 and counter(identity, key)}
+        elif state.last is not prior:
+            state.timing.add("disjoint_window")
+            self.issue("disjoint_window", batch.location, state.name, warning=True)
+        else:
+            state.gaps += batch.sequence - prior.sequence - 1
+            if elapsed < 0:
+                state.timing.add("uptime_decreased")
             elif batch.rows[("meta",)]["reason"] == "periodic":
                 state.interval_min = elapsed if state.interval_min is None else min(state.interval_min, elapsed)
                 state.interval_max = elapsed if state.interval_max is None else max(state.interval_max, elapsed)
-        # Only this pair's validation failures affect its deltas. Accumulate them
-        # separately for the instance-wide comparison against the first snapshot.
+            if self.interval_sink is not None and adjacent:
+                self.interval_sink(snapshot_window(state, prior, batch, unknown, interval=True))
+                self.counts["intervals"] += 1
+        state.snapshot_bytes += batch.byte_count
+        for identity, row in batch.rows.items():
+            for key, value in row.items():
+                if isinstance(value, int):
+                    label = "/".join(identity) + "." + key
+                    state.peaks[label] = max(state.peaks.get(label, value), value)
+        state.unknown.update(unknown)
+        state.first = state.first or batch
+        state.last = batch
+        state.count += 1
+        state.reasons[batch.rows[("meta",)]["reason"]] += 1
+
+    def validate_deltas(self, batch, prior):
         unknown = set()
         for identity, row in batch.rows.items():
-            previous = state.last.rows[identity] if state.last is not None else {}
-            if state.last is not None:
+            previous = prior.rows[identity] if prior is not None else {}
+            if prior is not None:
                 for key in OPTIONAL_FIELDS.get(identity, ()):
                     if (key in previous) != (key in row):
                         unknown.add("/".join(identity) + "." + key)
@@ -586,24 +659,23 @@ class Report(Diagnostics):
                 if not isinstance(value, int):
                     continue
                 label = "/".join(identity) + "." + key
-                state.peaks[label] = max(state.peaks.get(label, value), value)
                 if counter(identity, key) and value == MAX_U64:
-                    if label not in state.unknown and label not in unknown:
+                    if previous.get(key) != MAX_U64:
                         self.issue("counter_saturated", batch.location, label, warning=True)
                     unknown.add(label)
                 if key in previous and (counter(identity, key) or key.endswith("_high_water")) and value < previous[key]:
                     self.issue("counter_decreased", batch.location, label)
                     unknown.add(label)
-                if state.last is not None and capacity_limit(identity, key) and value != state.last.rows[identity][key]:
+                if prior is not None and capacity_limit(identity, key) and value != prior.rows[identity][key]:
                     self.issue("limit_changed", batch.location, label)
-            if identity[0] == "schedule" and state.last is not None:
+            if identity[0] == "schedule" and prior is not None:
                 for key, total in REFRESH_SUBSETS[identity[1]].items():
                     if key in row and key in previous and max(row[total], previous[total]) < MAX_U64 and row[key] - previous[key] > row[total] - previous[total]:
                         label = "/".join(identity) + "." + key
                         self.issue("invalid_refresh_delta", batch.location, label)
                         unknown.add(label)
-            if identity[0] == "histogram" and state.last is not None:
-                old = state.last.rows[identity]
+            if identity[0] == "histogram" and prior is not None:
+                old = prior.rows[identity]
                 if all(max(row[k], old[k]) < MAX_U64 for k in ROWS[identity][1]):
                     buckets = [value - old[key] for key, value in row.items() if key.startswith("le_")]
                     if buckets != sorted(buckets):
@@ -615,26 +687,21 @@ class Report(Diagnostics):
                         common = [k for k in keys if k in row and k in old and max(row[k], old[k]) < MAX_U64]
                         deltas = [row[k] - old[k] for k in common]
                         samples = "connect_" + family + "_samples"
-                        current_samples, old_samples = batch.rows[route].get(samples), state.last.rows[route].get(samples)
+                        current_samples, old_samples = batch.rows[route].get(samples), prior.rows[route].get(samples)
                         if current_samples is not None and old_samples is not None and max(current_samples, old_samples) < MAX_U64:
                             deltas.append(current_samples - old_samples)
                         if deltas != sorted(deltas):
                             self.issue("invalid_connect_bucket_delta", batch.location, "/".join(identity) + "/" + family)
                             unknown.update("/".join(identity) + "." + k for k in keys)
                             unknown.update("/".join(route) + ".connect_" + family + "_" + k for k in ("samples", "sum_us"))
-        if adjacent:
+        # A sequence gap breaks interval output, but cumulative counters
+        # must still respect subset constraints across the gap.
+        if prior is not None:
             for mode in ("short", "worker"):
-                for label in dict.fromkeys(invalid_dial_subsets(batch.rows, mode, state.last.rows)):
+                for label in dict.fromkeys(invalid_dial_subsets(batch.rows, mode, prior.rows)):
                     self.issue("invalid_dial_delta", batch.location, label)
                     unknown.add(label)
-        if self.interval_sink is not None and adjacent:
-            self.interval_sink(snapshot_window(state, state.last, batch, unknown, interval=True))
-            self.counts["intervals"] += 1
-        state.unknown.update(unknown)
-        state.first = state.first or batch
-        state.last = batch
-        state.count += 1
-        state.reasons[batch.rows[("meta",)]["reason"]] += 1
+        return unknown
 
     def result(self):
         for state in self.instances.values():
@@ -646,12 +713,24 @@ class Report(Diagnostics):
         for state in self.instances.values():
             if state.first is None:
                 continue
+            if self.selection and state.timing.intersection(("disjoint_window", "uptime_decreased")):
+                state.unknown.update("/".join(identity) + "." + key for identity, row in state.last.rows.items() for key in row if counter(identity, key))
             item = snapshot_window(state, state.first, state.last, state.unknown)
+            if self.selection:
+                if state.timing.intersection(("disjoint_window", "uptime_decreased")):
+                    item["span_seconds"] = None
+                item["timing_issues"] = sorted(state.timing)
+                item["rejected_snapshots"] = state.rejected
             for label, delta in item["counter_deltas"].items():
                 aggregate[label] = None if delta is None or aggregate.get(label, 0) is None else aggregate.get(label, 0) + delta
             instances.append(item)
+        selection = {}
+        if self.selection:
+            if not instances and self.counts["complete_snapshots"]:
+                self.issue("no_matching_snapshots", {})
+            selection = {"selection": {**self.selection.bounds(), "complete_snapshots": sum(item["complete_snapshots"] for item in instances)}}
         input_bytes = self.counts["input_bytes"]
-        return {"report_schema": 1, "ok": not self.errors, "counts": dict(self.counts), "errors": dict(self.errors), "warnings": dict(self.warnings),
+        return {**selection, "report_schema": 1, "ok": not self.errors, "counts": dict(self.counts), "errors": dict(self.errors), "warnings": dict(self.warnings),
                 "metrics_byte_percent": 100 * self.counts["metrics_bytes"] / input_bytes if input_bytes else None,
                 "issue_examples": self.examples, "helper_events": dict(self.helper_events), "helper_failure_events": dict(self.helper_failures),
                 "instances": instances, "aggregate_counter_deltas": aggregate,
@@ -1108,7 +1187,7 @@ def interval_report(paths, args):
             else:
                 interval_text(item, output)
 
-        report = Report(args.max_instances, emit)
+        report = Report(args.max_instances, emit, args.selection)
         read_inputs(paths, report)
         result = report.result()
         output.seek(0)
@@ -1120,6 +1199,8 @@ def interval_report(paths, args):
                 print(",")
             print('"intervals": [')
         elif args.format == "text":
+            if args.selection:
+                print("Selected snapshots: {} (validation and input counts cover all logs)".format(result["selection"]["complete_snapshots"]))
             print("Intervals: {}  Snapshots: {} complete, {} rejected".format(report.counts["intervals"], report.counts["complete_snapshots"], report.counts["rejected_snapshots"]))
             print("Validation: {} errors, {} warnings".format(sum(report.errors.values()), sum(report.warnings.values())))
             for issue in report.examples:
@@ -1172,11 +1253,23 @@ def main(argv=None):
     parser.add_argument("--log-name", default="access.log", help="base filename for directory scanning and explicit rotation ordering (default: access.log)")
     parser.add_argument("--format", choices=("text", "json", "csv"), default="text")
     parser.add_argument("--max-instances", type=int, default=1024, help="bound retained instance/startup state (default: 1024)")
+    parser.add_argument("--instance", help="select one complete Metrics instance ID")
+    parser.add_argument("--since", type=parse_bound, help="inclusive start timestamp with time zone")
+    parser.add_argument("--until", type=parse_bound, help="inclusive end timestamp with time zone")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--sessions", action="store_true", help="report LOGIN and TRANSFER worker sessions instead of aggregate Metrics")
     mode.add_argument("--intervals", action="store_true", help="compare consecutive complete Metrics snapshots within each instance")
     parser.add_argument("--max-sessions", type=int, default=100000, help="bound retained session IDs with --sessions (default: 100000)")
     args = parser.parse_args(argv)
+    args.selection = None
+    if args.instance is not None or args.since or args.until:
+        if args.sessions:
+            parser.error("session reports do not accept Metrics selectors")
+        if args.instance is not None and not INSTANCE.fullmatch(args.instance):
+            parser.error("--instance requires a full Metrics instance ID")
+        if args.since and args.until and args.until < args.since:
+            parser.error("--until precedes --since")
+        args.selection = Selection(args.instance, args.since, args.until)
     if args.logs.count("-") > 1 or args.max_instances <= 0 or Path(args.log_name).name != args.log_name:
         parser.error("stdin can appear once, --max-instances must be positive, and --log-name must be a basename")
     if args.max_sessions <= 0:
@@ -1185,7 +1278,7 @@ def main(argv=None):
         paths = expand_inputs(args.logs, args.log_name)
         if args.intervals:
             return interval_report(paths, args)
-        report = SessionReport(args.max_sessions) if args.sessions else Report(args.max_instances)
+        report = SessionReport(args.max_sessions) if args.sessions else Report(args.max_instances, selection=args.selection)
         read_inputs(paths, report)
         result = report.result()
     except BrokenPipeError:
@@ -1209,6 +1302,8 @@ def main(argv=None):
     elif args.sessions:
         print_session_summary(result)
     else:
+        if args.selection:
+            print("Selected snapshots: {} (validation and input counts cover all logs)".format(result["selection"]["complete_snapshots"]))
         print("Snapshots: {} complete, {} rejected; helper events: {}".format(result["counts"].get("complete_snapshots", 0),
               result["counts"].get("rejected_snapshots", 0), sum(result["helper_events"].values())))
         print("Validation: {} errors, {} warnings".format(sum(result["errors"].values()), sum(result["warnings"].values())))

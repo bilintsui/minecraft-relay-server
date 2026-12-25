@@ -166,6 +166,82 @@ class MetricsReportTests(unittest.TestCase):
         self.assertNotIn(b"Traceback", result.stderr)
         return json.loads(result.stdout) if format == "json" and expected != 2 else result
 
+    def test_select_after_startup_and_inclusive_bounds(self):
+        banner = b"[2020-01-01 08:45:19 UTC+08:00] [INFO] Starting mcrelay v1.3-alpha+abcdef0 on PID 102...\n"
+        logs = banner + DATA + periodic_batch(3).replace(b"09:00:19", b"09:15:19")
+        bounds = ("--instance", "102-2000-0", "--since", "2020-01-01T01:00:19z", "--until", "2020-01-01 09:15:19 UTC+08:00")
+        report = self.run_tool(logs, extra=("--intervals",) + bounds)
+        self.assertEqual(report["counts"]["complete_snapshots"], 5)
+        self.assertEqual(report["selection"]["complete_snapshots"], 2)
+        pair, = report["intervals"]
+        self.assertEqual((pair["first"]["seq"], pair["last"]["seq"], pair["version"]), (2, 3, "v1.3-alpha+abcdef0"))
+        self.assertEqual(report["instances"][0]["counter_deltas"]["listener.accepted_total"], 0)
+        for end in ("2020-01-01T01:00:19Z", "2020-01-01T09:00:19+08:00"):
+            one = self.run_tool(logs, extra=bounds[:-1] + (end,))
+            self.assertEqual(one["selection"]["complete_snapshots"], 1)
+
+    def test_window_counters_and_pairs_across_gap(self):
+        frames = [replace_fields(periodic_batch(seq), b" family=listener ", accepted_total=value) for seq, value in ((1, 100), (2, 150), (4, 300), (5, 350))]
+        report = self.run_tool(b"".join(frames), expected=1, extra=("--intervals", "--instance", "102-2000-0"))
+        key = "listener.accepted_total"
+        self.assertEqual(report["instances"][0]["counter_deltas"][key], 250)
+        self.assertEqual(report["instances"][0]["sequence_gaps"], 1)
+        self.assertEqual([item["counter_deltas"][key] for item in report["intervals"]], [50, 50])
+
+    def test_window_rejects_impossible_dial_delta_across_gap(self):
+        def frame(seq, fallback):
+            return extend_row(periodic_batch(seq), b" family=route ", b" request_mode=short ", dial_multiple=10, dial_fallback_ok=fallback)
+
+        for flags in ((), ("--intervals",), ("--instance", "102-2000-0")):
+            with self.subTest(flags=flags):
+                report = self.run_tool(frame(1, 0) + frame(3, 4), extra=flags, expected=1)
+                self.assertEqual(report["errors"], {"sequence_gap": 1, "invalid_dial_delta": 1})
+                for deltas in (report["instances"][0]["counter_deltas"], report["aggregate_counter_deltas"]):
+                    self.assertIsNone(deltas["route/short.dial_fallback_ok"])
+                    self.assertEqual(deltas["route/short.dial_multiple"], 0)
+                if "--intervals" in flags:
+                    self.assertEqual(report["intervals"], [])
+
+    def test_failover_delta_across_gap_does_not_taint_next_pair(self):
+        def frame(seq, multiple, started):
+            data = extend_row(periodic_batch(seq), b" family=route ", b" request_mode=worker ", dial_multiple=multiple)
+            return extend_row(data, b" name=route_ms request_mode=worker ", srv_failover_started=started)
+
+        earlier = frame(1, 5, 3).replace(b"09:00:19", b"08:30:19")
+        logs = earlier + frame(3, 6, 5) + frame(4, 7, 6).replace(b"09:00:19", b"09:15:19")
+        key = "histogram/route_ms/worker.srv_failover_started"
+        for flags, total in (((), None), (("--since", "2020-01-01T09:00:19+08:00"), 1)):
+            with self.subTest(flags=flags):
+                report = self.run_tool(logs, extra=("--intervals",) + flags, expected=1)
+                self.assertEqual(report["errors"], {"sequence_gap": 1, "invalid_dial_delta": 1})
+                self.assertEqual(report["aggregate_counter_deltas"][key], total)
+                pair, = report["intervals"]
+                self.assertEqual((pair["first"]["seq"], pair["last"]["seq"], pair["counter_deltas"][key]), (3, 4, 1))
+
+    def test_window_validation_is_separate_from_input_diagnostics(self):
+        earlier = periodic_batch(1, missed_intervals=7).replace(b"09:00:19", b"08:45:19")
+        logs = earlier + periodic_batch(2) + periodic_batch(3, missed_intervals=1)
+        report = self.run_tool(logs, extra=("--since", "2020-01-01T09:00:19+08:00"), expected=1)
+        self.assertIn("counter_decreased", report["errors"])
+        self.assertEqual(report["instances"][0]["counter_deltas"]["meta.missed_intervals"], 1)
+        logs = periodic_batch(1) + periodic_batch(2).replace(b"09:00:19", b"08:45:19") + periodic_batch(3)
+        report = self.run_tool(logs, extra=("--intervals", "--since", "2020-01-01T09:00:19+08:00"))
+        self.assertEqual(report["intervals"], [])
+        self.assertIsNone(report["instances"][0]["span_seconds"])
+        self.assertIsNone(report["instances"][0]["counter_deltas"]["listener.accepted_total"])
+        self.assertIn("window_clock_reversed", report["warnings"])
+
+    def test_selector_errors_and_absent_time(self):
+        for extra in (("--since", "2020-01-01T00:00:00"), ("--until", "not-a-date"), ("--instance", "102"),
+                      ("--since", "2020-01-02T00:00:00Z", "--until", "2020-01-01T00:00:00Z"), ("--sessions", "--instance", "102-2000-0")):
+            self.run_tool(extra=extra, expected=2)
+        result = self.run_tool(extra=("--instance", "999-1-1"), expected=1)
+        self.assertIn("no_matching_snapshots", result["errors"])
+        missing = BATCHES[3].replace(b"2020-01-01 09:00:19 UTC+08:00", b"")
+        result = self.run_tool(missing, extra=("--since", "2019-01-01T00:00:00Z"), expected=1)
+        self.assertIn("missing_window_time", result["warnings"])
+        self.assertFalse(result["instances"])
+
     def test_connect_latency_buckets(self):
         def frame(batch, samples, buckets):
             batch = extend_row(batch, b" family=route ", b" request_mode=short ", connect_ipv4_ok=samples, connect_ipv4_samples=samples, connect_ipv4_sum_us=samples * 1000,
