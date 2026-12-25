@@ -12,7 +12,7 @@ import time
 from unittest.mock import patch
 
 from connection_metrics import finish, workers
-from dns_refresh import DNS, host_file, wire_name
+from dns_refresh import DNS, host_file, reload_hosts, wire_name
 from inbound_proxy import backend_socket, read_exact, relay, require_close, wait_for
 from proxy_v2 import tcp
 
@@ -31,6 +31,24 @@ class Targets(DNS):
     def respond(self, data):
         self.count["srv"] += 1
         return srv_answer(data, "srv.invalid", self.backend, 300)
+
+
+class ReloadDNS(DNS):
+    def __init__(self, targets):
+        super().__init__(targets)
+        self.held = []
+
+    def reply(self, data, addr):
+        if data[12:].startswith(wire_name("_minecraft._tcp.srv.invalid")):
+            self.count["srv"] += 1
+            self.sock.sendto(srv_answer(data, "srv.invalid", self.backend, 300), addr)
+            return
+        response = self.respond(data)
+        query = struct.unpack_from("!H", data, data.index(0, 12) + 1)[0]
+        if self.count["cold.invalid", query] == 2:
+            self.held.append((response, addr))
+        else:
+            self.sock.sendto(response, addr)
 
 
 class WindowDNS(DNS):
@@ -186,6 +204,38 @@ def exhausted(binary):
             assert len(decisions) == 2 and all(f"dst: winner.invalid, dst_port: {port}," in s and "attempts: 2," in s and "srv_targets: 2," in s for s in decisions), decisions
 
 
+def reload_order(binary, hosts):
+    with socket.socket() as refused, backend_socket() as winner:
+        refused.bind(("127.0.0.1", 0))
+        targets = [(1, 1, refused.getsockname()[1], "cold.invalid"), (2, 1, winner.getsockname()[1], "winner.invalid")]
+        with ReloadDNS(targets) as dns, patch.dict(os.environ, MCRELAY_BENCH_DNS_PORT=str(dns.sock.getsockname()[1])), relay(binary, {}) as server:
+            route = {"vhost": "game.example", "address": "srv.invalid", "rewrite": False, "srv_failover": True}
+            server.settings["proxy"] = [route]
+            server.reload({})
+            wait_for(lambda: len(dns.count) == 3, "SRV and primary addresses")
+            reload_hosts(server, hosts, hosts.read_text() + "127.0.0.1 reload.invalid\n")
+            time.sleep(2.2)  # Only the primary address pair expires. Keep its SRV owner warm across both replacements.
+            request = packet(1)
+            with server.connect() as old:
+                old.sendall(request)
+                wait_for(lambda: len(dns.held) == 2, "old generation waiting for cold primary")
+                route["srv_failover"] = False
+                server.reload({})
+                for reply, addr in dns.held:
+                    dns.sock.sendto(reply, addr)
+                with winner.accept()[0] as backend:
+                    backend.settimeout(4)
+                    assert read_exact(backend, len(request)) == request
+                    backend.sendall(b"ok")
+                    assert read_exact(old, 2) == b"ok"
+            with server.connect() as new:
+                new.sendall(request)
+                assert new.recv(2048)
+            decisions = [line for line in server.lines() if "status: accept" in line or "status: reject_dstnoconnect" in line]
+            assert len(decisions) == 2 and "srv_targets: 2," in decisions[0] and "srv_targets:" not in decisions[1] and "reject_dstnoconnect" in decisions[1], decisions
+            assert dns.count["srv"] == 1, dns.count
+
+
 def replacement_window(binary, retain):
     with backend_socket() as backend, WindowDNS(backend.getsockname()[1], retain) as dns, patch.dict(os.environ, MCRELAY_BENCH_DNS_PORT=str(dns.sock.getsockname()[1])), relay(binary, {}) as server:
         def status(host):
@@ -234,5 +284,6 @@ if __name__ == "__main__":
         exercise(sys.argv[1], False, True, 2)
         committed_winner(sys.argv[1])
         exhausted(sys.argv[1])
+        reload_order(sys.argv[1], hosts)
         replacement_window(sys.argv[1], False)
         replacement_window(sys.argv[1], True)

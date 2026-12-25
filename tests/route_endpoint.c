@@ -58,9 +58,12 @@ typedef struct {
 } endpoint_fixture;
 
 /* section: global variables */
+static void *allocation_base;
 static size_t allocation_count;
 static size_t allocation_size;
 static bool fail_allocation;
+static bool fail_order_storage;
+static size_t order_builds;
 
 /* section: functions (local) */
 static bool endpoint_address_equal(const net_addr *address, sa_family_t family, const char *expected) {
@@ -758,17 +761,112 @@ cleanup:
 	return test_result;
 }
 
+static bool endpoint_test_srv_storage(const hosts_table *hosts) {
+	static const char *const proxies[] = {
+		"[{\"vhost\":[\"single\"],\"address\":\"service.example\"}]",
+		"[{\"vhost\":[\"failover\"],\"address\":\"service.example\",\"srv_failover\":true},{\"vhost\":[\"single\"],\"address\":\"SERVICE.EXAMPLE.\",\"srv_failover\":false}]",
+		"[{\"vhost\":[\"single\"],\"address\":\"service.example\",\"srv_failover\":false}]"
+	};
+	const struct timespec now = { .tv_sec = 360 };
+	endpoint_fixture generations[3] = { 0 };
+	route_resolution_destination_view view;
+	route_binding_view binding;
+	route_srv_order scratch;
+	route_endpoint_snapshot snapshot = { 0 };
+	p_proxy inbound = endpoint_proxy(AF_INET);
+	bool test_result = false;
+	resolver_cache *cache = resolver_cache_create();
+	dns_srv_record *records = calloc(DNS_SRV_RECORD_LIMIT, sizeof(*records));
+	CHECK(cache != NULL && records != NULL, "cannot prepare SRV storage test");
+	for (size_t i = 0; i < DNS_SRV_RECORD_LIMIT; i++) {
+		strcpy(records[i].target, "192.0.2.10");
+		records[i].port = (in_port_t)(25565 + i / 2);
+		records[i].priority = (uint16_t)(DNS_SRV_RECORD_LIMIT - i);
+	}
+	order_builds = 0;
+	for (size_t i = 0; i < 3; i++) {
+		endpoint_fixture *fixture = &generations[i];
+		fixture->cache = cache;
+		fixture->identity = i + 1;
+		fixture->config.proxy = cJSON_Parse(proxies[i]);
+		CHECK(fixture->config.proxy && route_table_build(&fixture->config, &fixture->routes) == ROUTE_TABLE_BUILD_OK && route_table_destination_count(fixture->routes) == 1
+			&& route_bindings_build(fixture->routes, hosts, cache, &fixture->bindings) == ROUTE_BINDINGS_BUILD_OK && endpoint_binding_get(fixture, "single", &binding, NULL)
+			&& binding.needs_srv_order == (i == 1), "generation did not aggregate independent alias policies");
+		if (i != 0) {
+			route_view previous, current;
+			route_table_activity_inherit(fixture->routes, generations[i - 1].routes);
+			CHECK(route_table_find(generations[i - 1].routes, "single", &previous) && route_table_find(fixture->routes, "single", &current)
+				&& current.activity == previous.activity, "changing ordering demand broke activity inheritance");
+		}
+		size_t before = order_builds;
+		CHECK(route_resolution_build(fixture->bindings, hosts, cache, &now, &fixture->resolution) == ROUTE_RESOLUTION_BUILD_OK, "cannot expand a warm SRV owner");
+		if (i == 0) {
+			CHECK(endpoint_srv_publish(fixture, binding.srv_entry, 0, records, 2, 60, &now), "cannot populate the initial owner");
+		}
+		CHECK(route_resolution_destination_get(fixture->resolution, 0, &view) && view.srv_record_count == 2 && view.srv_records == allocation_base
+			&& view.srv_records[0].priority == records[0].priority && view.srv_records[1].priority == records[1].priority, "raw SRV records lost wire order or ownership");
+		CHECK(order_builds == before + (i == 1) && (i == 1 || allocation_size == 2 * sizeof(*records)), "disabled owner sorted or stored an index");
+		route_srv_order_view order = route_resolution_destination_srv_order(fixture->resolution, 0, records, 2, &scratch);
+		CHECK((order.items != NULL) == (i == 1) && order_builds == before + (i == 1), "warm SRV demand was ignored or reconstructed on read");
+		CHECK(endpoint_select((route_generation *)fixture, "single", &now, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK && !snapshot.srv_failover, "alias policy leaked");
+		route_endpoint_snapshot_destroy(&snapshot);
+	}
+	endpoint_fixture *enabled = &generations[1];
+	CHECK(endpoint_select((route_generation *)enabled, "failover", &now, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK && snapshot.srv_failover && order_builds == 1,
+		"retired failover generation lost its index");
+	route_endpoint_snapshot_destroy(&snapshot);
+	for (size_t count = 1; count <= DNS_SRV_RECORD_LIMIT; count *= 2) {
+		size_t before = order_builds;
+		CHECK(endpoint_srv_publish(enabled, binding.srv_entry, 0, records, count, 60, &now) && route_resolution_destination_get(enabled->resolution, 0, &view)
+			&& view.srv_record_count == count && view.srv_records == allocation_base, "record storage was not retained in one allocation");
+		route_srv_order_view order = route_resolution_destination_srv_order(enabled->resolution, 0, records, count, &scratch);
+		size_t unique = (count + 1) / 2;
+		CHECK(order.items && order.items != scratch.items && order.count == unique && order.items[0].record_index == count - 1 && order_builds == before + 1,
+			"duplicate ports inflated the index or repeated a sort");
+		size_t raw = count * sizeof(*records);
+		size_t alignment = sizeof(route_srv_order) - sizeof(scratch.items);
+		size_t offset = (raw + alignment - 1) / alignment * alignment;
+		CHECK(allocation_size == offset + alignment + unique * sizeof(route_srv_item)
+			&& (const unsigned char *)order.items == (const unsigned char *)allocation_base + offset + offsetof(route_srv_order, items), "unexpected retained index size or location");
+	}
+	strcpy(records[0].target, "rollback.invalid");
+	resolver_cache_metrics_snapshot before, after;
+	CHECK(resolver_cache_metrics_get(cache, &before), "cannot read pre-failure reference counts");
+	fail_order_storage = true;
+	CHECK(endpoint_srv_publish(enabled, binding.srv_entry, 0, records, 1, 60, &now) && !fail_order_storage && route_resolution_destination_get(enabled->resolution, 0, &view)
+		&& view.result == ROUTE_RESOLUTION_DESTINATION_UNAVAILABLE && view.srv_records == NULL && view.target_count == 0
+		&& resolver_cache_metrics_get(cache, &after) && after.entries_current == before.entries_current, "failed index allocation leaked new A/AAAA entries or a partial answer");
+	CHECK(endpoint_srv_publish(enabled, binding.srv_entry, 0, records, 1, 60, &now) && route_resolution_destination_get(enabled->resolution, 0, &view)
+		&& view.target_count == 1 && view.srv_record_count == 1, "SRV replacement did not recover after allocation failure");
+	test_result = true;
+
+cleanup:
+	fail_order_storage = false;
+	fail_allocation = false;
+	route_endpoint_snapshot_destroy(&snapshot);
+	for (size_t i = 0; i < 3; i++) {
+		generations[i].cache = NULL;
+		endpoint_fixture_destroy(&generations[i]);
+	}
+	resolver_cache_destroy(cache);
+	free(records);
+	return test_result;
+}
+
 /* section: functions (exported) */
 void *__real_calloc(size_t count, size_t size);
+bool __real_route_srv_order_build(const dns_srv_record *records, size_t count, const uint8_t *mapping, route_srv_order *order);
 
 void *__wrap_calloc(size_t count, size_t size) {
 	if (fail_allocation) {
+		fail_allocation = false;
 		errno = ENOMEM;
 		return NULL;
 	}
 	allocation_count++;
 	allocation_size = count * size;
-	return __real_calloc(count, size);
+	allocation_base = __real_calloc(count, size);
+	return allocation_base;
 }
 
 resolver_supervisor_release_status __wrap_resolver_supervisor_entry_background_release(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now) {
@@ -805,6 +903,15 @@ const route_table *__wrap_route_generation_routes(const route_generation *genera
 	return fixture == NULL ? NULL : fixture->routes;
 }
 
+bool __wrap_route_srv_order_build(const dns_srv_record *records, size_t count, const uint8_t *mapping, route_srv_order *order) {
+	order_builds++;
+	if (fail_order_storage && mapping != NULL) {
+		fail_order_storage = false;
+		fail_allocation = true;
+	}
+	return __real_route_srv_order_build(records, count, mapping, order);
+}
+
 /* section: functions (entry point) */
 int main(void) {
 	int test_result = EXIT_FAILURE;
@@ -825,6 +932,7 @@ int main(void) {
 	CHECK(endpoint_test_srv_index(hosts), "route-endpoint SRV index tests failed");
 	CHECK(endpoint_test_srv_limit(hosts), "route-endpoint SRV limit tests failed");
 	CHECK(endpoint_test_srv_lookups(hosts), "route-endpoint SRV supplement tests failed");
+	CHECK(endpoint_test_srv_storage(hosts), "route-endpoint SRV storage tests failed");
 	test_result = EXIT_SUCCESS;
 
 cleanup:
