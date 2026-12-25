@@ -432,6 +432,66 @@ class MetricsReportTests(unittest.TestCase):
         self.assertIsNone(summary["completed"])
         self.assertIsNone(summary["completed_per_second"])
 
+    def test_compare_review_windows(self):
+        opts = ("--review", "--cadence", "900")
+        before, after = self.root / "before.json", self.root / "after.json"
+        for path, seq, increase in ((before, 2, 10), (after, 3, 40)):
+            frames = [periodic_batch(n) for n in range(1, seq + 1)]
+            frames[-1] = replace_fields(frames[-1], b" family=listener ", accepted_total=increase)
+            report = self.run_tool(b"".join(frames), extra=opts)
+            path.write_text(json.dumps(report))
+        files = [before, after]
+        report = self.run_tool(paths=files, extra=("--compare",))
+        rows = {row["metric"]: row for row in report["metrics"]}
+        self.assertEqual((rows["span_seconds"]["before"], rows["span_seconds"]["after"]), (900, 1800))
+        self.assertEqual((rows["accepted_per_hour"]["before"], rows["accepted_per_hour"]["after"]), (40, 80))
+        self.assertEqual((rows["accepted_per_hour"]["delta"], rows["accepted_per_hour"]["change_pct"]), (40, 100))
+        self.assertEqual(rows["delivery"]["before"], "INCOMPLETE")
+        self.assertIsNone(rows["refresh_completed_total"]["before"])
+        self.assertEqual(rows["missed_intervals"]["before"], 0)
+        self.assertIsNone(rows["missed_intervals"]["change_pct"])
+        self.assertIsNone(rows["delivery"]["delta"])
+        text = self.run_tool(paths=files, extra=("--compare",), format="text")
+        self.assertIn(b"helper_limit", text.stdout)
+        exported = self.run_tool(paths=files, extra=("--compare",), format="csv")
+        table = csv.DictReader(io.StringIO(exported.stdout.decode()))
+        self.assertEqual(table.fieldnames, ["metric", "before", "after", "delta", "change_pct"])
+        self.assertEqual(len(list(table)), len(rows))
+
+    def test_compare_samples_and_missing_values(self):
+        def connect(frame, ok, samples, total):
+            return extend_row(frame, b" family=route ", b" request_mode=short ", connect_ipv4_ok=ok, connect_ipv4_samples=samples, connect_ipv4_sum_us=total)
+        data = connect(periodic_batch(1), 0, 0, 0) + connect(periodic_batch(2), 2, 2, 5000) + connect(periodic_batch(3), 10, 10, 40000)
+        report = self.run_tool(data, extra=("--review",))
+        values = REPORT.comparison_values(report)
+        self.assertEqual(values["route/short.connect_ipv4_mean_ms"], 4)
+        self.assertEqual(values["helper_limit"], 2)
+        self.assertGreater(values["absent_counters"], 0)
+        values = REPORT.comparison_values(self.run_tool(BATCHES[2], extra=("--review",)))
+        self.assertIsNone(values["short_per_hour"])
+        self.assertIsNone(values["route/short.connect_ipv4_mean_ms"])
+
+    def test_compare_rejects_incompatible_inputs(self):
+        multiple = self.run_tool(extra=("--review",))
+        single = self.run_tool(BATCHES[2], extra=("--review",))
+        left, right = self.root / "left", self.root / "right"
+        left.write_text(json.dumps(single))
+        for other in (multiple, dict(single, mode="sessions"), dict(single, review_schema=2), dict(single, instances=[{}]), None):
+            right.write_text(json.dumps(other))
+            result = self.run_tool(paths=[left, right], extra=("--compare",), expected=2)
+            self.assertFalse(result.stdout)
+        single["instances"][0]["histograms"]["attempt_ms/a"]["mean"] = 42
+        right.write_text(json.dumps(single))
+        self.run_tool(paths=[left, right], extra=("--compare",), expected=2)
+        right.write_text("{")
+        self.run_tool(paths=[left, right], extra=("--compare",), expected=2)
+        self.run_tool(paths=[left], extra=("--compare",), expected=2)
+        for opts in (("--max-sessions", "5"), ("--review", "--max-sessions", "2"), ("--sessions", "--max-instances", "1")):
+            self.run_tool(extra=opts, expected=2)
+        for opts in (("--review",), ("--sessions",), ("--intervals",), ("--cadence", "900"), ("--instance", "102-2000-0"), ("--since", "2020-01-01T00:00:00Z"),
+                     ("--log-name", "x"), ("--max-instances", "1"), ("--max-sessions", "1")):
+            self.run_tool(paths=[left, left], extra=("--compare",) + opts, expected=2)
+
     def test_connect_latency_buckets(self):
         def frame(batch, samples, buckets):
             batch = extend_row(batch, b" family=route ", b" request_mode=short ", connect_ipv4_ok=samples, connect_ipv4_samples=samples, connect_ipv4_sum_us=samples * 1000,

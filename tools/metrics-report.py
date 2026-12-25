@@ -11,6 +11,7 @@ import gzip
 import io
 import ipaddress
 import json
+import math
 from pathlib import Path
 import re
 import shutil
@@ -939,6 +940,7 @@ class Report(Diagnostics):
             if self.review:
                 item["delivery"] = delivery_review(item, state, self.cadence)
                 item["backlog"] = state.backlog.result(item)
+                item["unavailable_counters"] = {label: "unknown" if label in state.peaks else "absent" for label, value in item["counter_deltas"].items() if value is None}
             for label, delta in item["counter_deltas"].items():
                 aggregate[label] = None if delta is None or aggregate.get(label, 0) is None else aggregate.get(label, 0) + delta
             instances.append(item)
@@ -1507,23 +1509,162 @@ def print_session_summary(result):
         print("{}: {}:{} {} {}".format(issue["severity"], issue.get("input", "-"), issue.get("line", "-"), issue["code"], issue["detail"]))
 
 
+def comparison_values(report):
+    """Flatten one review using fixed metrics and their original sample counts."""
+    if (not isinstance(report, dict) or report.get("mode") != "review" or any(type(report.get(k)) is not int or report[k] != 1 for k in ("report_schema", "review_schema"))
+            or not isinstance(report.get("instances"), list) or len(report["instances"]) != 1):
+        raise ValueError("expected a schema-1 review with exactly one instance")
+    item = report["instances"][0]
+    check, backlog = item["delivery"], item["backlog"]
+    if not isinstance(check["reasons"], list) or type(report["ok"]) is not bool or not isinstance(item["unavailable_counters"], dict):
+        raise ValueError("invalid review diagnostics")
+    if not INSTANCE.fullmatch(item["instance"]) or check["verdict"] not in ("PASS", "FAIL", "REVIEW", "INCOMPLETE"):
+        raise ValueError("invalid instance or verdict")
+    seconds = item["span_seconds"]
+    if seconds is not None and (type(seconds) not in (int, float) or not 0 <= seconds <= MAX_U64 / 1000 or 0 < seconds < 0.001):
+        raise ValueError("invalid window duration")
+    deltas = item["counter_deltas"]
+
+    def count(key):
+        value = deltas[key]
+        if value is not None and (type(value) is not int or not 0 <= value <= MAX_U64):
+            raise ValueError("invalid counter delta")
+        return value
+
+    def per_hour(key):
+        total = count(key)
+        return total * 3600 / seconds if total is not None and seconds else None
+
+    values = {"build": item["version"], "instance": item["instance"], "first_time": item["first"]["time"], "last_time": item["last"]["time"],
+              "delivery": check["verdict"], "delivery_reasons": " ".join(check["reasons"]), "cadence_seconds": check["cadence_seconds"],
+              "span_seconds": seconds, "helper_limit": item["limits"]["capacity/supervisor.helper_limit"],
+              "accepted_per_hour": per_hour("listener.accepted_total"), "short_per_hour": per_hour("route/short.requests_started"), "worker_per_hour": per_hour("route/worker.requests_started"),
+              "sampled_cache_entries_peak": item["sampled_gauge_peaks"]["capacity/storage.cache_entries_current"],
+              "input_errors": sum(report["errors"].values()), "input_warnings": sum(report["warnings"].values()),
+              "absent_counters": sum(reason == "absent" for reason in item["unavailable_counters"].values()),
+              "unknown_counters": sum(reason == "unknown" for reason in item["unavailable_counters"].values()),
+              "snapshots": item["complete_snapshots"], "sequence_gaps": item["sequence_gaps"], "accepted": count("listener.accepted_total")}
+    for key in DELIVERY:
+        values[key] = count("meta." + key)
+    for key in ("state", "worst_state", "peak_pending", "persistent_episodes", "stalled_episodes"):
+        values["backlog_" + key] = backlog[key]
+    for key in REFRESH_COUNTERS:
+        label = "capacity/supervisor." + key
+        values[key] = count(label)
+        values[key + "_per_hour"] = per_hour(label)
+
+    def timing(name):
+        # Verify the exported mean against its population, including missing
+        # or invalid bucket deltas. Never carry a mean across zero samples.
+        histogram = item["histograms"][name]
+        fields = {key: count("histogram/" + name + "." + key) for key in HISTOGRAM_FIELDS[name.split("/")[0]].split()}
+        total, samples = fields["sum_us"], fields["count"]
+        mean = total / samples / 1000 if samples and None not in fields.values() else None
+        if histogram["unit"] != "ms" or histogram["count"] != samples or histogram["mean"] != mean or histogram["sample_errors"] != fields["sample_errors"]:
+            raise ValueError("inconsistent latency summary")
+        for key in ("count", "sum_us", "sample_errors"):
+            values[name + "." + key] = fields[key]
+        values[name + ".mean"] = mean
+
+    for qtype in ("a", "aaaa", "srv"):
+        attempts = "attempt/" + qtype + ".dispatched"
+        values[attempts] = count(attempts)
+        values[attempts + "_per_hour"] = per_hour(attempts)
+        timing("attempt_ms/" + qtype)
+        for priority, fields in REFRESH_SUBSETS.items():
+            timing("dispatch_wait_ms/" + priority + "/" + qtype)
+            for field in fields:
+                label = "schedule/{}/{}.{}".format(priority, qtype, field)
+                values[label] = count(label)
+    for mode in ("short", "worker"):
+        prefix = "route/" + mode + "."
+        timing("route_ms/" + mode)
+        for key in ("requests_started", "resolution_waited", "outcome_ready", "outcome_timeout", "outcome_unavailable") + DIAL_FIELDS:
+            values[prefix + key] = count(prefix + key)
+        for key in FAILOVER_FIELDS:
+            values[prefix + key] = count("histogram/route_ms/" + mode + "." + key)
+        for family in ("ipv4", "ipv6"):
+            base = prefix + "connect_" + family + "_"
+            for outcome in CONNECT_OUTCOMES + ("samples", "sum_us"):
+                values[base + outcome] = count(base + outcome)
+            samples, total = values[base + "samples"], values[base + "sum_us"]
+            values[base + "mean_ms"] = total / samples / 1000 if samples and total is not None else None
+    return values
+
+
+def read_comparison(path):
+    try:
+        with ExitStack() as stack:
+            stream = sys.stdin if path == "-" else stack.enter_context(open(path, encoding="utf-8"))
+            report = json.load(stream)
+        values = comparison_values(report)
+        for key, value in values.items():
+            if value is None:
+                continue
+            if key in ("build", "instance", "first_time", "last_time", "delivery", "delivery_reasons", "backlog_state", "backlog_worst_state"):
+                if not isinstance(value, str) or not value.isprintable():
+                    raise ValueError("invalid review label")
+            elif type(value) not in (float, int) or not 0 <= value <= MAX_U64 * 3600000:
+                raise ValueError("invalid review number")
+        return values
+    except (AttributeError, IndexError, KeyError, TypeError, OverflowError, RecursionError, ValueError) as error:
+        raise ValueError("expected one compatible single-instance review JSON document per input") from error
+
+
+def compare_reports(args):
+    before, after = map(read_comparison, args.logs)
+    rows = []
+    for key, left in before.items():
+        right = after[key]
+        change = right - left if isinstance(left, (float, int)) and isinstance(right, (float, int)) else None
+        percent = change * 100 / left if change is not None and left else None
+        if percent is not None and not math.isfinite(percent):
+            raise ValueError("invalid percentage change in comparison")
+        rows.append({"metric": key, "before": left, "after": right, "delta": change, "change_pct": percent})
+    if args.format == "json":
+        json.dump({"mode": "compare", "report_schema": 1, "metrics": rows}, sys.stdout, indent=2, allow_nan=False)
+        print()
+    elif args.format == "csv":
+        writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    else:
+        print("Metric   Before -> After   (delta, change %)")
+        for row in rows:
+            print("{}   {} -> {}   ({}, {})".format(*(display(value) for value in row.values())))
+        print("Compare exposure and traffic mix before attributing changes to the build.")
+    return 0
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description=__doc__, epilog="Logrotate families are sorted oldest first; other inputs retain their supplied order. Exit: 0 valid report, 1 data errors, 2 usage/input error.")
     parser.add_argument("logs", nargs="+", help="log/gzip files, log directories, or '-' for stdin (plain or gzip)")
-    parser.add_argument("--log-name", default="access.log", help="base filename for directory scanning and explicit rotation ordering (default: access.log)")
+    parser.add_argument("--log-name", help="base filename for directory scanning and explicit rotation ordering (default: access.log)")
     parser.add_argument("--format", choices=("text", "json", "csv"), default="text")
-    parser.add_argument("--max-instances", type=int, default=1024, help="bound retained instance/startup state (default: 1024)")
+    parser.add_argument("--max-instances", type=int, help="bound retained instance/startup state (default: 1024)")
     parser.add_argument("--instance", help="select one complete Metrics instance ID")
     parser.add_argument("--since", type=parse_bound, help="inclusive start timestamp with time zone")
     parser.add_argument("--until", type=parse_bound, help="inclusive end timestamp with time zone")
     mode = parser.add_mutually_exclusive_group()
     parser.add_argument("--cadence", type=int, help="expected Metrics interval in seconds for --review (300 through 86400)")
+    mode.add_argument("--compare", action="store_true", help="compare two single-instance review JSON files in before/after order")
     mode.add_argument("--review", action="store_true", help="check seven-day delivery and summarize each selected Metrics window")
     mode.add_argument("--sessions", action="store_true", help="report LOGIN and TRANSFER worker sessions instead of aggregate Metrics")
     mode.add_argument("--intervals", action="store_true", help="compare consecutive complete Metrics snapshots within each instance")
-    parser.add_argument("--max-sessions", type=int, default=100000, help="bound retained session IDs with --sessions (default: 100000)")
+    parser.add_argument("--max-sessions", type=int, help="bound retained session IDs with --sessions (default: 100000)")
     args = parser.parse_args(argv)
+    if args.compare and (len(args.logs) != 2 or any(option is not None for option in (args.instance, args.since, args.until, args.log_name, args.max_instances, args.max_sessions))):
+        parser.error("--compare takes two review files and no log options")
+    if args.max_sessions is not None and not args.sessions:
+        parser.error("--max-sessions requires --sessions")
+    if args.max_instances is not None and args.sessions:
+        parser.error("--max-instances applies only to Metrics reports")
+    if args.log_name is None:
+        args.log_name = "access.log"
+    if args.max_instances is None:
+        args.max_instances = 1024
+    if args.max_sessions is None:
+        args.max_sessions = 100000
     if args.cadence is not None and (not args.review or not 300 <= args.cadence <= 86400):
         parser.error("--cadence requires --review and an interval of 300 through 86400 seconds")
     args.selection = None
@@ -1540,6 +1681,8 @@ def main(argv=None):
     if args.max_sessions <= 0:
         parser.error("--max-sessions must be positive")
     try:
+        if args.compare:
+            return compare_reports(args)
         paths = expand_inputs(args.logs, args.log_name)
         if args.intervals:
             return interval_report(paths, args)

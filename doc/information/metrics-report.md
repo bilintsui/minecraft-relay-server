@@ -76,6 +76,21 @@ A sequence gap, invalid counter, non-increasing uptime, reload or nonperiodic sn
 
 The report merges overlapping triples of the same pressure state into one episode. It keeps the worst observed state, counts of persistent and stalled episodes and the longest episode even after recovery. Each span uses its original first and latest observations. Pending and backoff changes are signed end-minus-start differences. Sample times bound the evidence. They cannot prove uninterrupted pressure, identify the bottleneck or establish cache freshness between samples.
 
+## Compare two reviews
+Save one instance per file. Select each window independently, especially across restarts.
+
+```sh
+python3 tools/metrics-report.py --review --cadence 900 --instance "$old_id" --format json older/ > before.json
+python3 tools/metrics-report.py --review --cadence 900 --instance "$new_id" --format json newer/ > after.json
+python3 tools/metrics-report.py --compare before.json after.json
+```
+
+`--compare` accepts two single-instance review JSON documents in before/after order. It accepts short windows and displays both verdicts. Apply Metrics selectors when creating the reviews. Compare build, coverage, enabled helper slots, traffic mix and sampled cache occupancy first. An enabled helper can be recovering. TCP accepts include later rejections. Short and worker rates use route starts. The sampled cache peak can miss activity between snapshots.
+
+The report compares counts and rates over each actual duration, DNS dispatch waits and attempts, refresh activity, route waits, connection outcomes and retries. Duration means use the corresponding sample counts. Concurrent operations can overlap. Check sample errors, denominators and differences in workload before drawing conclusions.
+
+JSON lists metrics with `before`, `after`, `delta` and `change_pct` values. CSV uses one row per metric. The delta is after minus before. A percentage requires a nonzero baseline. A measured zero remains zero. Unavailable values use `N/A` in text, JSON `null` or empty CSV cells. Each review identifies absent and unreliable counters in `unavailable_counters`.
+
 ## Interval reports
 Use `--intervals` to see when DNS attempts, refresh work, route waits and connection outcomes occurred. For a listener emitting every 900 seconds, two consecutive periodic snapshots normally cover 15 minutes. The first and last windows can be shorter.
 
