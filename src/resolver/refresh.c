@@ -24,6 +24,8 @@
 /* Scheduling budget */
 #define REFRESH_BATCH_LIMIT	16U
 #define REFRESH_BURST		8U
+#define REFRESH_CLEANUP_LIMIT	64U
+#define REFRESH_PERIODIC_SHARE	3U
 #define REFRESH_SUPPLEMENT_NAMES	4U
 #define REFRESH_TOKEN_MS	250U
 
@@ -59,9 +61,16 @@ typedef struct refresh_request {
 	struct timespec expires;
 	refresh_key *key;
 	struct refresh_request *by_owner;
+	struct refresh_request **owner_link;
 	struct refresh_request *by_key;
 	bool required;
 } refresh_request;
+/* At most one supplemental heap head can yield mid-scan. The checked prefix stays valid up to its earliest owner expiry. */
+typedef struct {
+	refresh_key *key;
+	refresh_request **link;
+	struct timespec expires;
+} refresh_scan;
 /* The listener allocates this pool only when a route enables refresh. Touch slots on demand. Each live key holds one cache reference, bounding the pool by the cache entry limit. */
 struct resolver_refresh {
 	refresh_key *buckets[RESOLVER_CACHE_ENTRY_LIMIT];
@@ -73,6 +82,8 @@ struct resolver_refresh {
 	size_t heap_size[REFRESH_CLASS_COUNT];
 	resolver_refresh_metrics metrics;
 	struct timespec refill;
+	refresh_scan scan;
+	unsigned periodic_streak;
 	unsigned tokens;
 	bool time_error;
 };
@@ -196,6 +207,9 @@ static refresh_key *refresh_heap_top(resolver_refresh *state, refresh_class heap
 }
 
 static void refresh_key_release(resolver_refresh *state, refresh_key *key) {
+	if (state->scan.key == key) {
+		state->scan = (refresh_scan){ 0 };
+	}
 	refresh_heap_remove(state, key);
 	refresh_key **link = refresh_bucket(state, key->entry);
 	while (*link != key) {
@@ -264,25 +278,40 @@ static bool refresh_refill(resolver_refresh *state, const struct timespec *now) 
 	return timeutil_add_milliseconds(&state->refill, tokens * REFRESH_TOKEN_MS, &state->refill);
 }
 
-static void refresh_requests_prune(resolver_refresh *state, refresh_key *key, const struct timespec *now, bool reconcile) {
-	refresh_request **link = &key->requests;
-	while (*link != NULL) {
-		refresh_request *request = *link;
-		if (now != NULL && (!reconcile || request->required) && timeutil_compare(now, &request->expires) < 0) {
-			if (reconcile) {
+/* Only the due-key pass can yield. Reconciliation rechecks the entire list, and publication or teardown clears it. */
+static bool refresh_requests_prune(resolver_refresh *state, refresh_key *key, const struct timespec *now, size_t *budget) {
+	refresh_scan scan = { .key = key, .link = &key->requests };
+	if (budget != NULL && state->scan.key == key && timeutil_compare(now, &state->scan.expires) < 0) {
+		scan = state->scan;
+	}
+	while (*scan.link != NULL) {
+		if (budget != NULL) {
+			if (*budget == 0) {
+				state->scan = scan;
+				return false;
+			}
+			(*budget)--;
+		}
+		refresh_request *request = *scan.link;
+		if (now != NULL && (budget != NULL || request->required) && timeutil_compare(now, &request->expires) < 0) {
+			if (budget == NULL) {
 				request->required = false;
 			}
-			link = &request->by_key;
+			refresh_deadline_reduce(&scan.expires, &request->expires);
+			scan.link = &request->by_key;
 			continue;
 		}
-		refresh_request **bucket = &state->requests[request->owner % RESOLVER_CACHE_ENTRY_LIMIT];
-		while (*bucket != request) {
-			bucket = &(*bucket)->by_owner;
+		*request->owner_link = request->by_owner;
+		if (request->by_owner != NULL) {
+			request->by_owner->owner_link = request->owner_link;
 		}
-		*bucket = request->by_owner;
-		*link = request->by_key;
+		*scan.link = request->by_key;
 		free(request);
 	}
+	if (budget != NULL || state->scan.key == key) {
+		state->scan = key->requests == NULL ? (refresh_scan){ 0 } : scan;
+	}
+	return true;
 }
 
 static void refresh_retry(resolver_refresh *state, refresh_key *key, const struct timespec *now) {
@@ -310,7 +339,7 @@ bool resolver_refresh_commit(resolver_refresh *state, resolver_supervisor *super
 		if (key->entry == NULL) {
 			continue;
 		}
-		refresh_requests_prune(state, key, now, true);
+		refresh_requests_prune(state, key, now, NULL);
 		bool eligible = key->eligible;
 		key->eligible = false;
 		key->periodic = key->required;
@@ -358,7 +387,7 @@ resolver_refresh *resolver_refresh_create(void) {
 void resolver_refresh_destroy(resolver_refresh *state) {
 	if (state != NULL) {
 		for (size_t i = 0; i < state->allocated; i++) {
-			refresh_requests_prune(state, &state->keys[i], NULL, false);
+			refresh_requests_prune(state, &state->keys[i], NULL, NULL);
 			resolver_cache_entry_release(state->keys[i].entry);
 		}
 		free(state);
@@ -389,6 +418,12 @@ void resolver_refresh_observe(void *context, resolver_cache_entry *entry, resolv
 		return;
 	}
 	if (event == RESOLVER_SUPERVISOR_REFRESH_DISPATCHED) {
+		/* The removed key retains its admission class until dispatch, even if an owner joins or leaves during EPOLLOUT. */
+		if (key->heap == REFRESH_SUPPLEMENTAL) {
+			state->periodic_streak = 0;
+		} else if (state->periodic_streak < REFRESH_PERIODIC_SHARE) {
+			state->periodic_streak++;
+		}
 		/* An atomic send may have waited for EPOLLOUT. Refill up to actual dispatch before charging it. */
 		if (!refresh_refill(state, now)) {
 			state->time_error = true;
@@ -398,7 +433,7 @@ void resolver_refresh_observe(void *context, resolver_cache_entry *entry, resolv
 		return;
 	}
 	if (event != RESOLVER_SUPERVISOR_REFRESH_DEFERRED && event != RESOLVER_SUPERVISOR_REFRESH_PRESSURE) {
-		refresh_requests_prune(state, key, NULL, false);
+		refresh_requests_prune(state, key, NULL, NULL);
 		if (key->interest) {
 			uint64_t *counter = event == RESOLVER_SUPERVISOR_REFRESH_FAILED ? &state->metrics.failed_total : &state->metrics.completed_total;
 			(void)metrics_counter_add(counter, 1, &state->metrics.saturation_total);
@@ -453,31 +488,34 @@ bool resolver_refresh_process(resolver_refresh *state, resolver_supervisor *supe
 		errno = EOVERFLOW;
 		return false;
 	}
-	for (size_t calls = 0; ; calls++) {
-		refresh_key *key = refresh_heap_top(state, REFRESH_PERIODIC);
+	size_t calls = 0, cleanup = REFRESH_CLEANUP_LIMIT;
+	while (true) {
+		refresh_key *periodic = refresh_heap_top(state, REFRESH_PERIODIC);
 		refresh_key *supplement = refresh_heap_top(state, REFRESH_SUPPLEMENTAL);
-		if (supplement != NULL && (key == NULL || refresh_before(supplement, key))) {
-			key = supplement;
-		}
-		if (key == NULL) {
-			break;
-		}
-		if (calls == REFRESH_BATCH_LIMIT || timeutil_compare(&key->due, now) > 0) {
-			refresh_deadline_reduce(deadline, &key->due);
-			break;
-		}
-		if (key->heap == REFRESH_SUPPLEMENTAL) {
-			refresh_requests_prune(state, key, now, false);
-			if (key->requests == NULL) {
-				if (key->periodic) {
-					refresh_heap_set(state, key, &key->due);
-				} else {
-					refresh_key_release(state, key);
-				}
-				continue;
+		bool renewal_due = periodic != NULL && timeutil_compare(&periodic->due, now) <= 0;
+		bool backup_due = supplement != NULL && timeutil_compare(&supplement->due, now) <= 0;
+		bool use_backup = backup_due && (!renewal_due || state->periodic_streak == REFRESH_PERIODIC_SHARE);
+		if (calls == REFRESH_BATCH_LIMIT || (!renewal_due && !backup_due) || (use_backup && !refresh_requests_prune(state, supplement, now, &cleanup))) {
+			/* Quota yields immediately resume runnable work. Blocked admissions below have independent wake-ups. */
+			if (periodic != NULL) {
+				refresh_deadline_reduce(deadline, &periodic->due);
 			}
+			if (supplement != NULL) {
+				refresh_deadline_reduce(deadline, &supplement->due);
+			}
+			break;
+		}
+		refresh_key *key = use_backup ? supplement : periodic;
+		if (use_backup && key->requests == NULL) {
+			if (key->periodic) {
+				refresh_heap_set(state, key, &key->due);
+			} else {
+				refresh_key_release(state, key);
+			}
+			continue;
 		}
 		/* Admission can dispatch or fail synchronously. Establish ownership before the observer runs. */
+		calls++;
 		refresh_heap_remove(state, key);
 		key->interest = true;
 		resolver_supervisor_schedule_status status;
@@ -500,7 +538,7 @@ bool resolver_refresh_process(resolver_refresh *state, resolver_supervisor *supe
 		}
 		key->interest = false;
 		if (status == RESOLVER_SUPERVISOR_SCHEDULE_FRESH) {
-			refresh_requests_prune(state, key, NULL, false);
+			refresh_requests_prune(state, key, NULL, NULL);
 			refresh_next(state, key, now);
 		} else if (status == RESOLVER_SUPERVISOR_SCHEDULE_COMPLETE) {
 			/* Publication was already observed. Preserve retry history and let other keys progress while the listener drains this completion. */
@@ -601,9 +639,16 @@ bool resolver_refresh_supplement(resolver_refresh *state, const resolver_cache_e
 			free(request);
 			continue;
 		}
-		*request = (refresh_request){ .owner = id, .name = name, .expires = expires, .key = key, .by_key = key->requests, .by_owner = *bucket };
+		*request = (refresh_request){ .owner = id, .name = name, .expires = expires, .key = key, .by_key = key->requests, .by_owner = *bucket, .owner_link = bucket };
 		key->requests = request;
+		if (*bucket != NULL) {
+			(*bucket)->owner_link = &request->by_owner;
+		}
 		*bucket = request;
+		if (state->scan.key == key) {
+			/* This newly validated owner precedes the cursor. Include it in the prefix validity bound. */
+			refresh_deadline_reduce(&state->scan.expires, &expires);
+		}
 		if (!key->interest && key->heap_index == SIZE_MAX) {
 			key->suspended = false;
 			refresh_heap_set(state, key, now);
