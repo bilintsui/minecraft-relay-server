@@ -195,21 +195,21 @@ bool listener_refresh_supplement(listener_context *context, const route_endpoint
 		return true;
 	}
 	route_srv_order scratch;
-	const route_srv_order *order = route_resolution_destination_srv_order(context->route_resolution, index, owner.srv_records, owner.srv_record_count, &scratch);
-	if (order == NULL || order->identity != progress->order || endpoint->srv_position >= order->count) {
+	route_srv_order_view order = route_resolution_destination_srv_order(context->route_resolution, index, owner.srv_records, owner.srv_record_count, &scratch);
+	if (order.items == NULL || order.identity != progress->order || endpoint->srv_position >= order.count) {
 		return true;
 	}
-	const dns_srv_record *primary = &owner.srv_records[order->items[endpoint->srv_position].record_index];
+	const dns_srv_record *primary = &owner.srv_records[order.items[endpoint->srv_position].record_index];
 	if (primary->port != endpoint->port || strcmp(primary->target, endpoint->target_name) != 0) {
 		return true;
 	}
 	/* Only future selections may benefit. Never attach a new dependency to this waiter. */
 	for (size_t i = 0; i < progress->supplement_count; i++) {
 		size_t position = progress->supplements[i];
-		if (position <= endpoint->srv_position || position >= order->count) {
+		if (position <= endpoint->srv_position || position >= order.count) {
 			continue;
 		}
-		const route_srv_item *item = &order->items[position];
+		const route_srv_item *item = &order.items[position];
 		const dns_srv_record *record = &owner.srv_records[item->record_index];
 		route_resolution_target_view target;
 		if (record->port == 0 || !route_resolution_destination_target_get(context->route_resolution, index, item->target_index, &target) || target.source != ROUTE_RESOLUTION_TARGET_DNS) {

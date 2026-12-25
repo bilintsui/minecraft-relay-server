@@ -33,6 +33,11 @@ typedef struct {
 	size_t count;
 	route_srv_item items[DNS_SRV_RECORD_LIMIT];
 } route_srv_order;
+typedef struct {
+	uint64_t identity;
+	size_t count;
+	const route_srv_item *items;
+} route_srv_order_view;
 
 /* section: functions (exported) */
 /* A NULL mapping leaves target_index unbound for an event-local answer. */

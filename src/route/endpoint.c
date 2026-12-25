@@ -378,17 +378,17 @@ static route_endpoint_address_status route_endpoint_target_select(const route_re
 static route_endpoint_select_status route_endpoint_srv_select(const route_resolution *resolution, const route_view *route, const resolver_cache_view *view, sa_family_t family,
 	const struct timespec *now, const route_endpoint_overlay *overlays, route_endpoint_progress *progress, route_endpoint_requirements *requirements, route_endpoint_snapshot *result) {
 	route_srv_order scratch;
-	const route_srv_order *order = route_resolution_destination_srv_order(resolution, route->destination_index, view->srv_records, view->srv_record_count, &scratch);
-	if (order == NULL) {
+	route_srv_order_view order = route_resolution_destination_srv_order(resolution, route->destination_index, view->srv_records, view->srv_record_count, &scratch);
+	if (order.items == NULL) {
 		return ROUTE_ENDPOINT_SELECT_BAD_ARGUMENT;
 	}
 	route_endpoint_progress local = { 0 };
 	if (progress == NULL) {
 		progress = &local;
 	}
-	if (order->identity != progress->order) {
+	if (order.identity != progress->order) {
 		memset(progress, 0, sizeof(*progress));
-		progress->order = order->identity;
+		progress->order = order.identity;
 	}
 	bool listed[DNS_SRV_RECORD_LIMIT] = { false };
 	bool selected = false;
@@ -396,8 +396,8 @@ static route_endpoint_select_status route_endpoint_srv_select(const route_resolu
 	size_t backup_count = 0;
 	route_endpoint_backup backups[DNS_SRV_RECORD_LIMIT - 1];
 	route_endpoint_snapshot backup = { 0 };
-	for (size_t i = 0; i < order->count; i++) {
-		const route_srv_item *item = &order->items[i];
+	for (size_t i = 0; i < order.count; i++) {
+		const route_srv_item *item = &order.items[i];
 		if (!selected && progress->skipped[item->name_position]) {
 			continue;
 		}

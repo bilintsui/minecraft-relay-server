@@ -574,11 +574,11 @@ static bool endpoint_test_srv_failover(const hosts_table *hosts) {
 	CHECK(endpoint_fixture_build(&fixture, hosts, &now) && endpoint_binding_get(&fixture, "failover", &binding, &destination)
 		&& endpoint_srv_publish(&fixture, binding.srv_entry, destination, records, count, 30, &now)
 		&& endpoint_target_get(&fixture, destination, "primary.target", &primary) && endpoint_target_get(&fixture, destination, "cold.target", &cold), "cannot prepare ordered SRV targets");
-	const route_srv_order *order = route_resolution_destination_srv_order(fixture.resolution, destination, records, count, &scratch);
-	CHECK(order != NULL && order != &scratch && order->count == 6 && order->items[0].record_index == 6 && order->items[1].record_index == 5 && order->items[2].record_index == 1
-		&& order->items[3].record_index == 2 && order->items[4].record_index == 4 && order->items[5].record_index == 0, "cached SRV order lost stable ranking or canonical deduplication");
-	CHECK(order->items[2].target_index == order->items[4].target_index && order->items[2].name_position == order->items[4].name_position
-		&& order->items[2].target_index != order->items[3].target_index, "shared names did not preserve distinct port and progress positions");
+	route_srv_order_view order = route_resolution_destination_srv_order(fixture.resolution, destination, records, count, &scratch);
+	CHECK(order.items != NULL && order.items != scratch.items && order.count == 6 && order.items[0].record_index == 6 && order.items[1].record_index == 5 && order.items[2].record_index == 1
+		&& order.items[3].record_index == 2 && order.items[4].record_index == 4 && order.items[5].record_index == 0, "cached SRV order lost stable ranking or canonical deduplication");
+	CHECK(order.items[2].target_index == order.items[4].target_index && order.items[2].name_position == order.items[4].name_position
+		&& order.items[2].target_index != order.items[3].target_index, "shared names did not preserve distinct port and progress positions");
 	CHECK(endpoint_select((route_generation *)&fixture, "failover", &now, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_PENDING && snapshot.port == 25565,
 		"cold primary bypassed interactive resolution");
 	CHECK(endpoint_address_publish(primary.ipv4_entry, ipv4, 2, 30, &now) && endpoint_address_publish(primary.ipv6_entry, ipv6, 2, 30, &now)
@@ -636,12 +636,12 @@ static bool endpoint_test_srv_index(const hosts_table *hosts) {
 	bool test_result = false;
 	CHECK(endpoint_fixture_build(&fixture, hosts, &now) && endpoint_binding_get(&fixture, "failover", &binding, &destination)
 		&& endpoint_srv_publish(&fixture, binding.srv_entry, destination, records, count, 30, &now), "cannot prepare SRV order index");
-	const route_srv_order *order = route_resolution_destination_srv_order(fixture.resolution, destination, records, count, &scratch);
-	CHECK(order && order != &scratch && order->items[0].target_index == 1 && order->items[1].target_index == 0 && order->items[2].name_position == 1,
+	route_srv_order_view order = route_resolution_destination_srv_order(fixture.resolution, destination, records, count, &scratch);
+	CHECK(order.items && order.items != scratch.items && order.items[0].target_index == 1 && order.items[1].target_index == 0 && order.items[2].name_position == 1,
 		"sorted record positions were confused with target or shared-name indices");
-	uint64_t identity = order->identity;
+	uint64_t identity = order.identity;
 	records[0].record_ttl = 123;
-	CHECK(route_resolution_destination_srv_order(fixture.resolution, destination, records, count, &scratch) == order, "TTL changes invalidated a matching order");
+	CHECK(route_resolution_destination_srv_order(fixture.resolution, destination, records, count, &scratch).items == order.items, "TTL changes invalidated a matching order");
 	records[0].priority = 1;
 	records[0].weight = 9;
 	records[1].port = 26004;
@@ -654,11 +654,11 @@ static bool endpoint_test_srv_index(const hosts_table *hosts) {
 		"transient order replaced the stored owner index");
 	route_endpoint_snapshot_destroy(&snapshot);
 	strcpy(records[0].target, "192.0.2.51");
-	CHECK(route_resolution_destination_srv_order(fixture.resolution, destination, records, count, &scratch) == &scratch
+	CHECK(route_resolution_destination_srv_order(fixture.resolution, destination, records, count, &scratch).items == scratch.items
 		&& scratch.items[0].target_index == DNS_SRV_RECORD_LIMIT, "unobserved target was mapped to another name");
 	CHECK(endpoint_srv_publish(&fixture, binding.srv_entry, destination, records, count, 30, &now), "cannot replace same-length SRV answer");
 	order = route_resolution_destination_srv_order(fixture.resolution, destination, records, count, &scratch);
-	CHECK(order && order != &scratch && order->identity != identity && order->items[0].target_index == 0 && order->items[2].target_index == 2
+	CHECK(order.items && order.items != scratch.items && order.identity != identity && order.items[0].target_index == 0 && order.items[2].target_index == 2
 		&& endpoint_select((route_generation *)&fixture, "failover", &now, &inbound, &snapshot) == ROUTE_ENDPOINT_SELECT_OK
 		&& endpoint_address_equal(&snapshot.address, AF_INET, "192.0.2.51"), "replacement reused an old target index at identical completion time");
 	test_result = true;
