@@ -52,6 +52,11 @@ typedef struct {
 
 /* section: global variables */
 static route_activity_pool activity_pool;
+static size_t allocation_count;
+static size_t entry_array_count;
+static size_t entry_array_length;
+static size_t fail_allocation;
+static size_t override_entry_count;
 static size_t resolution_release_count;
 static resolver_cache_entry *resolution_release_entries[16];
 static uint64_t resolution_release_entry_ids[16];
@@ -198,6 +203,53 @@ static bool resolution_srv_publish(resolver_cache_entry *entry, const char *cons
 	resolver_cache_publish_status status = resolver_cache_entry_publish_srv(entry, DNS_SRV_LOOKUP_OK, completed_at, &result);
 	dns_srv_result_destroy(&result);
 	return status == (ttl == 0 ? RESOLVER_CACHE_PUBLISH_TRANSIENT : RESOLVER_CACHE_PUBLISH_STORED);
+}
+
+static bool resolution_static_build(const hosts_table *hosts, const char *json, size_t keys, size_t *allocations) {
+	bool test_result = false;
+	conf config = { 0 };
+	resolver_cache *cache = resolver_cache_create(NULL);
+	route_bindings *bindings = NULL;
+	route_resolution *resolution = NULL;
+	route_table *routes = NULL;
+	const struct timespec now = { .tv_sec = 100 };
+	CHECK(cache != NULL && resolution_bindings_build(json, hosts, cache, &config, &routes, &bindings), "static entry fixture failed");
+	CHECK(route_bindings_entry_count(bindings) == keys, "incorrect number of unique bound keys");
+	entry_array_length = keys;
+	entry_array_count = 0;
+	size_t start = allocation_count;
+	CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK, "static entry build failed");
+	*allocations = allocation_count - start;
+	CHECK(entry_array_count == (keys == 0 ? 0U : 1U), "expected one array for nonempty bindings and none for numeric routes");
+	route_resolution_destroy(resolution);
+	resolution = NULL;
+	for (size_t i = 1; i <= *allocations; i++) {
+		fail_allocation = allocation_count + i;
+		CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_MEMORY && resolution == NULL, "allocation failure exposed a coordinator");
+		CHECK(resolution_cache_entry_count(cache) == keys, "failed build released a borrowed key");
+	}
+	fail_allocation = 0;
+	/* A missing last binding forces rollback after indexing all preceding slots. */
+	override_entry_count = keys + 1;
+	CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_MEMORY && resolution == NULL, "incomplete bindings exposed a coordinator");
+	override_entry_count = SIZE_MAX;
+	start = allocation_count;
+	CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_MEMORY && resolution == NULL && start == allocation_count,
+		"entry array overflow reached allocation");
+	override_entry_count = 0;
+	CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK, "could not reuse bindings after a failed build");
+	test_result = true;
+
+cleanup:
+	fail_allocation = 0;
+	override_entry_count = 0;
+	route_resolution_destroy(resolution);
+	route_bindings_destroy(bindings);
+	route_table_destroy(routes);
+	cJSON_Delete(config.proxy);
+	bool released = cache != NULL && resolution_cache_entry_count(cache) == 0;
+	resolver_cache_destroy(cache);
+	return test_result && released;
 }
 
 static bool resolution_test_arguments(const hosts_table *hosts) {
@@ -765,7 +817,33 @@ cleanup:
 	return test_result;
 }
 
+static bool resolution_test_static_entries(const hosts_table *hosts) {
+	static const char names[] = "["
+		"{\"vhost\":[\"one\",\"alias\"],\"address\":\"one.example\",\"port\":25565},"
+		"{\"vhost\":[\"other-port\"],\"address\":\"one.example\",\"port\":25566},"
+		"{\"vhost\":[\"two\"],\"address\":\"two.example\",\"port\":25565}"
+	"]";
+	static const char address[] = "[{\"vhost\":[\"local\"],\"address\":\"192.0.2.1\",\"port\":25565}]";
+	size_t dns;
+	size_t numeric;
+	return resolution_static_build(hosts, names, 4, &dns) && resolution_static_build(hosts, address, 0, &numeric) && dns == numeric + 1;
+}
+
 /* section: functions (exported) */
+void *__real_calloc(size_t count, size_t size);
+size_t __real_route_bindings_entry_count(const route_bindings *bindings);
+
+void *__wrap_calloc(size_t count, size_t size) {
+	if (++allocation_count == fail_allocation) {
+		errno = ENOMEM;
+		return NULL;
+	}
+	if (count == entry_array_length && size > sizeof(void *)) {
+		entry_array_count++;
+	}
+	return __real_calloc(count, size);
+}
+
 resolver_supervisor_release_status __wrap_resolver_supervisor_entry_background_release(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now) {
 	if (supervisor != resolution_schedule_supervisor || entry == NULL || now == NULL || now->tv_sec != resolution_schedule_time.tv_sec
 		|| now->tv_nsec != resolution_schedule_time.tv_nsec || resolution_release_count >= sizeof(resolution_release_entries) / sizeof(resolution_release_entries[0])) {
@@ -788,6 +866,10 @@ resolver_supervisor_schedule_status __wrap_resolver_supervisor_entry_schedule(re
 	return resolution_schedule_fixtures[resolution_schedule_fixture_index++].status;
 }
 
+size_t __wrap_route_bindings_entry_count(const route_bindings *bindings) {
+	return override_entry_count != 0 ? override_entry_count : __real_route_bindings_entry_count(bindings);
+}
+
 /* section: functions (entry point) */
 int main(void) {
 	int test_result = EXIT_FAILURE;
@@ -807,6 +889,7 @@ int main(void) {
 	CHECK(resolution_test_schedule_statuses(hosts), "route-resolution schedule-status tests failed");
 	CHECK(resolution_test_shared_targets(hosts), "route-resolution shared-target tests failed");
 	CHECK(resolution_test_srv_terminals(hosts), "route-resolution SRV terminal tests failed");
+	CHECK(resolution_test_static_entries(hosts), "route-resolution static entry tests failed");
 	test_result = EXIT_SUCCESS;
 
 cleanup:

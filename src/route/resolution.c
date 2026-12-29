@@ -103,6 +103,7 @@ struct route_resolution {
 	route_prewarmer prewarmer;
 	const route_bindings *bindings;
 	route_resolution_entry *srv_published;
+	route_resolution_entry *static_entries;
 	route_resolution_target **target_buckets;
 	size_t terminal_destination_count;
 };
@@ -361,7 +362,7 @@ static void route_resolution_release_target_arrays(route_resolution_target_set *
 	free(targets->targets);
 }
 
-/* During whole-generation teardown, the two owning tables suffice. No dependency needs to unlink or rehash a cache entry. */
+/* The entry index mixes slots in the static array with individually allocated dynamic entries. */
 static void route_resolution_resources_destroy(route_resolution *resolution, bool release_entries) {
 	if (resolution == NULL) {
 		return;
@@ -382,15 +383,18 @@ static void route_resolution_resources_destroy(route_resolution *resolution, boo
 		route_resolution_entry *entry = resolution->buckets == NULL ? NULL : resolution->buckets[bucket];
 		while (entry != NULL) {
 			route_resolution_entry *next = entry->hash_next;
-			if (release_entries && entry->owned) {
-				resolver_cache_entry_release(entry->cache_entry);
+			if (entry->owned) {
+				if (release_entries) {
+					resolver_cache_entry_release(entry->cache_entry);
+				}
+				free(entry);
 			}
-			free(entry);
 			entry = next;
 		}
 	}
 	free(resolution->buckets);
 	free(resolution->destinations);
+	free(resolution->static_entries);
 	free(resolution->target_buckets);
 	free(resolution);
 }
@@ -901,7 +905,8 @@ route_resolution_build_status route_resolution_build(const route_bindings *bindi
 		return ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT;
 	}
 	size_t destination_count = route_bindings_destination_count(bindings);
-	if (destination_count > 0 && destination_count > SIZE_MAX / sizeof(route_resolution_destination)) {
+	size_t entry_count = route_bindings_entry_count(bindings);
+	if (destination_count > SIZE_MAX / sizeof(route_resolution_destination) || entry_count > SIZE_MAX / sizeof(route_resolution_entry)) {
 		return ROUTE_RESOLUTION_BUILD_MEMORY;
 	}
 	route_resolution *resolution = calloc(1, sizeof(*resolution));
@@ -920,18 +925,21 @@ route_resolution_build_status route_resolution_build(const route_bindings *bindi
 		route_resolution_destroy(resolution);
 		return ROUTE_RESOLUTION_BUILD_MEMORY;
 	}
-	for (size_t entry_index = 0; entry_index < route_bindings_entry_count(bindings); entry_index++) {
+	/* Bindings already deduplicate cache keys. Index every static slot before expanding any warm SRV answer. */
+	if (entry_count > 0) {
+		resolution->static_entries = calloc(entry_count, sizeof(*resolution->static_entries));
+		if (resolution->static_entries == NULL) {
+			route_resolution_destroy(resolution);
+			return ROUTE_RESOLUTION_BUILD_MEMORY;
+		}
+	}
+	for (size_t entry_index = 0; entry_index < entry_count; entry_index++) {
 		resolver_cache_entry *cache_entry = NULL;
 		if (!route_bindings_entry_get(bindings, entry_index, &cache_entry) || route_resolution_entry_find(resolution, cache_entry) != NULL) {
 			route_resolution_destroy(resolution);
 			return ROUTE_RESOLUTION_BUILD_MEMORY;
 		}
-		route_resolution_entry *entry = calloc(1, sizeof(*entry));
-		if (entry == NULL) {
-			route_resolution_destroy(resolution);
-			return ROUTE_RESOLUTION_BUILD_MEMORY;
-		}
-		route_resolution_entry_insert(resolution, entry, cache_entry);
+		route_resolution_entry_insert(resolution, &resolution->static_entries[entry_index], cache_entry);
 	}
 	for (size_t destination_index = 0; destination_index < destination_count; destination_index++) {
 		route_binding_view binding;
@@ -988,14 +996,8 @@ route_resolution_build_status route_resolution_build(const route_bindings *bindi
 		route_resolution_dependency_link(entry, &destination->owner_dependencies[0]);
 	}
 	route_prewarmer_reset(&resolution->prewarmer, bindings);
-	for (size_t entry_index = 0; entry_index < route_bindings_entry_count(bindings); entry_index++) {
-		resolver_cache_entry *cache_entry = NULL;
-		if (!route_bindings_entry_get(bindings, entry_index, &cache_entry)) {
-			route_resolution_destroy(resolution);
-			return ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT;
-		}
-		route_resolution_entry *entry = route_resolution_entry_find(resolution, cache_entry);
-		if (entry == NULL || route_resolution_entry_fresh_observe(resolution, entry, now, NULL) != ROUTE_RESOLUTION_OPERATION_OK) {
+	for (size_t entry_index = 0; entry_index < entry_count; entry_index++) {
+		if (route_resolution_entry_fresh_observe(resolution, &resolution->static_entries[entry_index], now, NULL) != ROUTE_RESOLUTION_OPERATION_OK) {
 			route_resolution_destroy(resolution);
 			return ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT;
 		}
