@@ -360,9 +360,10 @@ class MetricsReportTests(unittest.TestCase):
         self.assertIn("sequence_gap", report["instances"][0]["delivery"]["reasons"])
 
     @staticmethod
-    def backlog_frame(seq, pending, completed=0, failed=0, backoff=0, **meta):
+    def backlog_frame(seq, pending, completed=0, failed=0, backoff=0, transient=None, **meta):
+        extension = {} if transient is None else {"refresh_transient_current": transient}
         return extend_row(periodic_batch(seq, **meta), b" scope=supervisor ", interests_refresh_current=1, refresh_entries_current=16384,
-                          refresh_pending_current=pending, refresh_backoff_current=backoff, refresh_completed_total=completed, refresh_failed_total=failed)
+                          refresh_pending_current=pending, refresh_backoff_current=backoff, refresh_completed_total=completed, refresh_failed_total=failed, **extension)
 
     def backlog_summary(self, data, expected=0):
         instance, = self.run_tool(data, expected=expected, extra=("--review", "--cadence", "900"))["instances"]
@@ -445,6 +446,45 @@ class MetricsReportTests(unittest.TestCase):
         self.assertEqual(summary["state"], "unknown")
         self.assertIsNone(summary["completed"])
         self.assertIsNone(summary["completed_per_second"])
+
+    def test_review_transient_wait_is_separate_from_backlog(self):
+        old = b"".join(self.backlog_frame(i, 0) for i in (1, 2, 3))
+        data = b"".join(self.backlog_frame(i, 0, transient=i) for i in (1, 2, 3))
+        data += self.backlog_frame(4, 0, transient=0, reason="shutdown")
+        legacy = self.backlog_summary(old)
+        self.assertIsNone(legacy["transient"])
+        summary = self.backlog_summary(data)
+        self.assertEqual((summary["state"], summary["last_seq"], summary["backoff"], summary["transient"]), ("clear", 3, 0, 3))
+        self.assertEqual(summary["latest_window"], legacy["latest_window"])
+        for log, value, cell in ((old, b"N/A", ""), (data, b"3", "3")):
+            self.assertIn(b"backoff=0 transient=" + value, self.run_tool(log, extra=("--review",), format="text").stdout)
+            row, = csv.DictReader(io.StringIO(self.run_tool(log, extra=("--review",), format="csv").stdout.decode()))
+            self.assertEqual(row["backlog_transient"], cell)
+
+    def test_compare_transient_waits_with_legacy_reviews(self):
+        left, right = self.root / "before.json", self.root / "after.json"
+        review = self.run_tool(self.backlog_frame(1, 0, transient=0), extra=("--review",))
+        backlog = review["instances"][0]["backlog"]
+        self.assertEqual(backlog.pop("transient"), 0)
+        left.write_text(json.dumps(review))
+        backlog["transient"] = 2
+        right.write_text(json.dumps(review))
+
+        def compare(paths):
+            rows = self.run_tool(paths=paths, extra=("--compare",))["metrics"]
+            row, = (row for row in rows if row["metric"] == "backlog_transient")
+            return tuple(row[k] for k in ("before", "after", "delta", "change_pct"))
+
+        self.assertEqual(compare([left, right]), (None, 2, None, None))
+        self.assertEqual(compare([right, left]), (2, None, None, None))
+        for value in (None, 0, 4):
+            backlog["transient"] = value
+            left.write_text(json.dumps(review))
+            self.assertEqual(compare([left, right]), (value, 2, None if value is None else 2 - value, -50 if value else None))
+        for value in (False, -1, 1.5, "1", REPORT.MAX_U64 + 1):
+            backlog["transient"] = value
+            left.write_text(json.dumps(review))
+            self.assertFalse(self.run_tool(paths=[left, right], extra=("--compare",), expected=2).stdout)
 
     def test_compare_review_windows(self):
         opts = ("--review", "--cadence", "900")
@@ -582,6 +622,40 @@ class MetricsReportTests(unittest.TestCase):
             self.assertEqual(self.run_tool(first + invalid, expected=1)["errors"]["invalid_refresh_delta"], 1)
         for selector, key in ((background, "refresh_joined"), (interactive, "refresh_started"), (interactive, "refresh_coalesced"), (b" scope=supervisor ", "refresh_entries_current")):
             self.assertEqual(self.run_tool(replace_fields(last, selector, **{key: 1}), expected=1)["errors"]["invariant_violation"], 1)
+
+    def test_transient_gauge_with_mixed_rotations(self):
+        old = self.backlog_frame(1, 0)
+        new = self.backlog_frame(2, 0, transient=3) + self.backlog_frame(3, 0, transient=0)
+        paths = [self.root / "access.log.1.gz", self.root / "access.log"]
+        paths[0].write_bytes(gzip.compress(old))
+        paths[1].write_bytes(new)
+        result = self.run_tool(paths=paths, extra=("--intervals",))
+        label = "capacity/supervisor.refresh_transient_current"
+        item, = result["instances"]
+        self.assertEqual((item["current"][label], item["sampled_gauge_peaks"][label]), (0, 3))
+        self.assertNotIn(label, item["counter_deltas"])
+        self.assertNotIn(label, result["aggregate_counter_deltas"])
+        first, second = result["intervals"]
+        self.assertIsNone(first["gauge_changes"][label])
+        self.assertEqual(second["gauge_changes"][label], -3)
+        self.assertIn(b"transient=0", self.run_tool(paths=paths, extra=("--intervals",), format="text").stdout)
+        for log, value, cell in ((old, b"N/A", ""), (new, b"0", "0")):
+            self.assertIn(b"refresh_transient_current=" + value, self.run_tool(log, format="text").stdout)
+            row, = csv.DictReader(io.StringIO(self.run_tool(log, format="csv").stdout.decode()))
+            self.assertEqual(row["capacity_supervisor_refresh_transient_current"], cell)
+
+    def test_transient_ownership_and_wire_order(self):
+        selector = b" scope=supervisor "
+        for transient, total in ((None, 4), (2, 6)):
+            valid = replace_fields(self.backlog_frame(1, 2, backoff=1, transient=transient), selector, refresh_entries_current=total)
+            self.run_tool(valid)
+            invalid = replace_fields(valid, selector, refresh_entries_current=total - 1)
+            self.assertEqual(self.run_tool(invalid, expected=1)["errors"]["invariant_violation"], 1)
+        frame = self.backlog_frame(1, 0, transient=1)
+        reordered = frame.replace(b"refresh_failed_total=0 refresh_transient_current=1", b"refresh_transient_current=1 refresh_failed_total=0")
+        for invalid, issue in ((reordered, "invalid_optional_order"), (extend_row(frame, selector, refresh_transient_current=2), "duplicate_keys"),
+                               (replace_fields(frame, selector, refresh_transient_current=REPORT.MAX_U64 + 1), "invalid_numeric_or_reason")):
+            self.assertEqual(self.run_tool(invalid, expected=1)["errors"][issue], 1)
 
     def test_multiple_address_results(self):
         for mode in ("short", "worker"):

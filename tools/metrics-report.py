@@ -97,6 +97,7 @@ DIAL_SUBSETS = (("dial_fallback_ok", "dial_multiple"), ("srv_failover_started", 
                 ("srv_failover_ok", "srv_failover_started"), ("srv_failover_ok", "dial_fallback_ok"))
 REFRESH_GAUGES = ("interests_refresh_current", "refresh_entries_current", "refresh_pending_current", "refresh_backoff_current")
 REFRESH_COUNTERS = ("refresh_completed_total", "refresh_failed_total")
+REFRESH_FIELDS = REFRESH_GAUGES + REFRESH_COUNTERS + ("refresh_transient_current",)
 REFRESH_SCHEDULE = ("refresh_started", "refresh_coalesced", "refresh_joined")
 REFRESH_SUBSETS = {"background": {"refresh_started": "started", "refresh_coalesced": "coalesced"}, "interactive": {"refresh_joined": "coalesced"}}
 OPTIONAL_FIELDS = {
@@ -104,7 +105,7 @@ OPTIONAL_FIELDS = {
     ("listener",): ("worker_reports_received_total", "worker_reports_missing_total", "worker_reports_invalid_total", "worker_reports_unfinished_total"),
     ("route", "short"): SESSION_FIELDS + ("local_replies_sent",) + DIAL_FIELDS,
     ("route", "worker"): SESSION_FIELDS + DIAL_FIELDS,
-    ("capacity", "supervisor"): REFRESH_GAUGES + REFRESH_COUNTERS,
+    ("capacity", "supervisor"): REFRESH_FIELDS,
     **{("schedule", priority, qtype): REFRESH_SCHEDULE for priority in REFRESH_SUBSETS for qtype in ("a", "aaaa", "srv", "other")},
 }
 
@@ -426,6 +427,7 @@ class RefreshSample:
         self.entries = row.get("refresh_entries_current")
         self.interests = row.get("interests_refresh_current")
         self.backoff = row.get("refresh_backoff_current")
+        self.transient = row.get("refresh_transient_current")
         self.completed = row.get("refresh_completed_total")
         self.failed = row.get("refresh_failed_total")
 
@@ -471,7 +473,7 @@ class RefreshBacklog:
 
     def observe(self, batch, boundary=False):
         row = batch.rows[("capacity", "supervisor")]
-        self.available |= any(key in row for key in REFRESH_GAUGES + REFRESH_COUNTERS)
+        self.available |= any(key in row for key in REFRESH_FIELDS)
         if batch.rows[("meta",)]["reason"] != "periodic":
             # Preserve the last periodic observation across shutdown cleanup.
             self.samples.clear()
@@ -514,7 +516,7 @@ class RefreshBacklog:
         return {"available": self.available, "state": self.state if self.available else None, "worst_state": self.worst if self.available else None,
                 "last_seq": last.seq if last else None, "last_time": last.time if last else None, "peak_pending": self.peak,
                 "entries": last.entries if last else None, "interests": last.interests if last else None, "pending": last.pending if last else None,
-                "backoff": last.backoff if last else None, "completed": completed, "failed": failed,
+                "backoff": last.backoff if last else None, "transient": last.transient if last else None, "completed": completed, "failed": failed,
                 "completed_per_second": completed / span if completed is not None and span and span > 0 else None,
                 "persistent_episodes": self.episodes["persistent"] if self.worst != "unknown" else None,
                 "stalled_episodes": self.episodes["stalled"] if self.worst != "unknown" else None,
@@ -539,7 +541,7 @@ def backlog_text(summary):
         return " ".join("{}={}".format(key, source[key] if source[key] is not None else "unknown") for key in keys)
 
     lines = ["  DNS refresh backlog: " + fields(summary, "state", "last_seq", "last_time", "worst_state", "persistent_episodes", "stalled_episodes"),
-             "    " + fields(summary, "entries", "interests", "pending", "peak_pending", "backoff"),
+             "    " + fields(summary, "entries", "interests", "pending", "peak_pending", "backoff") + " transient=" + display(summary["transient"]),
              "    " + fields(summary, "completed", "failed", "completed_per_second")]
     for group in ("latest_window", "longest_episode"):
         if summary[group]:
@@ -736,7 +738,8 @@ class Report(Diagnostics):
                                    for kind in ("positive", "nxdomain", "nodata")) <= storage["cache_entries_current"],
         }
         if all(key in jobs for key in REFRESH_GAUGES):
-            checks["refresh_ownership"] = sum(jobs[key] for key in REFRESH_GAUGES if key != "refresh_entries_current") <= jobs["refresh_entries_current"]
+            owned = sum(jobs[key] for key in REFRESH_GAUGES if key != "refresh_entries_current")
+            checks["refresh_ownership"] = owned + jobs.get("refresh_transient_current", 0) <= jobs["refresh_entries_current"]
         for mode in ("short", "worker"):
             row = rows[("route", mode)]
             for label in invalid_dial_subsets(rows, mode):
@@ -1474,9 +1477,10 @@ def interval_text(item, stream):
     print("{} version={} seq={} -> {}  {} ({}) -> {} ({})  {} s".format(item["instance"], show(item["version"]), first["seq"], last["seq"],
           show(first["time"]), first["reason"], show(last["time"]), last["reason"], item["span_seconds"]), file=stream)
     queries = " ".join("{}={}".format(q, show(delta["attempt/" + q + ".dispatched"])) for q in ("a", "aaaa", "srv"))
-    print("  DNS attempts {}  refresh completed={} failed={} pending={} backoff={}".format(
+    print("  DNS attempts {}  refresh completed={} failed={} pending={} backoff={} transient={}".format(
           queries, show(delta["capacity/supervisor.refresh_completed_total"]), show(delta["capacity/supervisor.refresh_failed_total"]),
-          show(item["current"].get("capacity/supervisor.refresh_pending_current")), show(item["current"].get("capacity/supervisor.refresh_backoff_current"))), file=stream)
+          show(item["current"].get("capacity/supervisor.refresh_pending_current")), show(item["current"].get("capacity/supervisor.refresh_backoff_current")),
+          display(item["current"].get("capacity/supervisor.refresh_transient_current"))), file=stream)
     print("  SRV mean_attempt_ms={} refresh_started={} refresh_joined={}".format(mean_ms("attempt_ms/srv"),
           show(delta["schedule/background/srv.refresh_started"]), show(delta["schedule/interactive/srv.refresh_joined"])), file=stream)
     print("  Cache entries={} change={:+d}  owned bytes={} change={:+d}  accepted={}".format(
@@ -1611,11 +1615,13 @@ def comparison_values(report):
         raise ValueError("invalid window duration")
     deltas = item["counter_deltas"]
 
-    def count(key):
-        value = deltas[key]
+    def checked_count(value):
         if value is not None and (type(value) is not int or not 0 <= value <= MAX_U64):
-            raise ValueError("invalid counter delta")
+            raise ValueError("invalid unsigned count")
         return value
+
+    def count(key):
+        return checked_count(deltas[key])
 
     def per_hour(key):
         total = count(key)
@@ -1634,6 +1640,7 @@ def comparison_values(report):
         values[key] = count("meta." + key)
     for key in ("state", "worst_state", "peak_pending", "persistent_episodes", "stalled_episodes"):
         values["backlog_" + key] = backlog[key]
+    values["backlog_transient"] = checked_count(backlog.get("transient"))
     for key in REFRESH_COUNTERS:
         label = "capacity/supervisor." + key
         values[key] = count(label)
@@ -1840,7 +1847,9 @@ def main(argv=None):
                 values = {key: optional_value(item, identity, key) for key in fields}
                 if identity[0] == "schedule" and all(value == 0 for value in values.values()):
                     continue
-                if any(value is not None for value in values.values()):
+                if identity[0] == "capacity":
+                    summary = " ".join("{}={}".format(k, display(v)) for k, v in values.items())
+                elif any(value is not None for value in values.values()):
                     summary = " ".join("{}={}".format(k, "unknown" if v is None else v) for k, v in values.items() if v != 0) or "no change"
                 else:
                     summary = "unknown"
