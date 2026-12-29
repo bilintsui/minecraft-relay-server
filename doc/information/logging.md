@@ -136,9 +136,19 @@ The listener writes a `disconnect` when it receives the worker's terminal relay 
 
 When available, `side` identifies the `client` or `upstream` socket. `operation` identifies the failing operation. `poll_event` identifies an error classified from socket events. `read_eof` says whether the relay had read EOF from that socket. On a `send` or `poll_event` failure, `pending_bytes` gives the number of bytes still queued to write to that socket, when nonzero. Socket state describes what the relay observed at termination.
 
+Each `disconnect` ends with the worker's relay statistics, even when Metrics output is disabled. The normal log level filter still applies.
+
+| Field | Meaning |
+| --- | --- |
+| `relay_ms` | Time from the start of forwarding through relay termination, including idle time, measured with a monotonic clock and rounded down to milliseconds. Excludes DNS, dialing and initial request preparation. Omitted if timing failed. |
+| `bytes_to_client` | Bytes successfully written to the client socket. |
+| `bytes_to_upstream` | Bytes successfully written to the upstream socket, including the forwarded initial request after any rewriting and any generated PROXY header. |
+
+The counters include only data accepted by the local sockets. They exclude unsent queue contents and cannot confirm delivery to the remote application. A zero count is valid. Setup rejections and `worker_exit` carry no relay statistics. Use the [session report](metrics-report.md#long-session-reports) to inspect individual sessions or totals by backend. Update the report and redaction tools before processing logs with these fields.
+
 ```text
 [2026-12-07 15:00:00 UTC+08:00] [INFO] src: 192.0.2.10, src_port: 51024, src_family: ipv4, type: game, vhost: play.example, dst: backend.example, dst_port: 25565, dst_ip: 2001:db8::20, dst_family: ipv6, dst_candidates: dual, attempts: 2, connect_ms: 261, worker_pid: 18432, session: 2a9b84f4-7a50-46e9-bf59-25000a52651a/37, status: accept, username: Alex
-[2026-12-07 15:08:12 UTC+08:00] [WARN] src: 192.0.2.10, src_port: 51024, src_family: ipv4, type: game, worker_pid: 18432, session: 2a9b84f4-7a50-46e9-bf59-25000a52651a/37, status: disconnect, reason: error, errno: EPIPE, side: client, operation: send, read_eof: true, pending_bytes: 512
+[2026-12-07 15:08:12 UTC+08:00] [WARN] src: 192.0.2.10, src_port: 51024, src_family: ipv4, type: game, worker_pid: 18432, session: 2a9b84f4-7a50-46e9-bf59-25000a52651a/37, status: disconnect, reason: error, errno: EPIPE, side: client, operation: send, read_eof: true, pending_bytes: 512, relay_ms: 491873, bytes_to_client: 1853421, bytes_to_upstream: 32847
 [2026-12-07 15:09:25 UTC+08:00] [WARN] peer: 127.0.0.1, peer_port: 41234, peer_family: ipv4, proxy: accepted_trusted, src: 2001:db8::11, src_port: 51025, src_family: ipv6, worker_pid: 18433, session: 2a9b84f4-7a50-46e9-bf59-25000a52651a/38, status: worker_exit, signal: SIGKILL
 ```
 

@@ -15,23 +15,24 @@ import sys
 import time
 from uuid import UUID
 
-from connection_metrics import workers
+from connection_metrics import enable, finish, workers
 from inbound_proxy import backend_socket, endpoint_fields, game_request, read_exact, relay, require_close, wait_for
 
 
 ACCEPT = re.compile(r"(worker_pid: ([1-9][0-9]*), session: ([0-9a-f-]+)/([1-9][0-9]*)), status: accept, username: U$")
+RELAY = re.compile(r", relay_ms: ([0-9]+), bytes_to_client: ([0-9]+), bytes_to_upstream: ([0-9]+)$")
 REPORT_TOOL = Path(__file__).resolve().parents[1] / "tools" / "metrics-report.py"
 
 
 @contextmanager
-def game_session(server, backend, intent=2, proxy=b""):
+def game_session(server, backend, intent=2, proxy=b"", forwarded=b""):
     with server.connect() as client:
         endpoint = endpoint_fields("peer" if proxy else "src", "127.0.0.1", client.getsockname()[1])
         request = game_request(intent)
         client.sendall(proxy + request)
         with backend.accept()[0] as upstream:
             upstream.settimeout(4)
-            assert read_exact(upstream, len(request)) == request
+            assert read_exact(upstream, len(forwarded) + len(request)) == forwarded + request
             record = wait_for(lambda: next((line for line in server.lines() if f"{endpoint}," in line and ACCEPT.search(line)), None), "session accept")
             identity, pid, instance, sequence = ACCEPT.search(record).groups()
             assert str(UUID(instance)) == instance and UUID(instance).version == 4, record
@@ -51,7 +52,12 @@ def terminal(lines, identity, status):
         return [line for line in lines() if identity + ", status: " in line and "status: accept," not in line]
 
     record, = wait_for(find, status)
-    assert record.endswith(identity + ", status: " + status), record
+    suffix = identity + ", status: " + status
+    if status.startswith("disconnect, "):
+        stats = RELAY.search(record)
+        assert stats, record
+        suffix += stats.group()
+    assert record.endswith(suffix), record
     return record
 
 
@@ -91,6 +97,8 @@ def closed_after_reload(binary):
                 server.process.send_signal(signal.SIGCONT)
 
             record = terminal(server.lines, identity, "disconnect, reason: closed")
+            closed_stats = tuple(map(int, RELAY.search(record).groups()))
+            assert closed_stats[1:] == (0, len(game_request(3))), record
             assert f"[INFO] {prefix}" in record, record
             observed = datetime.strptime(record.split("]", 1)[0][1:], "%Y-%m-%d %H:%M:%S UTC%z")
             assert earliest <= observed.timestamp() <= latest, record
@@ -104,6 +112,8 @@ def closed_after_reload(binary):
             require_close(client)
             ending = "disconnect, reason: error, errno: ECONNRESET, side: upstream, operation: recv, read_eof: false"
             record = terminal(server.lines, next_identity, ending)
+            reset_stats = tuple(map(int, RELAY.search(record).groups()))
+            assert reset_stats[1:] == (0, len(game_request(2))), record
             assert "[WARN] src: 127.0.0.1," in record and ", type: game, " in record, record
         assert not any("] metrics schema=" in line for line in server.lines())
         analysis = subprocess.run([sys.executable, str(REPORT_TOOL), "--sessions", "--format", "json", str(archive), str(previous), str(destination)],
@@ -117,12 +127,39 @@ def closed_after_reload(binary):
                             f"{next_instance}/{next_sequence}": (next_pid, "game", "disconnect", "error", "ECONNRESET")}, observed
         paired = {row["session"]: row for row in report["sessions"]}
         numeric, named = paired[f"{instance}/{sequence}"], paired[f"{next_instance}/{next_sequence}"]
+        for row, stats in ((numeric, closed_stats), (named, reset_stats)):
+            assert (row["relay_ms"], row["bytes_to_client"], row["bytes_to_upstream"]) == stats, row
         assert numeric["dst_candidates"] == "ipv4_only", numeric
         assert (numeric["dst"], numeric["dst_ip"], numeric["dst_family"]) == ("127.0.0.1", "127.0.0.1", "ipv4"), numeric
         assert named["dst_candidates"] == "dual", named
         assert (named["dst"], named["dst_ip"], named["dst_port"], named["dst_family"]) == ("localhost", "127.0.0.1", backend.getsockname()[1], "ipv4"), named
         assert (named["side"], named["operation"], named["read_eof"]) == ("upstream", "recv", False), named
     return instance
+
+
+def relay_totals(binary):
+    incoming = b"PROXY TCP6 ::ffff:c633:6417 ::ffff:cb00:7108 0 25565\r\n"
+    outgoing = b"PROXY TCP4 198.51.100.23 203.0.113.8 0 25565\r\n"
+    upload, download = b"u" * 20001, b"d" * 33003
+    with backend_socket() as backend, relay(binary, {"allow_proxy": True}, backend.getsockname()[1]) as server:
+        enable(server)
+        start = time.monotonic_ns()
+        with game_session(server, backend, proxy=incoming, forwarded=outgoing) as (client, upstream, _, identity, *_):
+            # Span multiple relay buffers and keep the relay active for a measurable interval.
+            time.sleep(0.02)
+            client.sendall(upload)
+            client.shutdown(socket.SHUT_WR)
+            assert read_exact(upstream, len(upload)) == upload and upstream.recv(1) == b""
+            upstream.sendall(download)
+            upstream.shutdown(socket.SHUT_WR)
+            assert read_exact(client, len(download)) == download and client.recv(1) == b""
+            record = terminal(server.lines, identity, "disconnect, reason: closed")
+            relay_ms, to_client, to_upstream = map(int, RELAY.search(record).groups())
+            assert 20 <= relay_ms <= (time.monotonic_ns() - start) // 1000000, record
+            assert to_client == len(download) and to_upstream == len(outgoing) + len(game_request(2)) + len(upload), record
+        worker = finish(server)["route", "worker"]
+        assert worker["relay_samples"] == 1 and worker["relay_sum_us"] // 1000 == relay_ms, worker
+        assert (worker["relay_to_client_bytes"], worker["relay_to_upstream_bytes"]) == (to_client, to_upstream), worker
 
 
 def signal_exits(binary, previous_instance):
@@ -171,4 +208,5 @@ def unresolved_destinations(binary):
 
 if __name__ == "__main__":
     signal_exits(sys.argv[1], closed_after_reload(sys.argv[1]))
+    relay_totals(sys.argv[1])
     unresolved_destinations(sys.argv[1])

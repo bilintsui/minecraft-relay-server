@@ -84,9 +84,11 @@ static void listener_worker_log_disconnect(const listener_context *context, cons
 		[NET_RELAY_OP_SHUTDOWN] = "shutdown"
 	};
 	const listener_worker_result *result = &slot->result;
+	const connection_result *observation = &result->observation;
 	const net_relay_error *failure = &result->relay_error;
-	bool error = result->observation.relay == CONNECTION_RELAY_ERROR;
-	const char *reason = error ? "error" : (result->observation.relay == CONNECTION_RELAY_IDLE ? "idle" : "closed");
+	bool error = observation->relay == CONNECTION_RELAY_ERROR;
+	const char *reason = error ? "error" : (observation->relay == CONNECTION_RELAY_IDLE ? "idle" : "closed");
+	const char *type = result->setup == CONNECTION_SETUP_LONG_TRANSFER ? "transfer" : "game";
 	char errno_field[48] = "", side_field[24] = "", operation_field[40] = "", pending_field[48] = "";
 	const char *eof_field = "";
 	if (failure->number > 0) {
@@ -107,12 +109,15 @@ static void listener_worker_log_disconnect(const listener_context *context, cons
 	if (failure->pending_bytes != 0) {
 		snprintf(pending_field, sizeof(pending_field), ", pending_bytes: %zu", failure->pending_bytes);
 	}
+	char elapsed[40] = "", relay_fields[128];
+	if (observation->relay_us != UINT64_MAX) {
+		snprintf(elapsed, sizeof(elapsed), ", relay_ms: %" PRIu64, observation->relay_us / UINT64_C(1000));
+	}
+	snprintf(relay_fields, sizeof(relay_fields), "%s, bytes_to_client: %" PRIu64 ", bytes_to_upstream: %" PRIu64, elapsed, observation->bytes.to_client, observation->bytes.to_upstream);
 	char fields[LISTENER_WORKER_LOG_FIELDS_SIZE];
 	listener_worker_log_fields(&context->workers, slot->pid, slot->id, fields);
-	char details[LISTENER_WORKER_LOG_FIELDS_SIZE + 256U];
-	snprintf(details, sizeof(details), "type: %s, %sstatus: disconnect, reason: %s%s%s%s%s%s",
-		result->setup == CONNECTION_SETUP_LONG_TRANSFER ? "transfer" : "game", fields, reason, errno_field, side_field, operation_field, eof_field, pending_field
-	);
+	char details[LISTENER_WORKER_LOG_FIELDS_SIZE + 256U + sizeof(relay_fields)];
+	snprintf(details, sizeof(details), "type: %s, %sstatus: disconnect, reason: %s%s%s%s%s%s%s", type, fields, reason, errno_field, side_field, operation_field, eof_field, pending_field, relay_fields);
 	connection_setup_log_record_at(listener_worker_log_filename(slot), slot->log_level, error ? MKSYS_LEVEL_WARNING : MKSYS_LEVEL_INFORMATION,
 		&slot->proxy, &slot->client, result->disconnected_at, details
 	);
