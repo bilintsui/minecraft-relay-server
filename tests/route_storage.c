@@ -21,6 +21,12 @@
 #include "route/activity.h"
 
 /* section: defines */
+/* glibc redirects mmap to mmap64 in large-file builds, including armhf with 64-bit time. */
+#if defined(_FILE_OFFSET_BITS) && _FILE_OFFSET_BITS == 64
+#define __real_mmap __real_mmap64
+#define __wrap_mmap __wrap_mmap64
+#endif
+
 #define CHECK(condition) \
 	do { \
 		if (!(condition)) { \

@@ -164,6 +164,13 @@ Allow enough contiguous virtual address space for the mapping, especially on 32-
 
 For custom builds, use positive integer constants that fit the target's `size_t`. Use wide operands for large products. The total budget must cover the initial control and bucket charges even with zero keys. A budget equal to those charges admits no keys. The derived pool must fit 32-bit slot numbers and the page-rounded mapping length must fit `size_t`. Invalid limits or layouts are rejected during compilation or initialization.
 
+### Listener route storage
+The listener also uses private anonymous mappings for [prepared route tables](../src/route/table.c) and [activity records](../src/route/activity.c). Allow `mmap`, `madvise` with `MADV_DONTFORK` and `munmap` even if every backend is numeric. Helpers and LOGIN/TRANSFER workers do not inherit these mappings. Their size depends on the configured routes and aliases and is separate from the DNS cache budgets.
+
+Allow room for two tables while changing configuration. Reloading unchanged configuration or replacing the hosts file reuses the current table. The listener keeps an activity record while a table or a live worker still refers to it. It releases an activity page when its last record is freed.
+
+Failure to allocate or exclude route storage stops startup. On reload the listener rejects the candidate and keeps the previous configuration if it can undo the failed allocation. If both exclusion and rollback fail, the listener logs both errors and exits before another fork. A failure to release already excluded storage produces a warning.
+
 ### Listener and connection limits
 Defined in [`src/listener/admission.c`](../src/listener/admission.c), [`src/listener/connection.c`](../src/listener/connection.c), [`src/listener/context.h`](../src/listener/context.h), [`src/listener/events.h`](../src/listener/events.h), [`src/listener/generation.h`](../src/listener/generation.h), [`src/listener/runtime.c`](../src/listener/runtime.c), [`src/listener/short.c`](../src/listener/short.c), [`src/listener/workers.c`](../src/listener/workers.c), [`src/route/waiter.h`](../src/route/waiter.h), [`src/network.h`](../src/network.h) and [`src/connection/setup_long.c`](../src/connection/setup_long.c):
 

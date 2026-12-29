@@ -31,6 +31,8 @@ REQUIRED_TESTS = {
     "resolver_cache_pool",
     "resolver_cache_reclaim",
     "resolver_refresh",
+    "route_isolation",
+    "route_storage",
     "session_logging",
     "srv_failover",
     "version",

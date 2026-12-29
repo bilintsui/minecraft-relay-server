@@ -32,6 +32,7 @@
 
 /* section: global variables */
 static route_activity_pool activity_pool;
+static bool fail_scratch;
 
 /* section: functions (local) */
 static bool route_test_activity(void) {
@@ -53,6 +54,9 @@ static bool route_test_activity(void) {
 	CHECK(worker->tables == 1 && worker->workers == 1 && !worker->tracks_activity, "partial build changed live activity");
 	cJSON_Delete(config.proxy);
 	config.proxy = cJSON_Parse("[{\"vhost\":[\"two\"],\"address\":\"dns.example\",\"port\":25565},{\"vhost\":[\"ONE\"],\"address\":\"DNS.example\",\"dns_refresh\":\"active\"}]");
+	fail_scratch = true;
+	CHECK(route_table_build(&config, &activity_pool, first, &second) == ROUTE_TABLE_BUILD_MEMORY && !fail_scratch && second == NULL, "failed destination scratch allocation was accepted");
+	CHECK(worker->tables == 1 && worker->workers == 1, "scratch failure changed active ownership");
 	worker->tables = SIZE_MAX;
 	route_table_build_status status = route_table_build(&config, &activity_pool, first, &second);
 	worker->tables = 1;
@@ -264,6 +268,17 @@ cleanup:
 	route_table_destroy(table);
 	cJSON_Delete(config.proxy);
 	return test_result;
+}
+
+/* section: functions (exported) */
+void *__real_malloc(size_t size);
+
+void *__wrap_malloc(size_t size) {
+	if (fail_scratch) {
+		fail_scratch = false;
+		return NULL;
+	}
+	return __real_malloc(size);
 }
 
 /* section: functions (entry point) */
