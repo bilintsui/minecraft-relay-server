@@ -85,7 +85,11 @@ static bool listener_refresh_destination(listener_context *context, size_t index
 		}
 		if (failover) {
 			for (size_t j = 0; j < owner.srv_record_count; j++) {
-				const dns_srv_record *record = &owner.srv_records[j];
+				const dns_srv_record *record = resolver_cache_view_srv(&owner, j);
+				if (record == NULL) {
+					errno = EINVAL;
+					return false;
+				}
 				if (record->port != 0 && strcmp(record->target, target.name) == 0) {
 					resolver_refresh_preserve(context->refresh, binding.srv_entry, target.ipv4_entry);
 					resolver_refresh_preserve(context->refresh, binding.srv_entry, target.ipv6_entry);
@@ -183,12 +187,12 @@ bool listener_refresh_supplement(listener_context *context, const route_endpoint
 		return true;
 	}
 	route_srv_order scratch;
-	route_srv_order_view order = route_resolution_destination_srv_order(context->route_resolution, index, owner.srv_records, owner.srv_record_count, &scratch);
+	route_srv_order_view order = route_resolution_destination_srv_order(context->route_resolution, index, &owner, &scratch);
 	if (order.items == NULL || order.identity != progress->order || endpoint->srv_position >= order.count) {
 		return true;
 	}
-	const dns_srv_record *primary = &owner.srv_records[order.items[endpoint->srv_position].record_index];
-	if (primary->port != endpoint->port || strcmp(primary->target, endpoint->target_name) != 0) {
+	const dns_srv_record *primary = resolver_cache_view_srv(&owner, order.items[endpoint->srv_position].record_index);
+	if (primary == NULL || primary->port != endpoint->port || strcmp(primary->target, endpoint->target_name) != 0) {
 		return true;
 	}
 	/* Only future selections may benefit. Never attach a new dependency to this waiter. */
@@ -198,9 +202,10 @@ bool listener_refresh_supplement(listener_context *context, const route_endpoint
 			continue;
 		}
 		const route_srv_item *item = &order.items[position];
-		const dns_srv_record *record = &owner.srv_records[item->record_index];
+		const dns_srv_record *record = resolver_cache_view_srv(&owner, item->record_index);
 		route_resolution_target_view target;
-		if (record->port == 0 || !route_resolution_destination_target_get(context->route_resolution, index, item->target_index, &target) || target.source != ROUTE_RESOLUTION_TARGET_DNS) {
+		if (record == NULL || record->port == 0 || !route_resolution_destination_target_get(context->route_resolution, index, item->target_index, &target)
+			|| target.source != ROUTE_RESOLUTION_TARGET_DNS) {
 			continue;
 		}
 		if (!resolver_refresh_supplement(context->refresh, binding.srv_entry, target.ipv4_entry, target.ipv6_entry, now)) {

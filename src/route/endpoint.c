@@ -183,6 +183,7 @@ static bool route_endpoint_entry_view(resolver_cache_entry *entry, const struct 
 		result->status = RESOLVER_CACHE_VIEW_FRESH_NODATA;
 		return true;
 	}
+	/* The waiter owns this contiguous overlay for the duration of selection. */
 	result->addresses = match->addresses;
 	result->address_count = match->address_count;
 	result->srv_records = match->srv_records;
@@ -225,12 +226,13 @@ static bool route_endpoint_requirement_add(route_endpoint_requirements *requirem
 }
 
 static route_endpoint_address_status route_endpoint_cache_addresses(const resolver_cache_view *view, sa_family_t family, route_candidates *result) {
-	if (view->addresses == NULL) {
-		return ROUTE_ENDPOINT_ADDRESS_BAD_ARGUMENT;
-	}
 	for (size_t i = 0; i < view->address_count && result->count < ROUTE_CANDIDATE_LIMIT; i++) {
-		if (view->addresses[i].address.family == family) {
-			route_candidates_add(result, &view->addresses[i].address);
+		const dns_address_record *record = resolver_cache_view_address(view, i);
+		if (record == NULL) {
+			return ROUTE_ENDPOINT_ADDRESS_BAD_ARGUMENT;
+		}
+		if (record->address.family == family) {
+			route_candidates_add(result, &record->address);
 		}
 	}
 	return result->count ? ROUTE_ENDPOINT_ADDRESS_OK : ROUTE_ENDPOINT_ADDRESS_BAD_ARGUMENT;
@@ -335,20 +337,21 @@ static bool route_endpoint_srv_needs_address(const route_resolution_target_view 
 	return resolver_cache_entry_fresh_status(target->ipv4_entry, now) == RESOLVER_CACHE_VIEW_EMPTY || resolver_cache_entry_fresh_status(target->ipv6_entry, now) == RESOLVER_CACHE_VIEW_EMPTY;
 }
 
-static route_endpoint_select_status route_endpoint_srv_record_select(const dns_srv_record *records, size_t record_count, const dns_srv_record **result) {
-	if (records == NULL || record_count == 0 || record_count > DNS_SRV_RECORD_LIMIT) {
+static route_endpoint_select_status route_endpoint_srv_record_select(const resolver_cache_view *view, const dns_srv_record **result) {
+	if (view->srv_record_count == 0 || view->srv_record_count > DNS_SRV_RECORD_LIMIT) {
 		return ROUTE_ENDPOINT_SELECT_BAD_ARGUMENT;
 	}
 	bool root = false;
 	const dns_srv_record *best = NULL;
-	for (size_t i = 0; i < record_count; i++) {
-		if (records[i].target[0] == '\0') {
+	for (size_t i = 0; i < view->srv_record_count; i++) {
+		const dns_srv_record *record = resolver_cache_view_srv(view, i);
+		if (record == NULL || record->target[0] == '\0') {
 			return ROUTE_ENDPOINT_SELECT_BAD_ARGUMENT;
 		}
-		if (strcmp(records[i].target, ".") == 0) {
+		if (strcmp(record->target, ".") == 0) {
 			root = true;
-		} else if (best == NULL || route_srv_precedes(&records[i], best)) {
-			best = &records[i];
+		} else if (best == NULL || route_srv_precedes(record, best)) {
+			best = record;
 		}
 	}
 	if (root) {
@@ -378,7 +381,7 @@ static route_endpoint_address_status route_endpoint_target_select(const route_re
 static route_endpoint_select_status route_endpoint_srv_select(const route_resolution *resolution, const route_view *route, const resolver_cache_view *view, sa_family_t family,
 	const struct timespec *now, const route_endpoint_overlay *overlays, route_endpoint_progress *progress, route_endpoint_requirements *requirements, route_endpoint_snapshot *result) {
 	route_srv_order scratch;
-	route_srv_order_view order = route_resolution_destination_srv_order(resolution, route->destination_index, view->srv_records, view->srv_record_count, &scratch);
+	route_srv_order_view order = route_resolution_destination_srv_order(resolution, route->destination_index, view, &scratch);
 	if (order.items == NULL) {
 		return ROUTE_ENDPOINT_SELECT_BAD_ARGUMENT;
 	}
@@ -401,7 +404,10 @@ static route_endpoint_select_status route_endpoint_srv_select(const route_resolu
 		if (!selected && progress->skipped[item->name_position]) {
 			continue;
 		}
-		const dns_srv_record *record = &view->srv_records[item->record_index];
+		const dns_srv_record *record = resolver_cache_view_srv(view, item->record_index);
+		if (record == NULL) {
+			return ROUTE_ENDPOINT_SELECT_BAD_ARGUMENT;
+		}
 		if (record->port == 0) {
 			continue;
 		}
@@ -532,7 +538,7 @@ route_endpoint_select_status route_endpoint_evaluate(route_generation *generatio
 				return route.srv_failover ? route_endpoint_local_failure(overlays, binding.srv_entry, NULL) : ROUTE_ENDPOINT_SELECT_UNAVAILABLE;
 			}
 			const dns_srv_record *selected_record = NULL;
-			route_endpoint_select_status srv_status = route_endpoint_srv_record_select(srv_view.srv_records, srv_view.srv_record_count, &selected_record);
+			route_endpoint_select_status srv_status = route_endpoint_srv_record_select(&srv_view, &selected_record);
 			if (srv_status != ROUTE_ENDPOINT_SELECT_OK) {
 				return srv_status;
 			}

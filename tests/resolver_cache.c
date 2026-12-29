@@ -194,7 +194,7 @@ static bool cache_test_arguments(void) {
 	CHECK(resolver_cache_entry_acquire(cache, "view.cache.test", ns_t_a, &entry) == RESOLVER_CACHE_ACQUIRE_OK, "view argument entry could not be acquired");
 	memset(&view, 0xFF, sizeof(view));
 	const struct timespec invalid_now = { .tv_sec = 1, .tv_nsec = 1000000000L };
-	CHECK(!resolver_cache_entry_view(entry, &invalid_now, &view) && view.status == RESOLVER_CACHE_VIEW_EMPTY && view.addresses == NULL && view.srv_records == NULL,
+	CHECK(!resolver_cache_entry_view(entry, &invalid_now, &view) && view.status == RESOLVER_CACHE_VIEW_EMPTY && view.address_count == 0 && view.srv_record_count == 0,
 		"invalid view time was accepted or left output data behind");
 	resolver_cache_entry_release(NULL);
 	resolver_cache_destroy(NULL);
@@ -411,7 +411,7 @@ static bool cache_test_negative(void) {
 	result.rcode = ns_r_noerror;
 	CHECK(resolver_cache_entry_publish_address(entry, DNS_ADDRESS_LOOKUP_NODATA, &completed_at, &result) == RESOLVER_CACHE_PUBLISH_STORED, "authoritative NODATA result was not stored");
 	const struct timespec nodata_now = { .tv_sec = 64, .tv_nsec = 42 };
-	CHECK(resolver_cache_entry_view(entry, &nodata_now, &view) && view.status == RESOLVER_CACHE_VIEW_FRESH_NODATA && view.addresses == NULL && view.srv_records == NULL,
+	CHECK(resolver_cache_entry_view(entry, &nodata_now, &view) && view.status == RESOLVER_CACHE_VIEW_FRESH_NODATA && view.address_count == 0 && view.srv_record_count == 0,
 		"authoritative NODATA view was invalid");
 	CHECK(snprintf(result.question_name, sizeof(result.question_name), "%s", "negative.cache.test") > 0
 		&& snprintf(result.canonical_name, sizeof(result.canonical_name), "%s", "negative.cache.test") > 0 && cache_negative_set(&result.negative, "cache.test", 7, true),
@@ -456,7 +456,7 @@ static bool cache_test_negative_srv(void) {
 		"negative SRV result could not be created");
 	result.rcode = ns_r_nxdomain;
 	CHECK(resolver_cache_entry_publish_srv(entry, DNS_SRV_LOOKUP_NOT_FOUND, &completed_at, &result) == RESOLVER_CACHE_PUBLISH_STORED, "authoritative SRV NXDOMAIN result was not stored");
-	CHECK(resolver_cache_entry_view(entry, &completed_at, &view) && view.status == RESOLVER_CACHE_VIEW_FRESH_NXDOMAIN && view.addresses == NULL && view.srv_records == NULL,
+	CHECK(resolver_cache_entry_view(entry, &completed_at, &view) && view.status == RESOLVER_CACHE_VIEW_FRESH_NXDOMAIN && view.address_count == 0 && view.srv_record_count == 0,
 		"authoritative SRV NXDOMAIN view was invalid");
 	CHECK(snprintf(result.question_name, sizeof(result.question_name), "%s", "_minecraft._tcp.negative.cache.test") > 0
 		&& snprintf(result.canonical_name, sizeof(result.canonical_name), "%s", "_minecraft._tcp.negative.cache.test") > 0 && cache_negative_set(&result.negative, NULL, 0, false),
@@ -488,9 +488,10 @@ static bool cache_test_positive_srv(void) {
 	CHECK(resolver_cache_entry_publish_srv(entry, DNS_SRV_LOOKUP_OK, &completed_at, &result) == RESOLVER_CACHE_PUBLISH_STORED, "SRV result was not stored");
 	CHECK(result.records == NULL && result.cnames == NULL && result.question_name[0] == '\0', "stored SRV result ownership was not transferred");
 	const struct timespec fresh_now = { .tv_sec = 208, .tv_nsec = 499 };
-	CHECK(resolver_cache_entry_view(entry, &fresh_now, &view) && view.status == RESOLVER_CACHE_VIEW_FRESH_POSITIVE && view.srv_record_count == 2 && view.srv_records != NULL, "fresh SRV view was invalid");
-	CHECK(view.addresses == NULL && view.address_count == 0 && view.srv_records[0].port == 25565 && strcmp(view.srv_records[1].target, "target1.cache.test") == 0,
-		"SRV record order or data was not preserved");
+	CHECK(resolver_cache_entry_view(entry, &fresh_now, &view) && view.status == RESOLVER_CACHE_VIEW_FRESH_POSITIVE && view.srv_record_count == 2, "fresh SRV view was invalid");
+	const dns_srv_record *first = resolver_cache_view_srv(&view, 0);
+	const dns_srv_record *second = resolver_cache_view_srv(&view, 1);
+	CHECK(view.address_count == 0 && first != NULL && second != NULL && first->port == 25565 && strcmp(second->target, "target1.cache.test") == 0, "SRV record order or data was not preserved");
 	const struct timespec expired_now = { .tv_sec = 208, .tv_nsec = 500 };
 	CHECK(resolver_cache_entry_view(entry, &expired_now, &view) && view.status == RESOLVER_CACHE_VIEW_EMPTY, "SRV payload remained visible at its exact expiry");
 	test_result = true;
@@ -526,11 +527,12 @@ static bool cache_test_positive_address(void) {
 		"stored address payload omitted array or full CNAME charge");
 	const struct timespec fresh_now = { .tv_sec = 112, .tv_nsec = 320 };
 	const struct timespec expected_expiry = { .tv_sec = 112, .tv_nsec = 321 };
-	CHECK(resolver_cache_entry_view(entry, &fresh_now, &view) && view.status == RESOLVER_CACHE_VIEW_FRESH_POSITIVE && view.address_count == 2 && view.addresses != NULL, "fresh address view was invalid");
-	CHECK(view.srv_records == NULL && view.srv_record_count == 0 && cache_time_equal(&view.completed_at, &completed_at) && cache_time_equal(&view.expires_at, &expected_expiry),
-		"fresh address metadata was invalid");
-	CHECK(view.addresses[0].address.family == AF_INET && view.addresses[1].effective_ttl == 12, "address record order or data was not preserved");
-	CHECK(resolver_cache_entry_view(entry, &expected_expiry, &view) && view.status == RESOLVER_CACHE_VIEW_EMPTY && view.addresses == NULL, "address payload remained visible at its exact expiry");
+	CHECK(resolver_cache_entry_view(entry, &fresh_now, &view) && view.status == RESOLVER_CACHE_VIEW_FRESH_POSITIVE && view.address_count == 2, "fresh address view was invalid");
+	CHECK(view.srv_record_count == 0 && cache_time_equal(&view.completed_at, &completed_at) && cache_time_equal(&view.expires_at, &expected_expiry), "fresh address metadata was invalid");
+	const dns_address_record *first = resolver_cache_view_address(&view, 0);
+	const dns_address_record *second = resolver_cache_view_address(&view, 1);
+	CHECK(first != NULL && second != NULL && first->address.family == AF_INET && second->effective_ttl == 12, "address record order or data was not preserved");
+	CHECK(resolver_cache_entry_view(entry, &expected_expiry, &view) && view.status == RESOLVER_CACHE_VIEW_EMPTY && view.address_count == 0, "address payload remained visible at its exact expiry");
 	CHECK(cache_owned_bytes(cache) == empty_bytes, "expired address payload was not removed from the byte budget");
 	test_result = true;
 
@@ -567,8 +569,8 @@ static bool cache_test_publication_failures(void) {
 	CHECK(cache_address_result_create(&candidate, "mismatch.cache.test", AF_INET, 1, 10, false), "mismatched publication result could not be created");
 	CHECK(resolver_cache_entry_publish_address(address_entry, DNS_ADDRESS_LOOKUP_OK, &completed_at, &candidate) == RESOLVER_CACHE_PUBLISH_INVALID && candidate.addresses != NULL,
 		"mismatched result was consumed or accepted");
-	CHECK(resolver_cache_entry_view(address_entry, &completed_at, &view) && view.status == RESOLVER_CACHE_VIEW_FRESH_POSITIVE && view.addresses[0].effective_ttl == 100,
-		"invalid publication replaced the old payload");
+	CHECK(resolver_cache_entry_view(address_entry, &completed_at, &view) && view.status == RESOLVER_CACHE_VIEW_FRESH_POSITIVE
+		&& resolver_cache_view_address(&view, 0) != NULL && resolver_cache_view_address(&view, 0)->effective_ttl == 100, "invalid publication replaced the old payload");
 	dns_address_result_destroy(&candidate);
 	CHECK(cache_address_result_create(&candidate, "publish.cache.test", AF_INET, 1, 10, false), "timed publication result could not be created");
 	const struct timespec invalid_time = { .tv_sec = 1001, .tv_nsec = 1000000000L };
@@ -616,8 +618,7 @@ static bool cache_test_record_views(void) {
 	CHECK(last != NULL && resolver_cache_view_address(&first, DNS_ADDRESS_RECORD_LIMIT) == NULL && resolver_cache_view_srv(&first, 0) == NULL, "invalid AAAA view bounds");
 	CHECK(resolver_cache_entry_acquire(cache, "_minecraft._tcp.view.test", ns_t_srv, &srv) == RESOLVER_CACHE_ACQUIRE_OK, "cannot acquire SRV view key");
 	CHECK(cache_srv_result_create(&records, "_minecraft._tcp.view.test", 3, 60, false), "cannot create SRV view data");
-	CHECK(resolver_cache_entry_publish_srv(srv, DNS_SRV_LOOKUP_OK, &now, &records) == RESOLVER_CACHE_PUBLISH_STORED && resolver_cache_entry_view(srv, &now, &second),
-		"cannot read SRV view");
+	CHECK(resolver_cache_entry_publish_srv(srv, DNS_SRV_LOOKUP_OK, &now, &records) == RESOLVER_CACHE_PUBLISH_STORED && resolver_cache_entry_view(srv, &now, &second), "cannot read SRV view");
 	const dns_srv_record *target = resolver_cache_view_srv(&second, 2);
 	CHECK(target != NULL && target->port == 25567 && target->record_ttl == 80 && target->effective_ttl == 60, "SRV view lost record order or TTLs");
 	CHECK(resolver_cache_view_srv(&second, 3) == NULL && resolver_cache_view_srv(&second, SIZE_MAX) == NULL && resolver_cache_view_address(&second, 0) == NULL, "invalid SRV view bounds");

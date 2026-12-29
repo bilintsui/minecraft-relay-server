@@ -15,6 +15,7 @@
 #include <stdint.h>
 
 /* section: headers (project) */
+#include "../resolver/cache.h"
 #include "../resolver/dns.h"
 
 /* section: defines */
@@ -41,7 +42,7 @@ typedef struct {
 
 /* section: functions (exported) */
 /* A NULL mapping leaves target_index unbound for an event-local answer. */
-bool route_srv_order_build(const dns_srv_record *records, size_t count, const uint8_t *mapping, route_srv_order *order);
+bool route_srv_order_build(const resolver_cache_view *view, const uint8_t *mapping, route_srv_order *order);
 bool route_srv_precedes(const dns_srv_record *candidate, const dns_srv_record *current);
 
 #endif
