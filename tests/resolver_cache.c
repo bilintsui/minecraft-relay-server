@@ -597,6 +597,56 @@ cleanup:
 	return test_result;
 }
 
+static bool cache_test_record_views(void) {
+	bool test_result = false;
+	resolver_cache *cache = resolver_cache_create();
+	resolver_cache_entry *address = NULL;
+	resolver_cache_entry *srv = NULL;
+	dns_address_result addresses = { 0 };
+	dns_srv_result records = { 0 };
+	const struct timespec now = { .tv_sec = 123 };
+	resolver_cache_view first;
+	resolver_cache_view second;
+	CHECK(resolver_cache_view_address(NULL, 0) == NULL && resolver_cache_view_srv(NULL, 0) == NULL, "missing view exposed records");
+	CHECK(cache != NULL && resolver_cache_entry_acquire(cache, "address.test", ns_t_aaaa, &address) == RESOLVER_CACHE_ACQUIRE_OK, "cannot acquire AAAA view key");
+	CHECK(cache_address_result_create(&addresses, "address.test", AF_INET6, DNS_ADDRESS_RECORD_LIMIT, 30, false), "cannot create AAAA view data");
+	CHECK(resolver_cache_entry_publish_address(address, DNS_ADDRESS_LOOKUP_OK, &now, &addresses) == RESOLVER_CACHE_PUBLISH_STORED && resolver_cache_entry_view(address, &now, &first),
+		"cannot read AAAA view");
+	const dns_address_record *last = resolver_cache_view_address(&first, DNS_ADDRESS_RECORD_LIMIT - 1);
+	CHECK(last != NULL && resolver_cache_view_address(&first, DNS_ADDRESS_RECORD_LIMIT) == NULL && resolver_cache_view_srv(&first, 0) == NULL, "invalid AAAA view bounds");
+	CHECK(resolver_cache_entry_acquire(cache, "_minecraft._tcp.view.test", ns_t_srv, &srv) == RESOLVER_CACHE_ACQUIRE_OK, "cannot acquire SRV view key");
+	CHECK(cache_srv_result_create(&records, "_minecraft._tcp.view.test", 3, 60, false), "cannot create SRV view data");
+	CHECK(resolver_cache_entry_publish_srv(srv, DNS_SRV_LOOKUP_OK, &now, &records) == RESOLVER_CACHE_PUBLISH_STORED && resolver_cache_entry_view(srv, &now, &second),
+		"cannot read SRV view");
+	const dns_srv_record *target = resolver_cache_view_srv(&second, 2);
+	CHECK(target != NULL && target->port == 25567 && target->record_ttl == 80 && target->effective_ttl == 60, "SRV view lost record order or TTLs");
+	CHECK(resolver_cache_view_srv(&second, 3) == NULL && resolver_cache_view_srv(&second, SIZE_MAX) == NULL && resolver_cache_view_address(&second, 0) == NULL, "invalid SRV view bounds");
+	resolver_cache_entry_release(srv);
+	srv = NULL;
+	CHECK(resolver_cache_view_address(&first, DNS_ADDRESS_RECORD_LIMIT - 1) == last && resolver_cache_view_address(&first, SIZE_MAX) == NULL, "unrelated key changed AAAA view");
+	for (size_t i = 0; i < DNS_ADDRESS_RECORD_LIMIT; i++) {
+		const dns_address_record *record = resolver_cache_view_address(&first, i);
+		CHECK(record != NULL && record->address.family == AF_INET6 && record->address.addr.v6[15] == i + 1 && record->record_ttl == 50 && record->effective_ttl == 30,
+			"AAAA view lost record order or TTLs");
+	}
+	CHECK(cache_address_result_create(&addresses, "address.test", AF_INET6, 1, 0, false) && cache_srv_result_create(&records, "_minecraft._tcp.view.test", 2, 0, false), "cannot create transient data");
+	first = (resolver_cache_view){ .addresses = addresses.addresses, .address_count = 1, .status = RESOLVER_CACHE_VIEW_FRESH_POSITIVE };
+	second = (resolver_cache_view){ .srv_records = records.records, .srv_record_count = 2, .status = RESOLVER_CACHE_VIEW_FRESH_POSITIVE };
+	CHECK(resolver_cache_view_address(&first, 0) == addresses.addresses && resolver_cache_view_srv(&second, 1) == &records.records[1], "transient view did not borrow caller data");
+	first.status = RESOLVER_CACHE_VIEW_FRESH_NODATA;
+	second.status = RESOLVER_CACHE_VIEW_FRESH_NXDOMAIN;
+	CHECK(resolver_cache_view_address(&first, 0) == NULL && resolver_cache_view_srv(&second, 0) == NULL, "negative view exposed stale data");
+	test_result = true;
+
+cleanup:
+	dns_address_result_destroy(&addresses);
+	dns_srv_result_destroy(&records);
+	resolver_cache_entry_release(address);
+	resolver_cache_entry_release(srv);
+	resolver_cache_destroy(cache);
+	return test_result;
+}
+
 /* section: functions (exported) */
 void *__real_calloc(size_t count, size_t size);
 
@@ -621,6 +671,7 @@ int main(void) {
 	CHECK(cache_test_positive_address(), "cache positive-address tests failed");
 	CHECK(cache_test_positive_srv(), "cache positive-SRV tests failed");
 	CHECK(cache_test_publication_failures(), "cache publication-failure tests failed");
+	CHECK(cache_test_record_views(), "cache record-view tests failed");
 	test_result = EXIT_SUCCESS;
 
 cleanup:

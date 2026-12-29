@@ -130,9 +130,12 @@ resolver_cache_publish_status resolver_cache_entry_publish_srv(resolver_cache_en
 uint16_t resolver_cache_entry_query_type(const resolver_cache_entry *entry);
 void resolver_cache_entry_release(resolver_cache_entry *entry);
 bool resolver_cache_entry_retain(resolver_cache_entry *entry);
-/* Views and their record pointers are borrowed until the next publication, expiry check, or final entry release. */
+/* Borrow records until the next publication, expiry check or final release of this entry. Other keys do not invalidate the view. */
 bool resolver_cache_entry_view(resolver_cache_entry *entry, const struct timespec *now, resolver_cache_view *result);
 bool resolver_cache_metrics_get(const resolver_cache *cache, resolver_cache_metrics_snapshot *result);
 resolver_cache_result_fit resolver_cache_result_classify(uint16_t query_type, size_t cname_count, size_t record_count);
+/* Return NULL for a missing, negative, wrong-kind or out-of-range record. Contiguous overlays belong to the caller. */
+const dns_address_record *resolver_cache_view_address(const resolver_cache_view *view, size_t index);
+const dns_srv_record *resolver_cache_view_srv(const resolver_cache_view *view, size_t index);
 
 #endif

@@ -675,3 +675,17 @@ resolver_cache_result_fit resolver_cache_result_classify(uint16_t query_type, si
 	return resolver_cache_result_size(query_type, cname_count, record_count, &size) && size <= (size_t)RESOLVER_CACHE_RESULT_BYTE_LIMIT
 		? RESOLVER_CACHE_RESULT_FIT_OK : RESOLVER_CACHE_RESULT_FIT_BYTES;
 }
+
+const dns_address_record *resolver_cache_view_address(const resolver_cache_view *view, size_t index) {
+	if (view == NULL || view->status != RESOLVER_CACHE_VIEW_FRESH_POSITIVE || view->address_count > DNS_ADDRESS_RECORD_LIMIT || index >= view->address_count || view->addresses == NULL) {
+		return NULL;
+	}
+	return &view->addresses[index];
+}
+
+const dns_srv_record *resolver_cache_view_srv(const resolver_cache_view *view, size_t index) {
+	if (view == NULL || view->status != RESOLVER_CACHE_VIEW_FRESH_POSITIVE || view->srv_record_count > DNS_SRV_RECORD_LIMIT || index >= view->srv_record_count || view->srv_records == NULL) {
+		return NULL;
+	}
+	return &view->srv_records[index];
+}
