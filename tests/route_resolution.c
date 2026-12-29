@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -118,6 +119,22 @@ static resolver_supervisor_completion resolution_completion(resolver_cache_entry
 
 static route_resolution_completion_status resolution_completion_observe(route_resolution *resolution, const resolver_supervisor_completion *completion, const struct timespec *now) {
 	return route_resolution_completion_observe_with_supervisor(resolution, (resolver_supervisor *)(uintptr_t)1, completion, now);
+}
+
+static bool resolution_dispose_in_worker(route_resolution *active, route_bindings *bindings, route_resolution *retired, route_bindings *previous) {
+	pid_t worker = fork();
+	if (worker == -1) {
+		return false;
+	}
+	if (worker == 0) {
+		route_resolution_dispose_in_child(active);
+		route_bindings_dispose_in_child(bindings);
+		route_resolution_dispose_in_child(retired);
+		route_bindings_dispose_in_child(previous);
+		_exit(EXIT_SUCCESS);
+	}
+	int status;
+	return waitpid(worker, &status, 0) == worker && WIFEXITED(status) && WEXITSTATUS(status) == EXIT_SUCCESS;
 }
 
 static int resolution_fixture_write(const char *filename) {
@@ -367,6 +384,7 @@ static bool resolution_test_generation(const hosts_table *hosts) {
 	CHECK(route_bindings_build(routes, hosts, cache, &bindings_second) == ROUTE_BINDINGS_BUILD_OK && bindings_second != NULL, "replacement bindings generation could not be built");
 	CHECK(route_resolution_build(bindings_second, hosts, cache, &now, &resolution_second) == ROUTE_RESOLUTION_BUILD_OK && resolution_second != NULL
 		&& resolution_cache_entry_count(cache) == 5, "replacement coordinator did not retain fresh SRV target entries before handoff");
+	CHECK(resolution_dispose_in_worker(resolution_second, bindings_second, resolution, bindings), "worker failed to dispose of two generations sharing cached answers");
 	route_resolution_destroy(resolution);
 	resolution = NULL;
 	route_bindings_destroy(bindings);
@@ -547,6 +565,7 @@ static bool resolution_test_shared_targets(const hosts_table *hosts) {
 	resolution_schedule_fixture_count = 2;
 	CHECK(route_resolution_schedule(resolution, (resolver_supervisor *)(uintptr_t)1, &now, 2) == ROUTE_PREWARM_COMPLETE
 		&& resolution_release_count == 0, "shared-target address entries could not acquire background ownership");
+	CHECK(resolution_dispose_in_worker(resolution, bindings, NULL, NULL), "worker failed to dispose of shared dynamic targets");
 	static const char *const replacement_targets[] = { "replacement.target" };
 	dns_srv_record replacement_record = { 0 };
 	CHECK(snprintf(replacement_record.target, sizeof(replacement_record.target), "%s", replacement_targets[0]) > 0, "shared-target replacement record could not be prepared");

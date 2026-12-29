@@ -363,6 +363,46 @@ static route_resolution_release_status route_resolution_release_from_operation(r
 	}
 }
 
+static void route_resolution_release_target_arrays(route_resolution_target_set *targets) {
+	free(targets->dependencies);
+	free(targets->records);
+	free(targets->targets);
+}
+
+/* During whole-generation teardown, the two owning tables suffice. No dependency needs to unlink or rehash a cache entry. */
+static void route_resolution_resources_destroy(route_resolution *resolution, bool release_entries) {
+	if (resolution == NULL) {
+		return;
+	}
+	if (resolution->destinations != NULL) {
+		for (size_t i = 0; i < resolution->destination_count; i++) {
+			route_resolution_release_target_arrays(&resolution->destinations[i].targets);
+		}
+	}
+	for (size_t bucket = 0; bucket < resolution->bucket_count; bucket++) {
+		route_resolution_target *target = resolution->target_buckets == NULL ? NULL : resolution->target_buckets[bucket];
+		while (target != NULL) {
+			route_resolution_target *next = target->hash_next;
+			hosts_address_result_destroy(&target->hosts);
+			free(target);
+			target = next;
+		}
+		route_resolution_entry *entry = resolution->buckets == NULL ? NULL : resolution->buckets[bucket];
+		while (entry != NULL) {
+			route_resolution_entry *next = entry->hash_next;
+			if (release_entries && entry->owned) {
+				resolver_cache_entry_release(entry->cache_entry);
+			}
+			free(entry);
+			entry = next;
+		}
+	}
+	free(resolution->buckets);
+	free(resolution->destinations);
+	free(resolution->target_buckets);
+	free(resolution);
+}
+
 static route_prewarm_status route_resolution_schedule_status(resolver_supervisor_schedule_status status) {
 	switch (status) {
 		case RESOLVER_SUPERVISOR_SCHEDULE_STARTED:
@@ -567,13 +607,10 @@ static route_resolution_operation_status route_resolution_target_remove(route_re
 }
 
 static void route_resolution_target_set_destroy_data(route_resolution_target_set *targets) {
-	if (targets == NULL) {
-		return;
+	if (targets != NULL) {
+		route_resolution_release_target_arrays(targets);
+		memset(targets, 0, sizeof(*targets));
 	}
-	free(targets->dependencies);
-	free(targets->records);
-	free(targets->targets);
-	memset(targets, 0, sizeof(*targets));
 }
 
 static bool route_resolution_target_set_name_add(route_resolution *resolution, route_resolution_target_set *targets, const char *name, uint8_t *index, bool *created) {
@@ -1053,33 +1090,11 @@ bool route_resolution_destination_target_get(const route_resolution *resolution,
 }
 
 void route_resolution_destroy(route_resolution *resolution) {
-	if (resolution == NULL) {
-		return;
-	}
-	for (size_t destination_index = 0; destination_index < resolution->destination_count; destination_index++) {
-		route_resolution_destination *destination = &resolution->destinations[destination_index];
-		route_resolution_target_set_unlink(resolution, &destination->targets, NULL);
-		for (size_t dependency_index = 0; dependency_index < destination->owner_dependency_count; dependency_index++) {
-			route_resolution_dependency_unlink(resolution, &destination->owner_dependencies[dependency_index], NULL);
-		}
-	}
-	if (resolution->buckets != NULL) {
-		for (size_t bucket = 0; bucket < resolution->bucket_count; bucket++) {
-			route_resolution_entry *entry = resolution->buckets[bucket];
-			while (entry != NULL) {
-				route_resolution_entry *next = entry->hash_next;
-				if (entry->owned) {
-					resolver_cache_entry_release(entry->cache_entry);
-				}
-				free(entry);
-				entry = next;
-			}
-		}
-	}
-	free(resolution->buckets);
-	free(resolution->destinations);
-	free(resolution->target_buckets);
-	free(resolution);
+	route_resolution_resources_destroy(resolution, true);
+}
+
+void route_resolution_dispose_in_child(route_resolution *resolution) {
+	route_resolution_resources_destroy(resolution, false);
 }
 
 route_prewarm_status route_resolution_schedule(route_resolution *resolution, resolver_supervisor *supervisor, const struct timespec *now, size_t batch_limit) {

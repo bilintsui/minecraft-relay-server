@@ -33,12 +33,17 @@ struct route_generation {
 };
 
 /* section: functions (local) */
-static void route_generation_resources_destroy(route_generation *generation) {
+static void route_generation_resources_destroy(route_generation *generation, bool in_child) {
 	if (generation == NULL) {
 		return;
 	}
-	route_resolution_destroy(generation->resolution);
-	route_bindings_destroy(generation->bindings);
+	if (in_child) {
+		route_resolution_dispose_in_child(generation->resolution);
+		route_bindings_dispose_in_child(generation->bindings);
+	} else {
+		route_resolution_destroy(generation->resolution);
+		route_bindings_destroy(generation->bindings);
+	}
 	route_table_destroy(generation->routes);
 	hosts_table_destroy(generation->hosts);
 	config_destroy(generation->config);
@@ -75,7 +80,7 @@ route_generation_create_status route_generation_create(uint64_t identity, conf *
 }
 
 void route_generation_dispose_in_child(route_generation *generation) {
-	route_generation_resources_destroy(generation);
+	route_generation_resources_destroy(generation, true);
 }
 
 const hosts_table *route_generation_hosts(const route_generation *generation) {
@@ -96,7 +101,7 @@ size_t route_generation_release(route_generation *generation) {
 	}
 	generation->reference_count--;
 	if (generation->reference_count == 0) {
-		route_generation_resources_destroy(generation);
+		route_generation_resources_destroy(generation, false);
 		return 0;
 	}
 	return generation->reference_count;

@@ -36,7 +36,9 @@ typedef enum {
 	GENERATION_DESTROY_BINDINGS,
 	GENERATION_DESTROY_ROUTES,
 	GENERATION_DESTROY_HOSTS,
-	GENERATION_DESTROY_CONFIG
+	GENERATION_DESTROY_CONFIG,
+	GENERATION_DISPOSE_RESOLUTION,
+	GENERATION_DISPOSE_BINDINGS
 } generation_destroy_kind;
 typedef struct {
 	route_bindings *bindings;
@@ -119,7 +121,8 @@ static bool generation_test_dispose_in_child(void) {
 	CHECK(route_generation_retain(generation) && route_generation_retain(generation) && route_generation_reference_count(generation) == 3, "child-dispose generation references could not be prepared");
 	route_generation_dispose_in_child(generation);
 	generation = NULL;
-	CHECK(generation_destroy_count == 5, "child dispose honored the inherited reference count");
+	CHECK(generation_destroy_count == 5 && generation_destroy_kinds[0] == GENERATION_DISPOSE_RESOLUTION && generation_destroy_kinds[1] == GENERATION_DISPOSE_BINDINGS,
+		"child disposal honored inherited references or used the parent teardown path");
 	test_result = true;
 
 cleanup:
@@ -199,6 +202,14 @@ void __wrap_route_table_destroy(route_table *table) {
 		return;
 	}
 	generation_destroy_observe(GENERATION_DESTROY_ROUTES);
+}
+
+void route_bindings_dispose_in_child(route_bindings *bindings) {
+	generation_destroy_observe(bindings == generation_expected.bindings ? GENERATION_DISPOSE_BINDINGS : GENERATION_DESTROY_BINDINGS);
+}
+
+void route_resolution_dispose_in_child(route_resolution *resolution) {
+	generation_destroy_observe(resolution == generation_expected.resolution ? GENERATION_DISPOSE_RESOLUTION : GENERATION_DESTROY_RESOLUTION);
 }
 
 /* section: functions (entry point) */

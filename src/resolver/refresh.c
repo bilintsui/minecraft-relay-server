@@ -422,6 +422,22 @@ void resolver_refresh_destroy(resolver_refresh *state) {
 	}
 }
 
+void resolver_refresh_dispose_in_child(resolver_refresh *state) {
+	if (state == NULL) {
+		return;
+	}
+	/* Each request is indexed twice. The owner chains cover them all without touching the key array. */
+	for (size_t bucket = 0; bucket < RESOLVER_CACHE_ENTRY_LIMIT; bucket++) {
+		refresh_request *request = state->requests[bucket];
+		while (request != NULL) {
+			refresh_request *next = request->by_owner;
+			free(request);
+			request = next;
+		}
+	}
+	free(state);
+}
+
 void resolver_refresh_metrics_get(const resolver_refresh *state, const struct timespec *now, resolver_refresh_metrics *result) {
 	*result = state == NULL ? (resolver_refresh_metrics){ 0 } : state->metrics;
 	if (state != NULL) {

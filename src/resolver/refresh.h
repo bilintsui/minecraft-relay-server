@@ -36,6 +36,8 @@ bool resolver_refresh_commit(resolver_refresh *state, resolver_supervisor *super
 resolver_refresh *resolver_refresh_create(void);
 /* Destroy after detaching the supervisor or tearing it down, before destroying the cache. */
 void resolver_refresh_destroy(resolver_refresh *state);
+/* In a forked worker, release inherited storage without accessing the listener cache. */
+void resolver_refresh_dispose_in_child(resolver_refresh *state);
 void resolver_refresh_metrics_get(const resolver_refresh *state, const struct timespec *now, resolver_refresh_metrics *result);
 void resolver_refresh_observe(void *context, resolver_cache_entry *entry, resolver_supervisor_refresh_event event, const struct timespec *now);
 /* During reconciliation keep outstanding one-time lookups and cooldowns for eligible owner/target pairs. This never initiates work. */

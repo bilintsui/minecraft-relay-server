@@ -132,6 +132,19 @@ static route_bindings_build_status route_bindings_destination_prepare(route_bind
 	return ROUTE_BINDINGS_BUILD_OK;
 }
 
+static void route_bindings_free(route_bindings *bindings) {
+	if (bindings->destinations != NULL) {
+		for (size_t i = 0; i < bindings->destination_count; i++) {
+			if (bindings->destinations[i].hosts.addresses != NULL) {
+				hosts_address_result_destroy(&bindings->destinations[i].hosts);
+			}
+		}
+	}
+	free(bindings->destinations);
+	free(bindings->entries);
+	free(bindings);
+}
+
 /* section: functions (exported) */
 route_bindings_build_status route_bindings_build(const route_table *routes, const hosts_table *hosts, resolver_cache *cache, route_bindings **result) {
 	if (routes == NULL || hosts == NULL || cache == NULL || result == NULL || *result != NULL) {
@@ -199,15 +212,16 @@ void route_bindings_destroy(route_bindings *bindings) {
 	if (bindings == NULL) {
 		return;
 	}
-	for (size_t destination_index = 0; destination_index < bindings->destination_count; destination_index++) {
-		hosts_address_result_destroy(&bindings->destinations[destination_index].hosts);
-	}
 	for (size_t entry_index = 0; entry_index < bindings->entry_count; entry_index++) {
 		resolver_cache_entry_release(bindings->entries[entry_index]);
 	}
-	free(bindings->destinations);
-	free(bindings->entries);
-	free(bindings);
+	route_bindings_free(bindings);
+}
+
+void route_bindings_dispose_in_child(route_bindings *bindings) {
+	if (bindings != NULL) {
+		route_bindings_free(bindings);
+	}
 }
 
 size_t route_bindings_entry_count(const route_bindings *bindings) {

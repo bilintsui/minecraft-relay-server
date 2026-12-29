@@ -190,7 +190,7 @@ static exit_code listener_worker_run(listener_connection *connection, net_addrbu
 	listener_socket_close(listener);
 	resolver_supervisor_dispose_in_child(context->resolver);
 	context->resolver = NULL;
-	resolver_refresh_destroy(context->refresh);
+	resolver_refresh_dispose_in_child(context->refresh);
 	context->refresh = NULL;
 	listener_worker_parent_status parent = listener_worker_parent_attach(listener_pid, &events->previous_signal_mask, snapshot);
 	for (size_t i = 0; i < context->workers.count; i++) {

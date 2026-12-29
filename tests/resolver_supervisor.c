@@ -192,7 +192,7 @@ static bool supervisor_request_receive(int socket_fd, resolver_ipc_request *requ
 	return received > 0 && resolver_ipc_request_decode(packet, (size_t)received, request) == RESOLVER_IPC_CODEC_OK;
 }
 
-static bool supervisor_response_address_send(int socket_fd, const resolver_ipc_request *request, const struct timespec *completed_at, uint32_t ttl) {
+static bool supervisor_response_address_begin(int socket_fd, const resolver_ipc_request *request, const struct timespec *completed_at) {
 	resolver_ipc_response_begin begin = {
 		.completed_at = *completed_at,
 		.query_class = request->query_class,
@@ -206,9 +206,15 @@ static bool supervisor_response_address_send(int socket_fd, const resolver_ipc_r
 	snprintf(begin.question_name, sizeof(begin.question_name), "%s", request->query_name);
 	uint8_t packet[RESOLVER_IPC_PACKET_BYTE_LIMIT];
 	size_t packet_size;
-	if (resolver_ipc_response_begin_encode(&begin, packet, sizeof(packet), &packet_size) != RESOLVER_IPC_CODEC_OK || !supervisor_packet_send(socket_fd, packet, packet_size)) {
+	return resolver_ipc_response_begin_encode(&begin, packet, sizeof(packet), &packet_size) == RESOLVER_IPC_CODEC_OK && supervisor_packet_send(socket_fd, packet, packet_size);
+}
+
+static bool supervisor_response_address_send(int socket_fd, const resolver_ipc_request *request, const struct timespec *completed_at, uint32_t ttl) {
+	if (!supervisor_response_address_begin(socket_fd, request, completed_at)) {
 		return false;
 	}
+	uint8_t packet[RESOLVER_IPC_PACKET_BYTE_LIMIT];
+	size_t packet_size;
 	resolver_ipc_response_address address = {
 		.index = 0,
 		.query_id = request->query_id,
@@ -546,29 +552,64 @@ static bool supervisor_test_child_dispose(void) {
 	sigset_t signal_mask;
 	sigemptyset(&signal_mask);
 	struct timespec now = { .tv_sec = 275 };
-	resolver_supervisor *supervisor = NULL;
-	resolver_cache *cache = NULL;
-	resolver_cache_entry *entry = NULL;
 	supervisor_fake_reset();
 	resolver_supervisor_dispose_in_child(NULL);
-	supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create(NULL);
-	entry = supervisor_cache_entry_create(cache, "child-dispose.supervisor.test", ns_t_a);
-	CHECK(supervisor != NULL && cache != NULL && entry != NULL, "child-disposal test state could not be created");
-	CHECK(resolver_supervisor_entry_schedule(supervisor, entry, &now) == RESOLVER_SUPERVISOR_SCHEDULE_STARTED, "child-disposal test job could not be scheduled");
-	resolver_supervisor_dispose_in_child(supervisor);
-	supervisor = NULL;
-	for (size_t helper_index = 0; helper_index < RESOLVER_SUPERVISOR_HELPER_COUNT; helper_index++) {
-		CHECK(supervisor_helpers[helper_index].active && supervisor_helpers[helper_index].last_signal == 0 && supervisor_helpers[helper_index].wait_count == 0,
-			"child disposal signalled or reaped a listener-owned helper");
-		struct pollfd poll_fd = { .fd = supervisor_helpers[helper_index].peer_fd, .events = POLLIN | POLLHUP };
-		CHECK(poll(&poll_fd, 1, 0) == 1 && (poll_fd.revents & POLLHUP) != 0, "child disposal did not close an inherited helper channel");
+	resolver_refresh_dispose_in_child(NULL);
+	resolver_supervisor *supervisor = resolver_supervisor_create(&signal_mask, &now);
+	resolver_cache *cache = resolver_cache_create(NULL);
+	resolver_refresh *state = resolver_refresh_create();
+	resolver_cache_entry *owner = supervisor_cache_entry_create(cache, "_minecraft._tcp.srv.test", ns_t_srv);
+	resolver_cache_entry *a = supervisor_cache_entry_create(cache, "negative.supervisor.test", ns_t_a);
+	resolver_cache_entry *aaaa = supervisor_cache_entry_create(cache, "negative.supervisor.test", ns_t_aaaa);
+	resolver_cache_entry *third = supervisor_cache_entry_create(cache, "third.supervisor.test", ns_t_a);
+	resolver_cache_entry *queued = supervisor_cache_entry_create(cache, "queued.supervisor.test", ns_t_a);
+	resolver_supervisor_completion completion = { 0 };
+	CHECK(supervisor && cache && state && owner && a && aaaa && third && queued && supervisor_refresh_owner(owner, &now), "child-disposal fixture failed");
+	CHECK(resolver_refresh_supplement(state, owner, a, aaaa, &now), "child-disposal supplement failed");
+	CHECK(resolver_supervisor_entry_schedule(supervisor, a, &now) == RESOLVER_SUPERVISOR_SCHEDULE_STARTED
+		&& resolver_supervisor_entry_schedule(supervisor, aaaa, &now) == RESOLVER_SUPERVISOR_SCHEDULE_STARTED, "child-disposal jobs could not be scheduled");
+	int first = supervisor_fake_peer(supervisor, 0), second = supervisor_fake_peer(supervisor, 1);
+	resolver_ipc_request request;
+	CHECK(supervisor_request_receive(first, &request) && supervisor_response_address_send(first, &request, &now, 0)
+		&& supervisor_request_receive(second, &request) && supervisor_response_address_begin(second, &request, &now)
+		&& resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_OK, "child-disposal response processing failed");
+	resolver_supervisor_job_view job;
+	CHECK(resolver_supervisor_entry_view(supervisor, a, &job) && job.state == RESOLVER_SUPERVISOR_JOB_COMPLETE
+		&& resolver_supervisor_entry_view(supervisor, aaaa, &job) && job.state == RESOLVER_SUPERVISOR_JOB_DISPATCHED, "missing transient completion or partial assembly");
+	CHECK(resolver_supervisor_entry_schedule_interactive(supervisor, third, &now) == RESOLVER_SUPERVISOR_SCHEDULE_STARTED
+		&& resolver_supervisor_entry_schedule_interactive(supervisor, queued, &now) == RESOLVER_SUPERVISOR_SCHEDULE_STARTED
+		&& resolver_supervisor_entry_view(supervisor, queued, &job) && job.state == RESOLVER_SUPERVISOR_JOB_QUEUED, "missing queued job");
+	/* Child teardown must work even if fork excluded the cache mapping. The listener retains all four jobs and both refresh requests. */
+	pid_t worker = fork();
+	CHECK(worker != -1, "cannot fork disposal worker");
+	if (worker == 0) {
+		resolver_supervisor_dispose_in_child(supervisor);
+		resolver_refresh_dispose_in_child(state);
+		for (size_t i = 0; i < RESOLVER_SUPERVISOR_HELPER_COUNT; i++) {
+			struct pollfd fd = { .fd = supervisor_helpers[i].supervisor_fd, .events = POLLIN };
+			if (poll(&fd, 1, 0) != 1 || !(fd.revents & POLLNVAL) || supervisor_helpers[i].last_signal || supervisor_helpers[i].wait_count) {
+				_exit(EXIT_FAILURE);
+			}
+		}
+		_exit(EXIT_SUCCESS);
 	}
+	siginfo_t info;
+	CHECK(waitid(P_PID, (id_t)worker, &info, WEXITED) == 0 && info.si_code == CLD_EXITED && info.si_status == EXIT_SUCCESS, "worker failed to dispose of inherited resources");
+	resolver_refresh_metrics metrics;
+	resolver_refresh_metrics_get(state, &now, &metrics);
+	CHECK(metrics.entries_current == 2 && resolver_supervisor_job_count(supervisor) == 4 && resolver_supervisor_completion_take(supervisor, &completion)
+		&& completion.entry == a && completion.publication == RESOLVER_CACHE_PUBLISH_TRANSIENT, "parent lost completion or refresh state after fork");
 	test_result = true;
 
 cleanup:
+	supervisor_completion_clear(&completion);
 	resolver_supervisor_destroy(supervisor);
-	resolver_cache_entry_release(entry);
+	resolver_refresh_destroy(state);
+	resolver_cache_entry_release(queued);
+	resolver_cache_entry_release(third);
+	resolver_cache_entry_release(owner);
+	resolver_cache_entry_release(a);
+	resolver_cache_entry_release(aaaa);
 	resolver_cache_destroy(cache);
 	supervisor_fake_reset();
 	return test_result;

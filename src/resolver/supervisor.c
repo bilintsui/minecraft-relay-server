@@ -340,6 +340,12 @@ static void resolver_supervisor_job_queue_remove(resolver_supervisor *supervisor
 	}
 }
 
+static void resolver_supervisor_job_free(resolver_supervisor_job *job) {
+	resolver_ipc_assembly_destroy(job->assembly);
+	resolver_ipc_assembly_result_destroy(&job->response);
+	free(job);
+}
+
 static void resolver_supervisor_job_destroy(resolver_supervisor *supervisor, resolver_supervisor_job *job) {
 	if (job == NULL) {
 		return;
@@ -350,13 +356,11 @@ static void resolver_supervisor_job_destroy(resolver_supervisor *supervisor, res
 		resolver_supervisor_job_completion_remove(supervisor, job);
 	}
 	resolver_supervisor_job_hash_remove(supervisor, job);
-	resolver_ipc_assembly_destroy(job->assembly);
-	resolver_ipc_assembly_result_destroy(&job->response);
 	resolver_cache_entry_release(job->entry);
 	if (supervisor->job_count > 0) {
 		supervisor->job_count--;
 	}
-	free(job);
+	resolver_supervisor_job_free(job);
 }
 
 static size_t *resolver_supervisor_job_interest(resolver_supervisor_job *job, resolver_supervisor_priority priority, bool refresh) {
@@ -559,6 +563,21 @@ static void resolver_supervisor_jobs_destroy_all(resolver_supervisor *supervisor
 				}
 			}
 			resolver_supervisor_job_destroy(supervisor, job);
+		}
+	}
+}
+
+static void resolver_supervisor_jobs_dispose_in_child(resolver_supervisor *supervisor) {
+	if (supervisor->buckets == NULL) {
+		return;
+	}
+	/* Queues and helpers borrow these jobs. Only follow the owning links, without consulting job->entry. */
+	for (size_t bucket = 0; bucket < RESOLVER_SUPERVISOR_JOB_LIMIT; bucket++) {
+		resolver_supervisor_job *job = supervisor->buckets[bucket];
+		while (job != NULL) {
+			resolver_supervisor_job *next = job->hash_next;
+			resolver_supervisor_job_free(job);
+			job = next;
 		}
 	}
 }
@@ -987,15 +1006,17 @@ static void resolver_supervisor_resources_destroy(resolver_supervisor *superviso
 	if (supervisor == NULL) {
 		return;
 	}
-	resolver_supervisor_jobs_destroy_all(supervisor);
+	if (terminate_processes) {
+		resolver_supervisor_jobs_destroy_all(supervisor);
+	} else {
+		resolver_supervisor_jobs_dispose_in_child(supervisor);
+	}
 	if (supervisor->helpers != NULL) {
 		for (size_t helper_index = 0; helper_index < RESOLVER_SUPERVISOR_HELPER_COUNT; helper_index++) {
 			if (terminate_processes) {
 				resolver_supervisor_helper_process_close(supervisor, &supervisor->helpers[helper_index], SIGKILL);
 			} else if (supervisor->helpers[helper_index].fd != -1) {
 				close(supervisor->helpers[helper_index].fd);
-				supervisor->helpers[helper_index].fd = -1;
-				supervisor->helpers[helper_index].process_id = -1;
 			}
 		}
 	}

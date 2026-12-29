@@ -84,7 +84,7 @@ typedef struct {
 /* Release every background interest still owned by this live generation. Each local ownership marker is cleared even when supervisor I/O fails. */
 route_resolution_release_status route_resolution_background_release(route_resolution *resolution, resolver_supervisor *supervisor, const struct timespec *now);
 /* The bindings, hosts table, and cache must outlive the returned generation coordinator. Building observes fresh entries at now so a replacement generation retains discovered targets
- * before the old generation is destroyed. A forked worker may destroy its private copy without affecting listener-owned references.
+ * before the old generation is destroyed. Forked workers must use route_resolution_dispose_in_child().
  */
 route_resolution_build_status route_resolution_build(const route_bindings *bindings, const hosts_table *hosts, resolver_cache *cache, const struct timespec *now, route_resolution **result);
 /* Observing a completion never consumes it; the caller remains responsible for completion destruction. */
@@ -99,6 +99,8 @@ route_srv_order_view route_resolution_destination_srv_order(const route_resoluti
 /* Target views and all pointed-to data are borrowed until the coordinator is updated or destroyed. */
 bool route_resolution_destination_target_get(const route_resolution *resolution, size_t destination_index, size_t target_index, route_resolution_target_view *result);
 void route_resolution_destroy(route_resolution *resolution);
+/* In a forked worker, release inherited storage without accessing the listener cache. */
+void route_resolution_dispose_in_child(route_resolution *resolution);
 /* CAPACITY and MEMORY are recoverable prewarm pressure; BAD_ARGUMENT, IO, and TIME retire the owning listener resolver runtime. */
 route_prewarm_status route_resolution_schedule(route_resolution *resolution, resolver_supervisor *supervisor, const struct timespec *now, size_t batch_limit);
 bool route_resolution_scheduling_complete(const route_resolution *resolution);
