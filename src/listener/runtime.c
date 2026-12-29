@@ -380,7 +380,12 @@ static exit_code listener_loop(listener_context *context, listener_socket *liste
 		goto release_resources;
 	}
 	if (listener_resolver_init(context, &events) == -1) {
-		if (context->dns_cache == NULL) {
+		if (context->dns_diagnostics.exclusion_failed) {
+			LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot exclude DNS cache from fork: %s", strerror(errno));
+			if (context->dns_diagnostics.rollback_errno != 0) {
+				LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot release DNS cache mapping after failed exclusion: %s", strerror(context->dns_diagnostics.rollback_errno));
+			}
+		} else if (context->dns_cache == NULL) {
 			LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot initialize DNS cache mapping: %s", strerror(errno));
 		} else {
 			LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot initialize resolver runtime: %s", strerror(errno));

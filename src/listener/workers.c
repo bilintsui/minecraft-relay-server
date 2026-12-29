@@ -188,6 +188,8 @@ static exit_code listener_worker_run(listener_connection *connection, net_addrbu
 	}
 	listener_events_dispose_in_child(events);
 	listener_socket_close(listener);
+	/* The listener mapping is absent in this child. Only dispose of inherited heap objects. */
+	context->dns_cache = NULL;
 	resolver_supervisor_dispose_in_child(context->resolver);
 	context->resolver = NULL;
 	resolver_refresh_dispose_in_child(context->refresh);
@@ -197,8 +199,6 @@ static exit_code listener_worker_run(listener_connection *connection, net_addrbu
 		route_activity_worker_remove(context->workers.slots[i].activity, NULL);
 	}
 	listener_generation_dispose_in_child(context);
-	resolver_cache_destroy(context->dns_cache);
-	context->dns_cache = NULL;
 	if (parent != LISTENER_WORKER_PARENT_READY) {
 		return parent == LISTENER_WORKER_PARENT_EXITED ? EXITCODE_OK : EXITCODE_INTERNAL;
 	}

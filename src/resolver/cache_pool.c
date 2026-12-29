@@ -112,6 +112,18 @@ resolver_cache *cache_pool_create(resolver_cache_diagnostics *diagnostics) {
 	if (cache == MAP_FAILED) {
 		return NULL;
 	}
+	/* Do not publish or touch the mapping until fork exclusion covers the entire range. */
+	if (madvise(cache, length, MADV_DONTFORK) == -1) {
+		int failure = errno;
+		if (diagnostics != NULL) {
+			diagnostics->exclusion_failed = true;
+		}
+		if (munmap(cache, length) == -1 && diagnostics != NULL) {
+			diagnostics->rollback_errno = errno;
+		}
+		errno = failure;
+		return NULL;
+	}
 	cache->diagnostics = diagnostics;
 	cache->page_size = (uint32_t)page_size;
 	cache->next_entry_id = 1;

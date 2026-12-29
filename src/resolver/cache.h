@@ -47,6 +47,8 @@ typedef enum {
 } resolver_cache_acquire_status;
 typedef struct resolver_cache_diagnostics {
 	uint64_t reservation_failures;
+	int rollback_errno;
+	bool exclusion_failed;
 } resolver_cache_diagnostics;
 typedef struct resolver_cache_entry resolver_cache_entry;
 typedef struct {
