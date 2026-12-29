@@ -60,6 +60,9 @@ typedef struct listener_context {
 	const char *config_filename_full;
 	size_t dial_available;
 	resolver_cache *dns_cache;
+	resolver_cache_diagnostics dns_diagnostics;
+	uint64_t dns_reservation_logged;
+	struct timespec dns_reservation_at;
 	uint64_t generation_next_identity;
 	route_generation_registry *generations;
 	hosts_table *hosts;

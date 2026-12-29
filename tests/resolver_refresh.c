@@ -520,7 +520,7 @@ int main(void) {
 	};
 	for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
 		resolver_supervisor fixture = {
-			.cache = resolver_cache_create(),
+			.cache = resolver_cache_create(NULL),
 			.state = resolver_refresh_create(),
 			.now = { .tv_sec = 100 },
 			.status = RESOLVER_SUPERVISOR_SCHEDULE_STARTED

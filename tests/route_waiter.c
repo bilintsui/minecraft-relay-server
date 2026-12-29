@@ -185,7 +185,7 @@ static bool waiter_fixture_build(waiter_fixture *fixture, const hosts_table *hos
 		return false;
 	}
 	memset(fixture, 0, sizeof(*fixture));
-	fixture->cache = resolver_cache_create();
+	fixture->cache = resolver_cache_create(NULL);
 	fixture->config.proxy = cJSON_Parse(json);
 	fixture->identity = 71;
 	fixture->reference_count = 1;

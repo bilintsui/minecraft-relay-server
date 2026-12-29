@@ -10,7 +10,6 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -18,6 +17,7 @@
 #include "../metrics.h"
 #include "../timeutil.h"
 #include "cache_charge.h"
+#include "cache_pool.h"
 #include "util.h"
 
 /* section: headers (self) */
@@ -28,69 +28,51 @@
 #define RESOLVER_CACHE_HASH_OFFSET	UINT64_C(14695981039346656037)
 #define RESOLVER_CACHE_HASH_PRIME	UINT64_C(1099511628211)
 
-/* section: types */
-typedef enum {
-	RESOLVER_CACHE_PAYLOAD_ADDRESS,
-	RESOLVER_CACHE_PAYLOAD_SRV
-} resolver_cache_payload_type;
-typedef struct {
-	struct timespec completed_at;
-	struct timespec expires_at;
-	size_t owned_bytes;
-	union {
-		dns_address_result address;
-		dns_srv_result srv;
-	} result;
-	resolver_cache_view_status status;
-	resolver_cache_payload_type type;
-} resolver_cache_payload;
-struct resolver_cache_entry {
-	resolver_cache *cache;
-	uint64_t hash;
-	uint64_t id;
-	char name[NS_MAXDNAME];
-	struct resolver_cache_entry *next;
-	resolver_cache_payload *payload;
-	uint16_t query_type;
-	size_t reference_count;
-};
-struct resolver_cache {
-	resolver_cache_entry **buckets;
-	size_t bucket_count;
-	size_t entry_count;
-	resolver_cache_metrics_state metrics;
-	uint64_t next_entry_id;
-	size_t owned_bytes;
-};
-
 /* section: functions (local) */
-static resolver_cache_entry *resolver_cache_entry_find(const resolver_cache *cache, const char *name, uint16_t query_type, uint64_t hash) {
-	size_t bucket_index = (size_t)(hash % cache->bucket_count);
-	for (resolver_cache_entry *entry = cache->buckets[bucket_index]; entry != NULL; entry = entry->next) {
-		if (entry->hash == hash && entry->query_type == query_type && strcmp(entry->name, name) == 0) {
-			return entry;
-		}
-	}
-	return NULL;
+static size_t resolver_cache_data_slots(uint16_t query_type, size_t count) {
+	return query_type == ns_t_srv ? count : (count + CACHE_POOL_ADDRESSES - 1) / CACHE_POOL_ADDRESSES;
 }
 
-static void resolver_cache_entry_payload_clear(resolver_cache_entry *entry) {
-	if (entry->payload == NULL) {
-		return;
+/* Save all indices before releasing any page containing them. The first slot is always the header. */
+static size_t resolver_cache_payload_slots(const resolver_cache *cache, const resolver_cache_entry *entry, uint32_t *slots) {
+	if (entry->payload == 0) {
+		return 0;
 	}
-	resolver_cache_payload *payload = entry->payload;
-	entry->payload = NULL;
-	if (payload->type == RESOLVER_CACHE_PAYLOAD_ADDRESS) {
-		dns_address_result_destroy(&payload->result.address);
-	} else {
-		dns_srv_result_destroy(&payload->result.srv);
+	const cache_pool_payload *payload = &cache->slots[entry->payload - 1].payload;
+	size_t count = resolver_cache_data_slots(entry->query_type, payload->count);
+	slots[0] = entry->payload;
+	memcpy(slots + 1, payload->slots, count * sizeof(*slots));
+	return 1 + count;
+}
+
+static void resolver_cache_entry_clear(resolver_cache *cache, resolver_cache_entry *entry, bool release_entry) {
+	uint32_t slots[CACHE_POOL_KEY_SLOTS];
+	size_t count = resolver_cache_payload_slots(cache, entry, slots);
+	if (entry->payload != 0) {
+		cache->owned_bytes -= cache->slots[entry->payload - 1].payload.owned_bytes;
+		entry->payload = 0;
 	}
-	if (entry->cache->owned_bytes >= payload->owned_bytes) {
-		entry->cache->owned_bytes -= payload->owned_bytes;
-	} else {
-		entry->cache->owned_bytes = 0;
+	if (release_entry) {
+		cache->owned_bytes -= sizeof(cache_charge_entry);
+		cache->entry_count--;
+		slots[count++] = entry->self;
+		entry->self = 0;
 	}
-	free(payload);
+	if (count > 0) {
+		cache_pool_release(cache, slots, count);
+	}
+}
+
+static resolver_cache_entry *resolver_cache_entry_find(resolver_cache *cache, const char *name, uint16_t query_type, uint64_t hash) {
+	uint32_t index = cache_pool_buckets(cache)[hash % RESOLVER_CACHE_ENTRY_LIMIT];
+	while (index != 0) {
+		resolver_cache_entry *entry = &cache->slots[index - 1].entry;
+		if (entry->query_type == query_type && strcmp(entry->name, name) == 0) {
+			return entry;
+		}
+		index = entry->next;
+	}
+	return NULL;
 }
 
 static bool resolver_cache_expiry_calculate(const struct timespec *completed_at, uint32_t ttl, struct timespec *expires_at) {
@@ -183,9 +165,19 @@ static metrics_query_type resolver_cache_metrics_query_type(uint16_t query_type)
 	}
 }
 
-static resolver_cache_publish_status resolver_cache_entry_payload_publish(resolver_cache_entry *entry, resolver_cache_payload_type payload_type, resolver_cache_view_status view_status,
+static bool resolver_cache_reserve(resolver_cache *cache, uint32_t *slots, size_t count) {
+	if (cache_pool_reserve(cache, slots, count)) {
+		return true;
+	}
+	/* Admission already succeeded. A physical shortage is an internal error, never a configured limit. */
+	if (cache->diagnostics != NULL && cache->diagnostics->reservation_failures != UINT64_MAX) {
+		cache->diagnostics->reservation_failures++;
+	}
+	return false;
+}
+
+static resolver_cache_publish_status resolver_cache_entry_payload_publish(resolver_cache *cache, resolver_cache_entry *entry, resolver_cache_view_status view_status,
 	const struct timespec *completed_at, uint32_t ttl, size_t result_size, void *result) {
-	resolver_cache *cache = entry->cache;
 	resolver_cache_metrics_query *metrics = &cache->metrics.query[resolver_cache_metrics_query_type(entry->query_type)];
 	if (!timeutil_valid(completed_at)) {
 		return RESOLVER_CACHE_PUBLISH_TIME;
@@ -195,38 +187,57 @@ static resolver_cache_publish_status resolver_cache_entry_payload_publish(resolv
 		return RESOLVER_CACHE_PUBLISH_LIMIT;
 	}
 	if (ttl == 0) {
-		resolver_cache_entry_payload_clear(entry);
+		resolver_cache_entry_clear(cache, entry, false);
 		return RESOLVER_CACHE_PUBLISH_TRANSIENT;
 	}
 	struct timespec expires_at;
 	if (!resolver_cache_expiry_calculate(completed_at, ttl, &expires_at)) {
 		return RESOLVER_CACHE_PUBLISH_TIME;
 	}
-	size_t old_payload_size = entry->payload == NULL ? 0 : entry->payload->owned_bytes;
+	size_t old_payload_size = entry->payload == 0 ? 0 : cache->slots[entry->payload - 1].payload.owned_bytes;
 	size_t retained_size = cache->owned_bytes - old_payload_size;
 	if (result_size > (size_t)RESOLVER_CACHE_OWNED_BYTE_LIMIT || retained_size > (size_t)RESOLVER_CACHE_OWNED_BYTE_LIMIT - result_size) {
 		resolver_cache_metrics_increment(cache, &metrics->publish_limit_owned_bytes);
 		return RESOLVER_CACHE_PUBLISH_LIMIT;
 	}
-	resolver_cache_payload *payload = calloc(1, sizeof(*payload));
-	if (payload == NULL) {
+	dns_address_result *address = entry->query_type == ns_t_srv ? NULL : result;
+	dns_srv_result *srv = entry->query_type == ns_t_srv ? result : NULL;
+	size_t records = srv != NULL ? srv->record_count : address->address_count;
+	uint32_t slots[CACHE_POOL_KEY_SLOTS];
+	size_t old_count = resolver_cache_payload_slots(cache, entry, slots);
+	size_t new_count = 1 + resolver_cache_data_slots(entry->query_type, records);
+	if (new_count > old_count && !resolver_cache_reserve(cache, slots + old_count, new_count - old_count)) {
 		return RESOLVER_CACHE_PUBLISH_MEMORY;
 	}
+
+	/* All fallible work is complete. Reuse the common prefix even when the logical charge shrinks but the slot count grows. */
+	cache_pool_payload *payload = &cache->slots[slots[0] - 1].payload;
 	payload->completed_at = *completed_at;
 	payload->expires_at = expires_at;
 	payload->owned_bytes = result_size;
+	payload->count = records;
 	payload->status = view_status;
-	payload->type = payload_type;
-	if (payload_type == RESOLVER_CACHE_PAYLOAD_ADDRESS) {
-		payload->result.address = *((dns_address_result *)result);
-		memset(result, 0, sizeof(dns_address_result));
-	} else {
-		payload->result.srv = *((dns_srv_result *)result);
-		memset(result, 0, sizeof(dns_srv_result));
+	for (size_t i = 1; i < new_count; i++) {
+		payload->slots[i - 1] = slots[i];
+		cache_pool_slot *slot = &cache->slots[slots[i] - 1];
+		if (srv != NULL) {
+			slot->srv = srv->records[i - 1];
+		} else {
+			size_t offset = (i - 1) * CACHE_POOL_ADDRESSES;
+			size_t n = records - offset;
+			memcpy(slot->addresses, address->addresses + offset, (n < CACHE_POOL_ADDRESSES ? n : CACHE_POOL_ADDRESSES) * sizeof(dns_address_record));
+		}
 	}
-	resolver_cache_entry_payload_clear(entry);
-	entry->payload = payload;
-	cache->owned_bytes += result_size;
+	entry->payload = slots[0];
+	cache->owned_bytes = retained_size + result_size;
+	if (srv != NULL) {
+		dns_srv_result_destroy(srv);
+	} else {
+		dns_address_result_destroy(address);
+	}
+	if (old_count > new_count) {
+		cache_pool_release(cache, slots + new_count, old_count - new_count);
+	}
 	metrics_high_water_update(&cache->metrics.owned_bytes_high_water, cache->owned_bytes);
 	return RESOLVER_CACHE_PUBLISH_STORED;
 }
@@ -362,46 +373,12 @@ static bool resolver_cache_srv_result_validate(const resolver_cache_entry *entry
 }
 
 /* section: functions (exported) */
-resolver_cache *resolver_cache_create(void) {
-	if (RESOLVER_CACHE_ENTRY_LIMIT == 0 || RESOLVER_CACHE_OWNED_BYTE_LIMIT == 0 || RESOLVER_CACHE_RESULT_BYTE_LIMIT == 0) {
-		return NULL;
-	}
-	size_t bucket_bytes;
-	if (!resolver_size_multiply((size_t)RESOLVER_CACHE_ENTRY_LIMIT, sizeof(resolver_cache_entry *), &bucket_bytes)
-		|| sizeof(cache_charge_control) > (size_t)RESOLVER_CACHE_OWNED_BYTE_LIMIT || bucket_bytes > (size_t)RESOLVER_CACHE_OWNED_BYTE_LIMIT - sizeof(cache_charge_control)) {
-		return NULL;
-	}
-	resolver_cache *cache = calloc(1, sizeof(*cache));
-	if (cache == NULL) {
-		return NULL;
-	}
-	cache->buckets = calloc((size_t)RESOLVER_CACHE_ENTRY_LIMIT, sizeof(*cache->buckets));
-	if (cache->buckets == NULL) {
-		free(cache);
-		return NULL;
-	}
-	cache->bucket_count = (size_t)RESOLVER_CACHE_ENTRY_LIMIT;
-	cache->next_entry_id = 1;
-	cache->owned_bytes = sizeof(cache_charge_control) + bucket_bytes;
-	cache->metrics.owned_bytes_high_water = cache->owned_bytes;
-	return cache;
+resolver_cache *resolver_cache_create(resolver_cache_diagnostics *diagnostics) {
+	return cache_pool_create(diagnostics);
 }
 
-void resolver_cache_destroy(resolver_cache *cache) {
-	if (cache == NULL) {
-		return;
-	}
-	for (size_t bucket_index = 0; bucket_index < cache->bucket_count; bucket_index++) {
-		resolver_cache_entry *entry = cache->buckets[bucket_index];
-		while (entry != NULL) {
-			resolver_cache_entry *next = entry->next;
-			resolver_cache_entry_payload_clear(entry);
-			free(entry);
-			entry = next;
-		}
-	}
-	free(cache->buckets);
-	free(cache);
+bool resolver_cache_destroy(resolver_cache *cache) {
+	return cache_pool_destroy(cache);
 }
 
 resolver_cache_acquire_status resolver_cache_entry_acquire(resolver_cache *cache, const char *query_name, uint16_t query_type, resolver_cache_entry **result) {
@@ -439,20 +416,21 @@ resolver_cache_acquire_status resolver_cache_entry_acquire(resolver_cache *cache
 		resolver_cache_metrics_increment(cache, &cache->metrics.query[metrics_query].acquire_owned_byte_limit);
 		return RESOLVER_CACHE_ACQUIRE_LIMIT;
 	}
-	entry = calloc(1, sizeof(*entry));
-	if (entry == NULL) {
+	uint32_t slot;
+	if (!resolver_cache_reserve(cache, &slot, 1)) {
 		resolver_cache_metrics_increment(cache, &cache->metrics.query[metrics_query].acquire_memory);
 		return RESOLVER_CACHE_ACQUIRE_MEMORY;
 	}
-	entry->cache = cache;
-	entry->hash = hash;
+	uint32_t *bucket = &cache_pool_buckets(cache)[hash % RESOLVER_CACHE_ENTRY_LIMIT];
+	entry = &cache->slots[slot - 1].entry;
 	entry->id = cache->next_entry_id;
-	memcpy(entry->name, normalized, strlen(normalized) + 1);
-	entry->query_type = query_type;
 	entry->reference_count = 1;
-	size_t bucket_index = (size_t)(hash % cache->bucket_count);
-	entry->next = cache->buckets[bucket_index];
-	cache->buckets[bucket_index] = entry;
+	entry->self = slot;
+	entry->next = *bucket;
+	entry->payload = 0;
+	entry->query_type = query_type;
+	memcpy(entry->name, normalized, strlen(normalized) + 1);
+	*bucket = slot;
 	cache->entry_count++;
 	cache->owned_bytes += sizeof(cache_charge_entry);
 	metrics_high_water_update(&cache->metrics.entries_high_water, cache->entry_count);
@@ -464,19 +442,23 @@ resolver_cache_acquire_status resolver_cache_entry_acquire(resolver_cache *cache
 }
 
 bool resolver_cache_entry_deadlines(const resolver_cache_entry *entry, struct timespec *completed_at, struct timespec *expires_at) {
-	if (entry == NULL || entry->payload == NULL || completed_at == NULL || expires_at == NULL) {
+	const resolver_cache *cache = cache_pool_owner(entry);
+	if (cache == NULL || entry->payload == 0 || completed_at == NULL || expires_at == NULL) {
 		return false;
 	}
-	*completed_at = entry->payload->completed_at;
-	*expires_at = entry->payload->expires_at;
+	const cache_pool_payload *payload = &cache->slots[entry->payload - 1].payload;
+	*completed_at = payload->completed_at;
+	*expires_at = payload->expires_at;
 	return true;
 }
 
 resolver_cache_view_status resolver_cache_entry_fresh_status(const resolver_cache_entry *entry, const struct timespec *now) {
-	if (entry == NULL || entry->payload == NULL || !timeutil_valid(now) || timeutil_compare(now, &entry->payload->expires_at) >= 0) {
+	const resolver_cache *cache = cache_pool_owner(entry);
+	if (cache == NULL || entry->payload == 0 || !timeutil_valid(now)) {
 		return RESOLVER_CACHE_VIEW_EMPTY;
 	}
-	return entry->payload->status;
+	const cache_pool_payload *payload = &cache->slots[entry->payload - 1].payload;
+	return timeutil_compare(now, &payload->expires_at) < 0 ? payload->status : RESOLVER_CACHE_VIEW_EMPTY;
 }
 
 uint64_t resolver_cache_entry_id(const resolver_cache_entry *entry) {
@@ -488,10 +470,10 @@ const char *resolver_cache_entry_name(const resolver_cache_entry *entry) {
 }
 
 resolver_cache_publish_status resolver_cache_entry_publish_address(resolver_cache_entry *entry, dns_address_lookup_status lookup_status, const struct timespec *completed_at, dns_address_result *result) {
-	if (entry == NULL) {
+	resolver_cache *cache = cache_pool_owner(entry);
+	if (cache == NULL) {
 		return RESOLVER_CACHE_PUBLISH_BAD_ARGUMENT;
 	}
-	resolver_cache *cache = entry->cache;
 	metrics_query_type metrics_query = resolver_cache_metrics_query_type(entry->query_type);
 	if (result == NULL || completed_at == NULL) {
 		resolver_cache_metrics_publication_record(cache, metrics_query, RESOLVER_CACHE_PUBLISH_BAD_ARGUMENT);
@@ -510,16 +492,16 @@ resolver_cache_publish_status resolver_cache_entry_publish_address(resolver_cach
 		resolver_cache_metrics_publication_record(cache, metrics_query, RESOLVER_CACHE_PUBLISH_LIMIT);
 		return RESOLVER_CACHE_PUBLISH_LIMIT;
 	}
-	resolver_cache_publish_status status = resolver_cache_entry_payload_publish(entry, RESOLVER_CACHE_PAYLOAD_ADDRESS, view_status, completed_at, ttl, result_size, result);
+	resolver_cache_publish_status status = resolver_cache_entry_payload_publish(cache, entry, view_status, completed_at, ttl, result_size, result);
 	resolver_cache_metrics_publication_record(cache, metrics_query, status);
 	return status;
 }
 
 resolver_cache_publish_status resolver_cache_entry_publish_srv(resolver_cache_entry *entry, dns_srv_lookup_status lookup_status, const struct timespec *completed_at, dns_srv_result *result) {
-	if (entry == NULL) {
+	resolver_cache *cache = cache_pool_owner(entry);
+	if (cache == NULL) {
 		return RESOLVER_CACHE_PUBLISH_BAD_ARGUMENT;
 	}
-	resolver_cache *cache = entry->cache;
 	metrics_query_type metrics_query = resolver_cache_metrics_query_type(entry->query_type);
 	if (result == NULL || completed_at == NULL) {
 		resolver_cache_metrics_publication_record(cache, metrics_query, RESOLVER_CACHE_PUBLISH_BAD_ARGUMENT);
@@ -538,7 +520,7 @@ resolver_cache_publish_status resolver_cache_entry_publish_srv(resolver_cache_en
 		resolver_cache_metrics_publication_record(cache, metrics_query, RESOLVER_CACHE_PUBLISH_LIMIT);
 		return RESOLVER_CACHE_PUBLISH_LIMIT;
 	}
-	resolver_cache_publish_status status = resolver_cache_entry_payload_publish(entry, RESOLVER_CACHE_PAYLOAD_SRV, view_status, completed_at, ttl, result_size, result);
+	resolver_cache_publish_status status = resolver_cache_entry_payload_publish(cache, entry, view_status, completed_at, ttl, result_size, result);
 	resolver_cache_metrics_publication_record(cache, metrics_query, status);
 	return status;
 }
@@ -548,36 +530,23 @@ uint16_t resolver_cache_entry_query_type(const resolver_cache_entry *entry) {
 }
 
 void resolver_cache_entry_release(resolver_cache_entry *entry) {
-	if (entry == NULL || entry->reference_count == 0) {
+	resolver_cache *cache = cache_pool_owner(entry);
+	if (cache == NULL || entry->reference_count == 0 || --entry->reference_count != 0) {
 		return;
 	}
-	entry->reference_count--;
-	if (entry->reference_count != 0) {
-		return;
+	size_t bucket = resolver_cache_hash(entry->name, entry->query_type) % RESOLVER_CACHE_ENTRY_LIMIT;
+	uint32_t *link = &cache_pool_buckets(cache)[bucket];
+	while (*link != 0 && *link != entry->self) {
+		link = &cache->slots[*link - 1].entry.next;
 	}
-	resolver_cache *cache = entry->cache;
-	size_t bucket_index = (size_t)(entry->hash % cache->bucket_count);
-	resolver_cache_entry **link = &cache->buckets[bucket_index];
-	while (*link != NULL && *link != entry) {
-		link = &(*link)->next;
-	}
-	if (*link == entry) {
+	if (*link == entry->self) {
 		*link = entry->next;
+		resolver_cache_entry_clear(cache, entry, true);
 	}
-	resolver_cache_entry_payload_clear(entry);
-	if (cache->owned_bytes >= sizeof(cache_charge_entry)) {
-		cache->owned_bytes -= sizeof(cache_charge_entry);
-	} else {
-		cache->owned_bytes = 0;
-	}
-	if (cache->entry_count > 0) {
-		cache->entry_count--;
-	}
-	free(entry);
 }
 
 bool resolver_cache_entry_retain(resolver_cache_entry *entry) {
-	if (entry == NULL || entry->reference_count == SIZE_MAX) {
+	if (cache_pool_owner(entry) == NULL || entry->reference_count == 0 || entry->reference_count == SIZE_MAX) {
 		return false;
 	}
 	entry->reference_count++;
@@ -588,39 +557,40 @@ bool resolver_cache_entry_view(resolver_cache_entry *entry, const struct timespe
 	if (result != NULL) {
 		memset(result, 0, sizeof(*result));
 	}
-	if (entry == NULL || result == NULL || !timeutil_valid(now)) {
+	resolver_cache *cache = cache_pool_owner(entry);
+	if (cache == NULL || result == NULL || !timeutil_valid(now)) {
 		return false;
 	}
-	if (entry->payload != NULL && resolver_cache_entry_fresh_status(entry, now) == RESOLVER_CACHE_VIEW_EMPTY) {
+	if (entry->payload == 0) {
+		return true;
+	}
+	const cache_pool_payload *payload = &cache->slots[entry->payload - 1].payload;
+	if (timeutil_compare(now, &payload->expires_at) >= 0) {
 		metrics_query_type query = resolver_cache_metrics_query_type(entry->query_type);
-		resolver_cache_metrics_query *metrics = &entry->cache->metrics.query[query];
-		switch (resolver_cache_metrics_payload_kind(entry->payload->status)) {
+		resolver_cache_metrics_query *metrics = &cache->metrics.query[query];
+		switch (resolver_cache_metrics_payload_kind(payload->status)) {
 			case METRICS_PAYLOAD_KIND_POSITIVE:
-				resolver_cache_metrics_increment(entry->cache, &metrics->expiry_positive);
+				resolver_cache_metrics_increment(cache, &metrics->expiry_positive);
 				break;
 			case METRICS_PAYLOAD_KIND_NXDOMAIN:
-				resolver_cache_metrics_increment(entry->cache, &metrics->expiry_nxdomain);
+				resolver_cache_metrics_increment(cache, &metrics->expiry_nxdomain);
 				break;
 			case METRICS_PAYLOAD_KIND_NODATA:
 			default:
-				resolver_cache_metrics_increment(entry->cache, &metrics->expiry_nodata);
+				resolver_cache_metrics_increment(cache, &metrics->expiry_nodata);
 				break;
 		}
-		resolver_cache_entry_payload_clear(entry);
-	}
-	if (entry->payload == NULL) {
-		result->status = RESOLVER_CACHE_VIEW_EMPTY;
+		resolver_cache_entry_clear(cache, entry, false);
 		return true;
 	}
-	result->completed_at = entry->payload->completed_at;
-	result->expires_at = entry->payload->expires_at;
-	result->status = entry->payload->status;
-	if (entry->payload->type == RESOLVER_CACHE_PAYLOAD_ADDRESS) {
-		result->addresses = entry->payload->result.address.addresses;
-		result->address_count = entry->payload->result.address.address_count;
+	result->completed_at = payload->completed_at;
+	result->expires_at = payload->expires_at;
+	result->status = payload->status;
+	result->resident = entry;
+	if (entry->query_type == ns_t_srv) {
+		result->srv_record_count = payload->count;
 	} else {
-		result->srv_records = entry->payload->result.srv.records;
-		result->srv_record_count = entry->payload->result.srv.record_count;
+		result->address_count = payload->count;
 	}
 	return true;
 }
@@ -643,13 +613,16 @@ bool resolver_cache_metrics_get(const resolver_cache *cache, resolver_cache_metr
 			metrics_ttl_histogram_get(&cache->metrics.ttl[query][kind], &result->ttl[query][kind]);
 		}
 	}
-	for (size_t bucket = 0; bucket < cache->bucket_count; bucket++) {
-		for (resolver_cache_entry *entry = cache->buckets[bucket]; entry != NULL; entry = entry->next) {
-			if (entry->payload == NULL) {
+	const uint32_t *heads = cache_pool_buckets((resolver_cache *)cache);
+	for (size_t bucket = 0; bucket < RESOLVER_CACHE_ENTRY_LIMIT; bucket++) {
+		for (uint32_t i = heads[bucket]; i != 0; i = cache->slots[i - 1].entry.next) {
+			const resolver_cache_entry *entry = &cache->slots[i - 1].entry;
+			if (entry->payload == 0) {
 				continue;
 			}
+			const cache_pool_payload *payload = &cache->slots[entry->payload - 1].payload;
 			resolver_cache_metrics_query *metrics = &result->query[resolver_cache_metrics_query_type(entry->query_type)];
-			switch (resolver_cache_metrics_payload_kind(entry->payload->status)) {
+			switch (resolver_cache_metrics_payload_kind(payload->status)) {
 				case METRICS_PAYLOAD_KIND_POSITIVE:
 					metrics->resident_positive++;
 					break;
@@ -677,15 +650,35 @@ resolver_cache_result_fit resolver_cache_result_classify(uint16_t query_type, si
 }
 
 const dns_address_record *resolver_cache_view_address(const resolver_cache_view *view, size_t index) {
-	if (view == NULL || view->status != RESOLVER_CACHE_VIEW_FRESH_POSITIVE || view->address_count > DNS_ADDRESS_RECORD_LIMIT || index >= view->address_count || view->addresses == NULL) {
+	if (view == NULL || view->status != RESOLVER_CACHE_VIEW_FRESH_POSITIVE || view->address_count > DNS_ADDRESS_RECORD_LIMIT || index >= view->address_count) {
 		return NULL;
 	}
-	return &view->addresses[index];
+	if (view->resident == NULL) {
+		return view->addresses == NULL ? NULL : &view->addresses[index];
+	}
+	const resolver_cache *cache = cache_pool_owner(view->resident);
+	if (cache == NULL || view->resident->query_type == ns_t_srv || view->resident->payload == 0) {
+		return NULL;
+	}
+	const cache_pool_payload *payload = &cache->slots[view->resident->payload - 1].payload;
+	if (index >= payload->count) {
+		return NULL;
+	}
+	uint32_t slot = payload->slots[index / CACHE_POOL_ADDRESSES];
+	return &cache->slots[slot - 1].addresses[index % CACHE_POOL_ADDRESSES];
 }
 
 const dns_srv_record *resolver_cache_view_srv(const resolver_cache_view *view, size_t index) {
-	if (view == NULL || view->status != RESOLVER_CACHE_VIEW_FRESH_POSITIVE || view->srv_record_count > DNS_SRV_RECORD_LIMIT || index >= view->srv_record_count || view->srv_records == NULL) {
+	if (view == NULL || view->status != RESOLVER_CACHE_VIEW_FRESH_POSITIVE || view->srv_record_count > DNS_SRV_RECORD_LIMIT || index >= view->srv_record_count) {
 		return NULL;
 	}
-	return &view->srv_records[index];
+	if (view->resident == NULL) {
+		return view->srv_records == NULL ? NULL : &view->srv_records[index];
+	}
+	const resolver_cache *cache = cache_pool_owner(view->resident);
+	if (cache == NULL || view->resident->query_type != ns_t_srv || view->resident->payload == 0) {
+		return NULL;
+	}
+	const cache_pool_payload *payload = &cache->slots[view->resident->payload - 1].payload;
+	return index < payload->count ? &cache->slots[payload->slots[index] - 1].srv : NULL;
 }

@@ -67,6 +67,7 @@ typedef struct {
 } supervisor_test_helper;
 
 /* section: global variables */
+static bool supervisor_cache_fail;
 static size_t supervisor_calloc_failures;
 static size_t supervisor_calloc_skip;
 static bool supervisor_clock_controlled;
@@ -122,6 +123,7 @@ static void supervisor_fake_reset(void) {
 		supervisor_helpers[index].peer_fd = -1;
 		supervisor_helpers[index].supervisor_fd = -1;
 	}
+	supervisor_cache_fail = false;
 	supervisor_calloc_failures = 0;
 	supervisor_calloc_skip = 0;
 	supervisor_clock_controlled = false;
@@ -366,7 +368,7 @@ static bool supervisor_test_arguments(void) {
 	CHECK(resolver_supervisor_create(NULL, &now) == NULL && resolver_supervisor_create(&signal_mask, &invalid_time) == NULL, "invalid supervisor creation arguments were accepted");
 	supervisor_start_failures = RESOLVER_SUPERVISOR_HELPER_COUNT;
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	entry = supervisor_cache_entry_create(cache, "arguments.supervisor.test", ns_t_a);
 	CHECK(supervisor != NULL && cache != NULL && entry != NULL, "argument-test state could not be created");
 	CHECK(resolver_supervisor_event_fd(supervisor) >= 0 && resolver_supervisor_helper_count(supervisor) == RESOLVER_SUPERVISOR_HELPER_COUNT
@@ -427,7 +429,7 @@ static bool supervisor_test_attempt_failures(void) {
 	resolver_cache_entry *entries[2] = { 0 };
 	supervisor_fake_reset();
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	entries[0] = supervisor_cache_entry_create(cache, "exit-failure.supervisor.test", ns_t_a);
 	entries[1] = supervisor_cache_entry_create(cache, "io-failure.supervisor.test", ns_t_a);
 	CHECK(supervisor != NULL && cache != NULL && entries[0] != NULL && entries[1] != NULL, "attempt-failure test state could not be created");
@@ -481,7 +483,7 @@ static bool supervisor_test_capacity(void) {
 	memset(entries, 0, sizeof(entries));
 	supervisor_fake_reset();
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	CHECK(supervisor != NULL && cache != NULL, "capacity-test state could not be created");
 	for (size_t index = 0; index < RESOLVER_SUPERVISOR_JOB_LIMIT + 1U; index++) {
 		char name[64];
@@ -550,7 +552,7 @@ static bool supervisor_test_child_dispose(void) {
 	supervisor_fake_reset();
 	resolver_supervisor_dispose_in_child(NULL);
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	entry = supervisor_cache_entry_create(cache, "child-dispose.supervisor.test", ns_t_a);
 	CHECK(supervisor != NULL && cache != NULL && entry != NULL, "child-disposal test state could not be created");
 	CHECK(resolver_supervisor_entry_schedule(supervisor, entry, &now) == RESOLVER_SUPERVISOR_SCHEDULE_STARTED, "child-disposal test job could not be scheduled");
@@ -583,7 +585,7 @@ static bool supervisor_test_helper_observation(void) {
 	resolver_supervisor_completion completion = { 0 };
 	supervisor_fake_reset();
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	CHECK(supervisor != NULL && cache != NULL, "helper-observation test state could not be created");
 	CHECK(supervisor_helper_exit(supervisor, 0, &now), "first helper degradation could not be generated");
 	resolver_supervisor_observation observation;
@@ -683,7 +685,7 @@ static bool supervisor_test_real_process(void) {
 	supervisor_use_real_helper = true;
 	CHECK(clock_gettime(CLOCK_MONOTONIC, &now) == 0, "real-helper start time could not be read");
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	entry = supervisor_cache_entry_create(cache, "real-process.supervisor.test", ns_t_a);
 	CHECK(supervisor != NULL && cache != NULL && entry != NULL, "real-helper test state could not be created");
 	CHECK(resolver_supervisor_entry_schedule(supervisor, entry, &now) == RESOLVER_SUPERVISOR_SCHEDULE_STARTED, "real-helper job could not be scheduled");
@@ -721,7 +723,7 @@ static bool supervisor_test_refresh(void) {
 	struct timespec now = { .tv_sec = 300 };
 	supervisor_fake_reset();
 	resolver_supervisor *supervisor = resolver_supervisor_create(&mask, &now);
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	resolver_cache_entry *a = supervisor_cache_entry_create(cache, "a.refresh.test", ns_t_a);
 	resolver_cache_entry *b = supervisor_cache_entry_create(cache, "b.refresh.test", ns_t_a);
 	resolver_cache_entry *c = supervisor_cache_entry_create(cache, "c.refresh.test", ns_t_a);
@@ -806,7 +808,7 @@ static bool supervisor_test_refresh_backoff(void) {
 	sigset_t mask;
 	sigemptyset(&mask);
 	supervisor_fake_reset();
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	resolver_supervisor *supervisor = resolver_supervisor_create(&mask, &now);
 	resolver_refresh *state = resolver_refresh_create();
 	resolver_cache_entry *entry = supervisor_cache_entry_create(cache, "negative.supervisor.test", ns_t_a);
@@ -862,7 +864,7 @@ static bool supervisor_test_refresh_budget(void) {
 	sigset_t mask;
 	sigemptyset(&mask);
 	supervisor_fake_reset();
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	resolver_supervisor *supervisor = resolver_supervisor_create(&mask, &now);
 	resolver_refresh *state = resolver_refresh_create();
 	resolver_cache_entry *entries[10] = { 0 };
@@ -953,7 +955,7 @@ static bool supervisor_test_refresh_complete(void) {
 	sigset_t mask;
 	sigemptyset(&mask);
 	supervisor_fake_reset();
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	resolver_supervisor *supervisor = resolver_supervisor_create(&mask, &now);
 	resolver_refresh *state = resolver_refresh_create();
 	resolver_cache_entry *failed = supervisor_cache_entry_create(cache, "negative.supervisor.test", ns_t_a);
@@ -969,7 +971,7 @@ static bool supervisor_test_refresh_complete(void) {
 	resolver_ipc_request request;
 	CHECK(supervisor_request_receive(peer, &request) && supervisor_response_negative_send(peer, &request, &now), "negative response failed");
 	/* Fail cache publication and defer consumption of the completion until the first retry becomes due. */
-	supervisor_calloc_failures = 1;
+	supervisor_cache_fail = true;
 	CHECK(resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_OK && resolver_refresh_process(state, supervisor, &now, &deadline)
 		&& deadline.tv_sec >= 705 && deadline.tv_sec <= 706, "failed publication did not back off");
 	now = deadline;
@@ -1017,7 +1019,7 @@ static bool supervisor_test_refresh_supplement(void) {
 	sigset_t mask;
 	sigemptyset(&mask);
 	supervisor_fake_reset();
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	resolver_supervisor *supervisor = resolver_supervisor_create(&mask, &now);
 	resolver_refresh *state = resolver_refresh_create();
 	resolver_cache_entry *owner = supervisor_cache_entry_create(cache, "_minecraft._tcp.srv.test", ns_t_srv);
@@ -1096,7 +1098,7 @@ static bool supervisor_test_refresh_window(void) {
 	sigset_t mask;
 	sigemptyset(&mask);
 	supervisor_fake_reset();
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	resolver_supervisor *supervisor = resolver_supervisor_create(&mask, &now);
 	resolver_refresh *state = resolver_refresh_create();
 	resolver_cache_entry *owners[] = {
@@ -1184,7 +1186,7 @@ static bool supervisor_test_release_io(void) {
 	supervisor_fake_reset();
 	epoll_supervisor = resolver_supervisor_create(&signal_mask, &now);
 	timer_supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	epoll_entry = supervisor_cache_entry_create(cache, "release-epoll-io.supervisor.test", ns_t_a);
 	timer_entry = supervisor_cache_entry_create(cache, "release-timer-io.supervisor.test", ns_t_a);
 	CHECK(epoll_supervisor != NULL && timer_supervisor != NULL && cache != NULL && epoll_entry != NULL && timer_entry != NULL, "release-IO test state could not be created");
@@ -1227,7 +1229,7 @@ static bool supervisor_test_response_clock_case(const struct timespec *completed
 
 	supervisor_fake_reset();
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	entry = supervisor_cache_entry_create(cache, "response-clock.supervisor.test", ns_t_a);
 	CHECK(supervisor != NULL && cache != NULL && entry != NULL, "response-clock state could not be created");
 	CHECK(resolver_supervisor_entry_schedule(supervisor, entry, &now) == RESOLVER_SUPERVISOR_SCHEDULE_STARTED, "response-clock job could not be dispatched");
@@ -1330,7 +1332,7 @@ static bool supervisor_test_shutdown_release_case(bool stopping, bool sending, b
 	resolver_cache_entry *entries[3] = { 0 };
 	resolver_supervisor *supervisor = NULL;
 	supervisor_fake_reset();
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
 	CHECK(cache != NULL && supervisor != NULL, "shutdown-release state could not be created");
 	for (size_t index = 0; index < 3; index++) {
@@ -1443,7 +1445,7 @@ static bool supervisor_test_cancel(void) {
 	resolver_supervisor_completion completion = { 0 };
 	supervisor_fake_reset();
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	entry = supervisor_cache_entry_create(cache, "cancel.supervisor.test", ns_t_a);
 	CHECK(supervisor != NULL && cache != NULL && entry != NULL, "cancel-test state could not be created");
 	CHECK(resolver_supervisor_entry_schedule(supervisor, entry, &now) == RESOLVER_SUPERVISOR_SCHEDULE_STARTED, "cancel-test job could not be scheduled");
@@ -1522,7 +1524,7 @@ static bool supervisor_test_completion(void) {
 	resolver_supervisor_completion completion = { 0 };
 	supervisor_fake_reset();
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	entry = supervisor_cache_entry_create(cache, "positive.supervisor.test", ns_t_a);
 	negative_entry = supervisor_cache_entry_create(cache, "negative.supervisor.test", ns_t_a);
 	srv_entry = supervisor_cache_entry_create(cache, "_minecraft._tcp.supervisor.test", ns_t_srv);
@@ -1605,7 +1607,7 @@ static bool supervisor_test_interest_release(void) {
 	resolver_supervisor_completion completion = { 0 };
 	supervisor_fake_reset();
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	entries[0] = supervisor_cache_entry_create(cache, "release-retry.supervisor.test", ns_t_a);
 	entries[1] = supervisor_cache_entry_create(cache, "release-sending-a.supervisor.test", ns_t_a);
 	entries[2] = supervisor_cache_entry_create(cache, "release-sending-b.supervisor.test", ns_t_a);
@@ -1677,7 +1679,7 @@ static bool supervisor_test_metrics(void) {
 	CHECK(!resolver_supervisor_metrics_get(NULL, &metrics) && metrics.jobs_current == 0 && metrics.attempt[METRICS_QUERY_TYPE_A].dispatched == 0,
 		"NULL supervisor metrics input was accepted or left output data behind");
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	for (size_t index = 0; index < 3; index++) {
 		char name[64];
 		snprintf(name, sizeof(name), "metrics-%zu.supervisor.test", index);
@@ -1770,7 +1772,7 @@ static bool supervisor_test_orphan(void) {
 	resolver_supervisor_completion completion = { 0 };
 	supervisor_fake_reset();
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	complete_entry = supervisor_cache_entry_create(cache, "orphan-complete.supervisor.test", ns_t_a);
 	success_entry = supervisor_cache_entry_create(cache, "orphan-success.supervisor.test", ns_t_a);
 	temporary_entry = supervisor_cache_entry_create(cache, "orphan-temporary.supervisor.test", ns_t_a);
@@ -1874,7 +1876,7 @@ static bool supervisor_test_priority(void) {
 	memset(entries, 0, sizeof(entries));
 	supervisor_fake_reset();
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	CHECK(supervisor != NULL && cache != NULL, "priority-test state could not be created");
 	for (size_t index = 0; index < RESOLVER_SUPERVISOR_JOB_LIMIT; index++) {
 		char name[64];
@@ -1973,7 +1975,7 @@ static bool supervisor_test_response_timestamps(void) {
 
 	supervisor_fake_reset();
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	CHECK(supervisor != NULL && cache != NULL && RESOLVER_SUPERVISOR_HELPER_COUNT == 2, "response timestamp state could not be created");
 	for (size_t index = 0; index < RESOLVER_SUPERVISOR_HELPER_COUNT; index++) {
 		entries[index] = supervisor_cache_entry_create(cache, "response-time.supervisor.test", query_types[index]);
@@ -2085,7 +2087,7 @@ static bool supervisor_test_timeout_and_order(void) {
 	resolver_supervisor_completion completion = { 0 };
 	supervisor_fake_reset();
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	entry = supervisor_cache_entry_create(cache, "deadline.supervisor.test", ns_t_a);
 	future_entry = supervisor_cache_entry_create(cache, "future.supervisor.test", ns_t_a);
 	late_entry = supervisor_cache_entry_create(cache, "late.supervisor.test", ns_t_a);
@@ -2177,7 +2179,7 @@ static bool supervisor_test_protocol_and_recovery(void) {
 	resolver_supervisor_completion completion = { 0 };
 	supervisor_fake_reset();
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	entry = supervisor_cache_entry_create(cache, "protocol.supervisor.test", ns_t_a);
 	CHECK(supervisor != NULL && cache != NULL && entry != NULL, "protocol-test state could not be created");
 	CHECK(resolver_supervisor_entry_schedule_interactive(supervisor, entry, &now) == RESOLVER_SUPERVISOR_SCHEDULE_STARTED, "interactive protocol job could not be scheduled");
@@ -2269,7 +2271,7 @@ static bool supervisor_test_retry(void) {
 	resolver_supervisor_completion completion = { 0 };
 	supervisor_fake_reset();
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	entry = supervisor_cache_entry_create(cache, "retry.supervisor.test", ns_t_a);
 	CHECK(supervisor != NULL && cache != NULL && entry != NULL, "retry-test state could not be created");
 	CHECK(resolver_supervisor_entry_schedule(supervisor, entry, &now) == RESOLVER_SUPERVISOR_SCHEDULE_STARTED, "retry job could not be scheduled");
@@ -2340,6 +2342,7 @@ cleanup:
 }
 
 /* section: functions (exported) */
+bool __real_cache_pool_reserve(resolver_cache *cache, uint32_t *slots, size_t count);
 void *__real_calloc(size_t count, size_t size);
 int __real_clock_gettime(clockid_t clock, struct timespec *value);
 int __real_epoll_ctl(int epoll_fd, int operation, int fd, struct epoll_event *event);
@@ -2349,6 +2352,14 @@ int __real_resolver_helper_process_start(const sigset_t *signal_mask, const char
 ssize_t __real_send(int socket_fd, const void *buffer, size_t length, int flags);
 int __real_timerfd_settime(int fd, int flags, const struct itimerspec *new_value, struct itimerspec *old_value);
 pid_t __real_waitpid(pid_t process_id, int *status, int options);
+
+bool __wrap_cache_pool_reserve(resolver_cache *cache, uint32_t *slots, size_t count) {
+	if (supervisor_cache_fail) {
+		supervisor_cache_fail = false;
+		return false;
+	}
+	return __real_cache_pool_reserve(cache, slots, count);
+}
 
 void *__wrap_calloc(size_t count, size_t size) {
 	if (supervisor_calloc_skip > 0) {

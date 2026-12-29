@@ -7,6 +7,7 @@
 
 /* section: headers (library) */
 #include <errno.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
@@ -39,10 +40,27 @@ static void listener_metrics_timer_failure(listener_context *context, int failur
 }
 
 /* section: functions (exported) */
+/* A NULL timestamp flushes outstanding diagnostics during final teardown. */
+void listener_metrics_cache_diagnostics(listener_context *context, uint8_t level, const struct timespec *now) {
+	int saved_errno = errno;
+	struct timespec next;
+	uint64_t total = context->dns_diagnostics.reservation_failures;
+	if (total > context->dns_reservation_logged && (now == NULL || context->dns_reservation_logged == 0
+		|| (timeutil_add_seconds(&context->dns_reservation_at, 10, &next) && timeutil_compare(now, &next) >= 0))) {
+		MKSYS_LOG(context->log_filename, level, MKSYS_LEVEL_CRITICAL, "DNS cache slot reservation failed after admission (total=%ju).", (uintmax_t)total);
+		context->dns_reservation_logged = total;
+		if (now != NULL) {
+			context->dns_reservation_at = *now;
+		}
+	}
+	errno = saved_errno;
+}
+
 void listener_metrics_observations_drain(listener_context *context, const struct timespec *now) {
 	if (context == NULL || context->resolver == NULL || !timeutil_valid(now)) {
 		return;
 	}
+	listener_metrics_cache_diagnostics(context, context->config->log.level, now);
 	resolver_supervisor_observation observation;
 	while (resolver_supervisor_observation_take(context->resolver, &observation)) {
 		listener_metrics_helper_observation_log(&context->metrics_runtime, &observation, context->log_filename, context->config->log.level, now);

@@ -143,7 +143,7 @@ static bool endpoint_fixture_build(endpoint_fixture *fixture, const hosts_table 
 		return false;
 	}
 	memset(fixture, 0, sizeof(*fixture));
-	fixture->cache = resolver_cache_create();
+	fixture->cache = resolver_cache_create(NULL);
 	fixture->config.proxy = cJSON_Parse(json);
 	fixture->identity = 42;
 	return fixture->cache != NULL && fixture->config.proxy != NULL && route_table_build(&fixture->config, &fixture->routes) == ROUTE_TABLE_BUILD_OK
@@ -777,7 +777,7 @@ static bool endpoint_test_srv_storage(const hosts_table *hosts) {
 	route_endpoint_snapshot snapshot = { 0 };
 	p_proxy inbound = endpoint_proxy(AF_INET);
 	bool test_result = false;
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	dns_srv_record *records = calloc(DNS_SRV_RECORD_LIMIT, sizeof(*records));
 	CHECK(cache != NULL && records != NULL, "cannot prepare SRV storage test");
 	for (size_t i = 0; i < DNS_SRV_RECORD_LIMIT; i++) {

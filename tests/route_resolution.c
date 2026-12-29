@@ -185,7 +185,7 @@ static bool resolution_test_arguments(const hosts_table *hosts) {
 	static const char json[] = "[{\"vhost\":[\"route\"],\"address\":\"dns.example\",\"port\":25565}]";
 	bool test_result = false;
 	conf config = { 0 };
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	route_bindings *bindings = NULL;
 	route_resolution *resolution = NULL;
 	route_table *routes = NULL;
@@ -247,7 +247,7 @@ static bool resolution_test_generation(const hosts_table *hosts) {
 	static const char *const srv_targets[] = { "192.0.2.60", "host.target", "dns.target", "dns.target" };
 	bool test_result = false;
 	conf config = { 0 };
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	route_bindings *bindings = NULL;
 	route_bindings *bindings_second = NULL;
 	route_resolution *resolution = NULL;
@@ -409,7 +409,7 @@ static bool resolution_test_release_statuses(const hosts_table *hosts) {
 	const struct timespec now = { .tv_sec = 225 };
 	resolver_supervisor *supervisor = (resolver_supervisor *)(uintptr_t)1;
 	for (size_t fixture_index = 0; fixture_index < sizeof(fixtures) / sizeof(fixtures[0]); fixture_index++) {
-		cache = resolver_cache_create();
+		cache = resolver_cache_create(NULL);
 		CHECK(cache != NULL && resolution_bindings_build(json, hosts, cache, &config, &routes, &bindings), "release-status fixtures could not be prepared");
 		CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK && resolution != NULL, "release-status coordinator could not be built");
 		resolver_cache_entry *entry = NULL;
@@ -465,7 +465,7 @@ static bool resolution_test_schedule_statuses(const hosts_table *hosts) {
 	const struct timespec now = { .tv_sec = 250 };
 	resolver_supervisor *supervisor = (resolver_supervisor *)(uintptr_t)1;
 	for (size_t fixture_index = 0; fixture_index < sizeof(fixtures) / sizeof(fixtures[0]); fixture_index++) {
-		cache = resolver_cache_create();
+		cache = resolver_cache_create(NULL);
 		CHECK(cache != NULL && resolution_bindings_build(json, hosts, cache, &config, &routes, &bindings), "schedule-status fixtures could not be prepared");
 		CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK && resolution != NULL, "schedule-status coordinator could not be built");
 		resolver_cache_entry *entry = NULL;
@@ -508,7 +508,7 @@ static bool resolution_test_shared_targets(const hosts_table *hosts) {
 	static const char *const targets[] = { "shared.target" };
 	bool test_result = false;
 	conf config = { 0 };
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	route_bindings *bindings = NULL;
 	route_resolution *resolution = NULL;
 	route_table *routes = NULL;
@@ -606,7 +606,7 @@ static bool resolution_test_srv_terminals(const hosts_table *hosts) {
 	"]";
 	bool test_result = false;
 	conf config = { 0 };
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	resolver_cache_entry *unrelated = NULL;
 	route_bindings *bindings = NULL;
 	route_resolution *resolution = NULL;

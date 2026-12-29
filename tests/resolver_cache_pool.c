@@ -92,7 +92,7 @@ int main(void) {
 	if (!check_charges()) {
 		return EXIT_FAILURE;
 	}
-	resolver_cache *cache = cache_pool_create();
+	resolver_cache *cache = cache_pool_create(NULL);
 	bool ok = cache != NULL && check_pool(cache);
 	return cache_pool_destroy(cache) && ok ? EXIT_SUCCESS : EXIT_FAILURE;
 }

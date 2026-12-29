@@ -52,7 +52,7 @@ typedef union {
 	unsigned char bytes[CACHE_POOL_STRIDE];
 } cache_pool_slot;
 struct resolver_cache {
-	struct resolver_cache_diagnostics *diagnostics;
+	resolver_cache_diagnostics *diagnostics;
 	uint32_t free_word_hint;
 	uint32_t page_size;
 	size_t entry_count;
@@ -65,7 +65,7 @@ struct resolver_cache {
 /* section: functions (exported) */
 uint32_t *cache_pool_buckets(resolver_cache *cache);
 bool cache_pool_capacity(size_t entries, size_t budget, size_t result_limit, size_t *capacity);
-resolver_cache *cache_pool_create(void);
+resolver_cache *cache_pool_create(resolver_cache_diagnostics *diagnostics);
 bool cache_pool_destroy(resolver_cache *cache);
 resolver_cache *cache_pool_owner(const resolver_cache_entry *entry);
 void cache_pool_release(resolver_cache *cache, const uint32_t *slots, size_t count);

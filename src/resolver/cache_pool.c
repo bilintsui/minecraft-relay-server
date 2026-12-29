@@ -94,7 +94,10 @@ bool cache_pool_capacity(size_t entries, size_t budget, size_t result_limit, siz
 	return *capacity <= UINT32_MAX;
 }
 
-resolver_cache *cache_pool_create(void) {
+resolver_cache *cache_pool_create(resolver_cache_diagnostics *diagnostics) {
+	if (diagnostics != NULL) {
+		*diagnostics = (resolver_cache_diagnostics){ 0 };
+	}
 	long page_size = sysconf(_SC_PAGESIZE);
 	if (page_size < (long)CACHE_POOL_STRIDE || (uintmax_t)page_size > UINT32_MAX) {
 		errno = EINVAL;
@@ -109,6 +112,7 @@ resolver_cache *cache_pool_create(void) {
 	if (cache == MAP_FAILED) {
 		return NULL;
 	}
+	cache->diagnostics = diagnostics;
 	cache->page_size = (uint32_t)page_size;
 	cache->next_entry_id = 1;
 	cache->owned_bytes = sizeof(cache_charge_control) + (size_t)RESOLVER_CACHE_ENTRY_LIMIT * sizeof(resolver_cache_entry *);

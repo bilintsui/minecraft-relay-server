@@ -45,6 +45,9 @@ typedef enum {
 	RESOLVER_CACHE_ACQUIRE_LIMIT,
 	RESOLVER_CACHE_ACQUIRE_MEMORY
 } resolver_cache_acquire_status;
+typedef struct resolver_cache_diagnostics {
+	uint64_t reservation_failures;
+} resolver_cache_diagnostics;
 typedef struct resolver_cache_entry resolver_cache_entry;
 typedef struct {
 	uint64_t acquire_created;
@@ -108,14 +111,16 @@ typedef struct {
 	size_t address_count;
 	struct timespec completed_at;
 	struct timespec expires_at;
+	const resolver_cache_entry *resident;
 	const dns_srv_record *srv_records;
 	size_t srv_record_count;
 	resolver_cache_view_status status;
 } resolver_cache_view;
 
 /* section: functions (exported) */
-resolver_cache *resolver_cache_create(void);
-void resolver_cache_destroy(resolver_cache *cache);
+/* Optional diagnostics storage must outlive the cache. */
+resolver_cache *resolver_cache_create(resolver_cache_diagnostics *diagnostics);
+bool resolver_cache_destroy(resolver_cache *cache);
 /* Acquiring or retaining an entry creates one caller-owned reference. Zero references remove the entry immediately. */
 resolver_cache_acquire_status resolver_cache_entry_acquire(resolver_cache *cache, const char *query_name, uint16_t query_type, resolver_cache_entry **result);
 /* Read the last resident payload's times, even after expiry, without exposing stale data or counting an expiration. */

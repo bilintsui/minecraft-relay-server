@@ -36,7 +36,7 @@
 	} while (0)
 
 /* section: global variables */
-static size_t cache_calloc_failures;
+static size_t cache_reservation_failures;
 
 /* section: functions (local) */
 static bool cache_address_result_create(dns_address_result *result, const char *question_name, sa_family_t family, size_t address_count, uint32_t effective_ttl, bool with_cname) {
@@ -162,7 +162,7 @@ static bool cache_test_arguments(void) {
 	int test_result = false;
 	dns_address_result address_result = { 0 };
 	dns_srv_result srv_result = { 0 };
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	resolver_cache_entry *entry = NULL;
 	resolver_cache_view view = { 0 };
 	const struct timespec now = { .tv_sec = 1 };
@@ -213,7 +213,7 @@ static bool cache_test_capacity(void) {
 	resolver_cache *byte_cache = NULL;
 	resolver_cache_entry *byte_entries[2] = { NULL, NULL };
 	dns_address_result byte_results[2] = { 0 };
-	resolver_cache *entry_cache = resolver_cache_create();
+	resolver_cache *entry_cache = resolver_cache_create(NULL);
 	resolver_cache_entry *entries[RESOLVER_CACHE_ENTRY_LIMIT] = { NULL };
 	resolver_cache_entry *extra_entry = NULL;
 	resolver_cache *result_cache = NULL;
@@ -233,7 +233,7 @@ static bool cache_test_capacity(void) {
 	CHECK(resolver_cache_metrics_get(entry_cache, &metrics) && metrics.query[METRICS_QUERY_TYPE_A].acquire_created == RESOLVER_CACHE_ENTRY_LIMIT
 		&& metrics.query[METRICS_QUERY_TYPE_A].acquire_entry_limit == 1, "cache entry-limit metrics were incorrect");
 
-	result_cache = resolver_cache_create();
+	result_cache = resolver_cache_create(NULL);
 	CHECK(result_cache != NULL, "result-limit cache could not be created");
 	CHECK(resolver_cache_entry_acquire(result_cache, "_minecraft._tcp.large.cache.test", ns_t_srv, &result_entry) == RESOLVER_CACHE_ACQUIRE_OK, "result-limit entry could not be acquired");
 	CHECK(cache_srv_result_create(&small_result, "_minecraft._tcp.large.cache.test", 1, 30, false), "small SRV result could not be created");
@@ -247,7 +247,7 @@ static bool cache_test_capacity(void) {
 		&& metrics.query[METRICS_QUERY_TYPE_SRV].publish_limit == 1 && metrics.query[METRICS_QUERY_TYPE_SRV].publish_limit_result_bytes == 1
 		&& metrics.query[METRICS_QUERY_TYPE_SRV].value_positive == 2, "cache result-byte limit metrics were incorrect");
 
-	byte_cache = resolver_cache_create();
+	byte_cache = resolver_cache_create(NULL);
 	CHECK(byte_cache != NULL, "byte-limit cache could not be created");
 	CHECK(resolver_cache_entry_acquire(byte_cache, "first.bytes.cache.test", ns_t_a, &byte_entries[0]) == RESOLVER_CACHE_ACQUIRE_OK
 		&& resolver_cache_entry_acquire(byte_cache, "second.bytes.cache.test", ns_t_a, &byte_entries[1]) == RESOLVER_CACHE_ACQUIRE_OK, "byte-limit entries could not be acquired");
@@ -286,7 +286,7 @@ cleanup:
 
 static bool cache_test_key_lifetime(void) {
 	int test_result = false;
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	resolver_cache_entry *address = NULL;
 	resolver_cache_entry *address_again = NULL;
 	resolver_cache_entry *address_new = NULL;
@@ -328,7 +328,8 @@ cleanup:
 
 static bool cache_test_metrics(void) {
 	int test_result = false;
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache_diagnostics diagnostics;
+	resolver_cache *cache = resolver_cache_create(&diagnostics);
 	resolver_cache_entry *entry = NULL;
 	resolver_cache_entry *entry_again = NULL;
 	dns_address_result result = { 0 };
@@ -343,19 +344,20 @@ static bool cache_test_metrics(void) {
 	CHECK(baseline_bytes == sizeof(cache_charge_control) + RESOLVER_CACHE_ENTRY_LIMIT * sizeof(void *), "cache baseline charge changed");
 	CHECK(snapshot.owned_bytes_high_water == baseline_bytes && snapshot.entries_current == 0 && snapshot.entries_high_water == 0, "initial cache metrics gauges were incorrect");
 	CHECK(resolver_cache_entry_acquire(cache, "invalid.metrics.test", ns_t_txt, &entry) == RESOLVER_CACHE_ACQUIRE_BAD_ARGUMENT && entry == NULL, "invalid metrics query type was accepted");
-	cache_calloc_failures = 1;
+	cache_reservation_failures = 1;
 	CHECK(resolver_cache_entry_acquire(cache, "metrics.test", ns_t_a, &entry) == RESOLVER_CACHE_ACQUIRE_MEMORY && entry == NULL, "cache entry allocation failure was not reported");
 	CHECK(resolver_cache_entry_acquire(cache, "metrics.test", ns_t_a, &entry) == RESOLVER_CACHE_ACQUIRE_OK && entry != NULL, "cache metrics entry could not be acquired");
 	CHECK(resolver_cache_entry_acquire(cache, "METRICS.TEST.", ns_t_a, &entry_again) == RESOLVER_CACHE_ACQUIRE_OK && entry_again == entry, "cache metrics reuse was not detected");
 	resolver_cache_entry_release(entry_again);
 	entry_again = NULL;
 	CHECK(cache_address_result_create(&result, "metrics.test", AF_INET, 1, 30, false), "cache metrics result could not be created");
-	cache_calloc_failures = 1;
+	cache_reservation_failures = 1;
 	CHECK(resolver_cache_entry_publish_address(entry, DNS_ADDRESS_LOOKUP_OK, &completed_at, &result) == RESOLVER_CACHE_PUBLISH_MEMORY && result.addresses != NULL,
 		"cache payload allocation failure was not reported or consumed its result");
 	CHECK(resolver_cache_entry_publish_address(entry, DNS_ADDRESS_LOOKUP_OK, &completed_at, &result) == RESOLVER_CACHE_PUBLISH_STORED && result.addresses == NULL, "cache metrics result was not stored");
 	CHECK(resolver_cache_metrics_get(cache, &snapshot), "stored cache metrics could not be read");
 	const resolver_cache_metrics_query *a = &snapshot.query[METRICS_QUERY_TYPE_A];
+	CHECK(diagnostics.reservation_failures == 2, "post-admission reservation errors were not reported separately");
 	CHECK(snapshot.entries_current == 1 && snapshot.entries_high_water == 1 && snapshot.owned_bytes_current > baseline_bytes
 		&& snapshot.owned_bytes_high_water == snapshot.owned_bytes_current, "cache metrics gauges did not reflect the stored entry");
 	CHECK(a->acquire_created == 1 && a->acquire_reused == 1 && a->acquire_memory == 1 && a->publish_memory == 1 && a->publish_stored == 1
@@ -388,7 +390,7 @@ static bool cache_test_metrics(void) {
 	test_result = true;
 
 cleanup:
-	cache_calloc_failures = 0;
+	cache_reservation_failures = 0;
 	dns_address_result_destroy(&result);
 	resolver_cache_entry_release(entry);
 	resolver_cache_entry_release(entry_again);
@@ -398,7 +400,7 @@ cleanup:
 
 static bool cache_test_negative(void) {
 	int test_result = false;
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	resolver_cache_entry *entry = NULL;
 	dns_address_result result = { 0 };
 	resolver_cache_view view = { 0 };
@@ -444,7 +446,7 @@ cleanup:
 
 static bool cache_test_negative_srv(void) {
 	int test_result = false;
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	resolver_cache_entry *entry = NULL;
 	dns_srv_result result = { 0 };
 	resolver_cache_view view = { 0 };
@@ -476,7 +478,7 @@ cleanup:
 
 static bool cache_test_positive_srv(void) {
 	int test_result = false;
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	resolver_cache_entry *entry = NULL;
 	dns_srv_result result = { 0 };
 	resolver_cache_view view = { 0 };
@@ -509,7 +511,7 @@ static bool cache_time_equal(const struct timespec *left, const struct timespec 
 
 static bool cache_test_positive_address(void) {
 	int test_result = false;
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	resolver_cache_entry *entry = NULL;
 	dns_address_result result = { 0 };
 	resolver_cache_view view = { 0 };
@@ -554,7 +556,7 @@ static time_t cache_time_max(void) {
 
 static bool cache_test_publication_failures(void) {
 	int test_result = false;
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	resolver_cache_entry *address_entry = NULL;
 	resolver_cache_entry *srv_entry = NULL;
 	dns_address_result candidate = { 0 };
@@ -601,7 +603,7 @@ cleanup:
 
 static bool cache_test_record_views(void) {
 	bool test_result = false;
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	resolver_cache_entry *address = NULL;
 	resolver_cache_entry *srv = NULL;
 	dns_address_result addresses = { 0 };
@@ -649,15 +651,14 @@ cleanup:
 }
 
 /* section: functions (exported) */
-void *__real_calloc(size_t count, size_t size);
+bool __real_cache_pool_reserve(resolver_cache *cache, uint32_t *slots, size_t count);
 
-void *__wrap_calloc(size_t count, size_t size) {
-	if (cache_calloc_failures > 0) {
-		cache_calloc_failures--;
-		errno = ENOMEM;
-		return NULL;
+bool __wrap_cache_pool_reserve(resolver_cache *cache, uint32_t *slots, size_t count) {
+	if (cache_reservation_failures > 0) {
+		cache_reservation_failures--;
+		return false;
 	}
-	return __real_calloc(count, size);
+	return __real_cache_pool_reserve(cache, slots, count);
 }
 
 /* section: functions (entry point) */

@@ -68,7 +68,7 @@ int main(int argc, char **argv) {
 	size_t published = 0;
 	uint64_t *cpu = calloc(iterations, sizeof(*cpu));
 	uint64_t *wall = calloc(iterations, sizeof(*wall));
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	resolver_cache_entry **owned_entries = calloc(entries == 0 ? 1 : entries, sizeof(*owned_entries));
 	resolver_supervisor *supervisor = NULL;
 	sigset_t mask;
@@ -114,9 +114,9 @@ int main(int argc, char **argv) {
 		goto cleanup;
 	}
 	fprintf(stderr,
-		"{\"entries\":%zu,\"requested_published\":%zu,\"published\":%zu,\"publish_limited\":%s,\"cache_owned_bytes\":%" PRIu64 ",\"cache_byte_limit\":%u,"
+		"{\"entries\":%zu,\"requested_published\":%zu,\"published\":%zu,\"publish_limited\":%s,\"cache_owned_bytes\":%" PRIu64 ",\"cache_byte_limit\":%" PRIu64 ","
 		"\"entry_limit\":%u,\"jobs\":%zu,\"dispatched\":%zu,\"queued\":%zu,\"job_limit\":%u}\n",
-		entries, requested_published, published, publish_limited ? "true" : "false", snapshot.cache.owned_bytes_current, (unsigned int)RESOLVER_CACHE_OWNED_BYTE_LIMIT,
+		entries, requested_published, published, publish_limited ? "true" : "false", snapshot.cache.owned_bytes_current, (uint64_t)RESOLVER_CACHE_OWNED_BYTE_LIMIT,
 		(unsigned int)RESOLVER_CACHE_ENTRY_LIMIT, jobs, dispatched, jobs - dispatched, (unsigned int)RESOLVER_SUPERVISOR_JOB_LIMIT
 	);
 	listener_metrics_state listener = { 0 };

@@ -103,7 +103,7 @@ static bool assembly_test_address(void) {
 	int test_result = false;
 	resolver_ipc_assembly_budget *budget = resolver_ipc_assembly_budget_create();
 	resolver_ipc_assembly *assembly = assembly_new(budget, "Alias.Address.Test.", ns_t_a, 11);
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	resolver_cache_entry *entry = NULL;
 	resolver_ipc_assembly_result result = { 0 };
 	CHECK(budget != NULL && assembly != NULL && cache != NULL, "address assembly could not be created");

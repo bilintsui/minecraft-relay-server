@@ -86,7 +86,7 @@ static bool route_test_table_build(const char *json, conf *config, route_table *
 static bool route_test_arguments(const hosts_table *hosts) {
 	bool test_result = false;
 	conf config = { 0 };
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	route_bindings *bindings = NULL;
 	route_table *routes = NULL;
 	CHECK(cache != NULL && route_test_table_build("[]", &config, &routes), "empty route inputs could not be prepared");
@@ -128,7 +128,7 @@ static bool route_test_bindings(const hosts_table *hosts) {
 	"]";
 	bool test_result = false;
 	conf config = { 0 };
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	route_bindings *bindings = NULL;
 	route_bindings *bindings_second = NULL;
 	route_table *routes = NULL;
@@ -198,7 +198,7 @@ static bool route_test_capacity(const hosts_table *hosts) {
 	"]";
 	bool test_result = false;
 	conf config = { 0 };
-	resolver_cache *cache = resolver_cache_create();
+	resolver_cache *cache = resolver_cache_create(NULL);
 	route_bindings *bindings = NULL;
 	route_table *routes = NULL;
 	CHECK(cache != NULL && route_test_table_build(json, &config, &routes), "capacity route inputs could not be prepared");

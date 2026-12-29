@@ -181,7 +181,7 @@ static void listener_resolver_observe(void *data, resolver_cache_entry *entry, r
 
 static int listener_resolver_init(listener_context *context, listener_events *events) {
 	struct timespec now;
-	context->dns_cache = resolver_cache_create();
+	context->dns_cache = resolver_cache_create(&context->dns_diagnostics);
 	if (context->dns_cache == NULL || clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
 		return -1;
 	}
@@ -380,7 +380,11 @@ static exit_code listener_loop(listener_context *context, listener_socket *liste
 		goto release_resources;
 	}
 	if (listener_resolver_init(context, &events) == -1) {
-		LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot initialize resolver runtime: %s", strerror(errno));
+		if (context->dns_cache == NULL) {
+			LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot initialize DNS cache mapping: %s", strerror(errno));
+		} else {
+			LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot initialize resolver runtime: %s", strerror(errno));
+		}
 		goto release_resources;
 	}
 	if (!listener_generation_initial_publish(context)) {
@@ -661,6 +665,7 @@ exit_code listener_run(conf *config, conf_cache *config_cache, const char *confi
 		LISTENER_LOG(&context, MKSYS_LEVEL_WARNING, "Cannot set listener process name: %s", strerror(errno));
 	}
 	exit_code exitcode;
+	uint8_t final_log_level = config->log.level;
 	listener_socket listener = { .fd = -1 };
 	listener_endpoint_status endpoint_status = listener_endpoint_prepare(context.config, &listener.endpoint);
 	if (endpoint_status == LISTENER_ENDPOINT_BAD_ADDRESS) {
@@ -688,9 +693,15 @@ exit_code listener_run(conf *config, conf_cache *config_cache, const char *confi
 	}
 	exitcode = listener_loop(&context, &listener);
 cleanup:
-	log_file_follow(NULL);
+	if (context.config != NULL) {
+		final_log_level = context.config->log.level;
+	}
 	listener_generation_destroy(&context);
 	config_cache_destroy(context.config_cache);
-	resolver_cache_destroy(context.dns_cache);
+	listener_metrics_cache_diagnostics(&context, final_log_level, NULL);
+	if (!resolver_cache_destroy(context.dns_cache)) {
+		MKSYS_LOG(context.log_filename, final_log_level, MKSYS_LEVEL_WARNING, "Cannot release DNS cache mapping: %s", strerror(errno));
+	}
+	log_file_follow(NULL);
 	return exitcode;
 }

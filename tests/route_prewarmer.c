@@ -88,7 +88,7 @@ int main(void) {
 	route_table *routes = NULL;
 	size_t malformed_line_count = 0;
 	config.proxy = cJSON_Parse(json);
-	cache = resolver_cache_create();
+	cache = resolver_cache_create(NULL);
 	CHECK(config.proxy != NULL && cache != NULL, "prewarm fixture allocation failed");
 	CHECK(hosts_table_load("/definitely/missing/mcrelay-hosts", &hosts, &malformed_line_count) == HOSTS_LOAD_FILE_ERROR && hosts != NULL, "prewarm hosts fixture could not be prepared");
 	CHECK(route_table_build(&config, &routes) == ROUTE_TABLE_BUILD_OK && routes != NULL, "prewarm route table could not be prepared");
