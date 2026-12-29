@@ -55,6 +55,7 @@ class WindowDNS(DNS):
     def __init__(self, port, retain):
         super().__init__(port)
         self.held = None
+        self.held_name = "zero.invalid" if retain else "hold.invalid"
         self.replacement = [5, 6, 7, 8] + ([4] if retain else [])
 
     def reply(self, data, addr):
@@ -66,12 +67,12 @@ class WindowDNS(DNS):
             if first:
                 self.expires = time.monotonic() + 7
             indices = range(1, 9) if first else self.replacement
-            backups = ["hold.invalid"] if owner == "wait.invalid" else [f"b{i}.invalid" for i in indices]
+            backups = [self.held_name] if owner == "wait.invalid" else [f"b{i}.invalid" for i in indices]
             targets = [(i, 1, self.backend, name) for i, name in enumerate(["winner.invalid"] + backups)]
             self.sock.sendto(srv_answer(data, owner, targets, 7 if first else 60), addr)
             return
         response = self.respond(data)
-        if data[12:].startswith(wire_name("hold.invalid")) and self.count["hold.invalid", 1] == 2 and self.held is None:
+        if data[12:].startswith(wire_name(self.held_name)) and self.count[self.held_name, 1] == 2 and self.held is None:
             # Hold one helper without blocking the interactive SRV query on the other.
             self.held = response, addr
         else:
@@ -273,7 +274,14 @@ def replacement_window(binary, retain):
                              for line in server.lines()), "two independent and eight replacement lookups complete")
         for i in range(1, 9):
             assert all(dns.count[f"b{i}.invalid", q] == 1 + (i in expected) for q in (1, 28)), dns.count
-        assert all(dns.count["hold.invalid", q] == 2 for q in (1, 28)), dns.count
+        if retain:
+            # The held backup returned TTL zero for A and AAAA. Without periodic demand neither should retry after the first 5–6 s window.
+            time.sleep(6.3)
+            assert all(" refresh_transient_current=0" in line for line in server.lines() if " scope=supervisor " in line)
+        assert all(dns.count[dns.held_name, q] == 2 for q in (1, 28)), dns.count
+        if retain:
+            status("wait.example")
+            wait_for(lambda: all(dns.count[dns.held_name, q] == 3 for q in (1, 28)), "fresh demand after the passive cooldown")
 
 
 if __name__ == "__main__":
