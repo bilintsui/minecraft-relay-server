@@ -130,6 +130,10 @@ int listener_hosts_reload(listener_context *context) {
 	}
 	listener_route_prepare_status prepare_status = listener_generation_prepare(context, &config_candidate, &hosts_candidate, LISTENER_ROUTE_REUSE,
 		MKSYS_LEVEL_WARNING, ", keeping the existing generation", &generation_candidate);
+	if (prepare_status == LISTENER_ROUTE_PREPARE_FATAL) {
+		result = -1;
+		goto cleanup;
+	}
 	if (prepare_status == LISTENER_ROUTE_PREPARE_TIME_ERROR) {
 		LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot sample the monotonic clock while preparing automatic local static host route resolution: %s", strerror(errno));
 		result = -1;
@@ -251,6 +255,10 @@ int listener_reload(listener_context *context, listener_socket *listener, listen
 			}
 			listener_route_prepare_status prepare_status = listener_generation_prepare(context, &config_candidate, &hosts_candidate, LISTENER_ROUTE_BUILD,
 				MKSYS_LEVEL_WARNING, ", will keep your old configurations", &generation_candidate);
+			if (prepare_status == LISTENER_ROUTE_PREPARE_FATAL) {
+				result = -1;
+				break;
+			}
 			if (prepare_status == LISTENER_ROUTE_PREPARE_TIME_ERROR) {
 				MKSYS_LOG(config_logfull_old, config_maxlevel, MKSYS_LEVEL_CRITICAL,
 					"Cannot sample the monotonic clock while preparing candidate proxy route resolution: %s",
@@ -336,7 +344,9 @@ int listener_reload(listener_context *context, listener_socket *listener, listen
 			}
 			listener_route_prepare_status prepare_status = listener_generation_prepare(context, &config_candidate, &hosts_candidate, LISTENER_ROUTE_REUSE,
 				MKSYS_LEVEL_WARNING, ", keeping the existing generation", &generation_candidate);
-			if (prepare_status == LISTENER_ROUTE_PREPARE_TIME_ERROR) {
+			if (prepare_status == LISTENER_ROUTE_PREPARE_FATAL) {
+				result = -1;
+			} else if (prepare_status == LISTENER_ROUTE_PREPARE_TIME_ERROR) {
 				MKSYS_LOG(config_logfull_old, config_maxlevel, MKSYS_LEVEL_CRITICAL,
 					"Cannot sample the monotonic clock while preparing local static host route resolution: %s",
 					strerror(errno)

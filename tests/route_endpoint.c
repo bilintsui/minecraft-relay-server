@@ -29,6 +29,7 @@
 #include "resolver/dns.h"
 #include "resolver/hosts.h"
 #include "resolver/supervisor.h"
+#include "route/activity.h"
 #include "route/bindings.h"
 #include "route/endpoint.h"
 #include "route/generation.h"
@@ -58,6 +59,7 @@ typedef struct {
 } endpoint_fixture;
 
 /* section: global variables */
+static route_activity_pool activity_pool;
 static void *allocation_base;
 static size_t allocation_count;
 static size_t allocation_size;
@@ -146,7 +148,7 @@ static bool endpoint_fixture_build(endpoint_fixture *fixture, const hosts_table 
 	fixture->cache = resolver_cache_create(NULL);
 	fixture->config.proxy = cJSON_Parse(json);
 	fixture->identity = 42;
-	return fixture->cache != NULL && fixture->config.proxy != NULL && route_table_build(&fixture->config, &fixture->routes) == ROUTE_TABLE_BUILD_OK
+	return fixture->cache != NULL && fixture->config.proxy != NULL && route_table_build(&fixture->config, &activity_pool, NULL, &fixture->routes) == ROUTE_TABLE_BUILD_OK
 		&& route_bindings_build(fixture->routes, hosts, fixture->cache, &fixture->bindings) == ROUTE_BINDINGS_BUILD_OK
 		&& route_resolution_build(fixture->bindings, hosts, fixture->cache, now, &fixture->resolution) == ROUTE_RESOLUTION_BUILD_OK;
 }
@@ -791,12 +793,12 @@ static bool endpoint_test_srv_storage(const hosts_table *hosts) {
 		fixture->cache = cache;
 		fixture->identity = i + 1;
 		fixture->config.proxy = cJSON_Parse(proxies[i]);
-		CHECK(fixture->config.proxy && route_table_build(&fixture->config, &fixture->routes) == ROUTE_TABLE_BUILD_OK && route_table_destination_count(fixture->routes) == 1
+		const route_table *active = i == 0 ? NULL : generations[i - 1].routes;
+		CHECK(fixture->config.proxy && route_table_build(&fixture->config, &activity_pool, active, &fixture->routes) == ROUTE_TABLE_BUILD_OK && route_table_destination_count(fixture->routes) == 1
 			&& route_bindings_build(fixture->routes, hosts, cache, &fixture->bindings) == ROUTE_BINDINGS_BUILD_OK && endpoint_binding_get(fixture, "single", &binding, NULL)
 			&& binding.needs_srv_order == (i == 1), "generation did not aggregate independent alias policies");
 		if (i != 0) {
 			route_view previous, current;
-			route_table_activity_inherit(fixture->routes, generations[i - 1].routes);
 			CHECK(route_table_find(generations[i - 1].routes, "single", &previous) && route_table_find(fixture->routes, "single", &current)
 				&& current.activity == previous.activity, "changing ordering demand broke activity inheritance");
 		}
@@ -930,6 +932,7 @@ int main(void) {
 	char filename[256] = { 0 };
 	hosts_table *hosts = NULL;
 	size_t malformed_line_count = 0;
+	CHECK(route_activity_pool_init(&activity_pool), "cannot initialize route activity pool");
 	CHECK(mkdtemp(directory) != NULL, "cannot create route-endpoint test directory");
 	CHECK(snprintf(filename, sizeof(filename), "%s/hosts", directory) > 0, "cannot create route-endpoint hosts path");
 	CHECK(endpoint_fixture_write(filename) == 0, "cannot write route-endpoint hosts fixture");
@@ -952,5 +955,6 @@ cleanup:
 		unlink(filename);
 	}
 	rmdir(directory);
+	route_activity_pool_destroy(&activity_pool);
 	return test_result;
 }

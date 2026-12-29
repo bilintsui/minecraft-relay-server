@@ -16,6 +16,7 @@
 /* section: headers (project) */
 #include "config.h"
 #include "network.h"
+#include "route/activity.h"
 #include "route/layout.h"
 #include "route/table.h"
 
@@ -29,6 +30,9 @@
 		} \
 	} while (0)
 
+/* section: global variables */
+static route_activity_pool activity_pool;
+
 /* section: functions (local) */
 static bool route_test_activity(void) {
 	bool test_result = false;
@@ -39,13 +43,22 @@ static bool route_test_activity(void) {
 	route_activity *worker = NULL;
 	struct timespec now = { .tv_sec = 500 };
 	config.proxy = cJSON_Parse("[{\"vhost\":[\"One\",\"two\",\"three\"],\"address\":\"dns.example.\"}]");
-	CHECK(config.proxy && route_table_build(&config, &first) == ROUTE_TABLE_BUILD_OK && route_table_find(first, "one.", &old), "activity fixture failed");
+	CHECK(config.proxy && route_table_build(&config, &activity_pool, NULL, &first) == ROUTE_TABLE_BUILD_OK && route_table_find(first, "one.", &old), "activity fixture failed");
 	cJSON_Delete(config.proxy);
 	worker = old.activity;
+	worker->tracks_activity = false;
 	route_activity_worker_add(worker);
+	config.proxy = cJSON_Parse("[{\"vhost\":[\"ONE\",\"fresh\"],\"address\":\"dns.example\"},{\"vhost\":[\"bad\"],\"address\":\"example\",\"dns_refresh\":true}]");
+	CHECK(config.proxy && route_table_build(&config, &activity_pool, first, &second) == ROUTE_TABLE_BUILD_INVALID && second == NULL, "partial replacement was published");
+	CHECK(worker->tables == 1 && worker->workers == 1 && !worker->tracks_activity, "partial build changed live activity");
+	cJSON_Delete(config.proxy);
 	config.proxy = cJSON_Parse("[{\"vhost\":[\"two\"],\"address\":\"dns.example\",\"port\":25565},{\"vhost\":[\"ONE\"],\"address\":\"DNS.example\",\"dns_refresh\":\"active\"}]");
-	CHECK(config.proxy && route_table_build(&config, &second) == ROUTE_TABLE_BUILD_OK, "replacement fixture failed");
-	route_table_activity_inherit(second, first);
+	worker->tables = SIZE_MAX;
+	route_table_build_status status = route_table_build(&config, &activity_pool, first, &second);
+	worker->tables = 1;
+	CHECK(status == ROUTE_TABLE_BUILD_MEMORY && second == NULL && worker->workers == 1, "activity reference overflow was accepted");
+	CHECK(config.proxy && route_table_build(&config, &activity_pool, first, &second) == ROUTE_TABLE_BUILD_OK, "replacement fixture failed");
+	CHECK(worker->tables == 2 && !worker->tracks_activity, "candidate changed published policy or failed to retain activity");
 	CHECK(route_table_find(second, "one", &updated) && updated.activity == worker && updated.activity->workers == 1 && updated.dns_refresh == CONF_REFRESH_ACTIVE,
 		"unchanged route lost its worker");
 	CHECK(route_table_find(first, "two", &old) && route_table_find(second, "two", &other) && other.activity != old.activity && !other.activity->observed,
@@ -58,6 +71,8 @@ static bool route_test_activity(void) {
 	route_table_destroy(second);
 	second = NULL;
 	CHECK(worker->tables == 0 && worker->workers == 1, "worker pinned a generation or lost its identity");
+	CHECK(route_table_build(&config, &activity_pool, NULL, &second) == ROUTE_TABLE_BUILD_OK && route_table_find(second, "one", &updated), "reintroduced route could not be prepared");
+	CHECK(updated.activity != worker && !updated.activity->observed && updated.activity->workers == 0, "reintroduced route inherited an obsolete worker");
 	test_result = true;
 cleanup:
 	route_activity_worker_remove(worker, NULL);
@@ -72,11 +87,14 @@ static bool route_test_arguments(void) {
 	conf config;
 	memset(&config, 0, sizeof(config));
 	route_table *table = NULL;
-	CHECK(route_table_build(NULL, &table) == ROUTE_TABLE_BUILD_BAD_ARGUMENT && route_table_build(&config, NULL) == ROUTE_TABLE_BUILD_BAD_ARGUMENT, "invalid route-table build arguments were accepted");
+	CHECK(route_table_build(NULL, &activity_pool, NULL, &table) == ROUTE_TABLE_BUILD_BAD_ARGUMENT, "missing route source was accepted");
+	CHECK(route_table_build(&config, NULL, NULL, &table) == ROUTE_TABLE_BUILD_BAD_ARGUMENT, "missing activity pool was accepted");
+	CHECK(route_table_build(&config, &activity_pool, NULL, NULL) == ROUTE_TABLE_BUILD_BAD_ARGUMENT, "missing table result was accepted");
+	CHECK(route_table_build(&config, &activity_pool, NULL, &table) == ROUTE_TABLE_BUILD_INVALID, "missing proxy implied reuse");
 	config.proxy = cJSON_Parse("[]");
-	CHECK(config.proxy != NULL && route_table_build(&config, &table) == ROUTE_TABLE_BUILD_OK && table != NULL, "empty route table could not be built");
+	CHECK(config.proxy != NULL && route_table_build(&config, &activity_pool, NULL, &table) == ROUTE_TABLE_BUILD_OK && table != NULL, "empty route table could not be built");
 	CHECK(!route_table_route_get(table, 0, &(route_view){ 0 }) && route_table_destination_count(table) == 0, "empty route table retained entries");
-	CHECK(route_table_build(&config, &table) == ROUTE_TABLE_BUILD_BAD_ARGUMENT, "non-empty route-table result was accepted");
+	CHECK(route_table_build(&config, &activity_pool, NULL, &table) == ROUTE_TABLE_BUILD_BAD_ARGUMENT, "non-empty route-table result was accepted");
 	CHECK(!route_table_find(NULL, "example", &(route_view){ 0 }) && !route_table_find(table, NULL, &(route_view){ 0 }) && !route_table_find(table, "example", NULL), "invalid route lookup succeeded");
 	CHECK(!route_table_route_get(table, 0, &(route_view){ 0 }) && !route_table_destination_get(table, 0, &(route_destination_view){ 0 }), "out-of-range route access succeeded");
 	test_result = true;
@@ -105,7 +123,7 @@ static bool route_test_invalid(void) {
 	route_table *table = NULL;
 	for (size_t index = 0; index < sizeof(fixtures) / sizeof(fixtures[0]); index++) {
 		config.proxy = cJSON_Parse(fixtures[index]);
-		CHECK(config.proxy != NULL && route_table_build(&config, &table) == ROUTE_TABLE_BUILD_INVALID && table == NULL, "malformed proxy table was accepted");
+		CHECK(config.proxy != NULL && route_table_build(&config, &activity_pool, NULL, &table) == ROUTE_TABLE_BUILD_INVALID && table == NULL, "malformed proxy table was accepted");
 		cJSON_Delete(config.proxy);
 		config.proxy = NULL;
 	}
@@ -144,7 +162,7 @@ static bool route_test_names(void) {
 	memset(&config, 0, sizeof(config));
 	route_table *table = NULL;
 	config.proxy = cJSON_Parse(json);
-	CHECK(config.proxy != NULL && route_table_build(&config, &table) == ROUTE_TABLE_BUILD_OK && table != NULL, "double-dot route table could not be built");
+	CHECK(config.proxy != NULL && route_table_build(&config, &activity_pool, NULL, &table) == ROUTE_TABLE_BUILD_OK && table != NULL, "double-dot route table could not be built");
 	CHECK(route_table_destination_count(table) == 3, "double-dot destinations were incorrectly deduplicated");
 	route_destination_view destination;
 	CHECK(route_table_destination_get(table, 2, &destination) && destination.srv && !strcmp(destination.query_name, "_minecraft._tcp"), "root owner size or normalization changed");
@@ -164,7 +182,7 @@ static bool route_test_retain(void) {
 	route_table *table = NULL;
 	route_view previous, current;
 	config.proxy = cJSON_Parse("[{\"vhost\":[\"a\"],\"address\":\"Example.COM\",\"srv_failover\":true}]");
-	CHECK(!route_table_retain(NULL) && route_table_build(&config, &table) == ROUTE_TABLE_BUILD_OK && route_table_find(table, "A", &previous), "shared table fixture failed");
+	CHECK(!route_table_retain(NULL) && route_table_build(&config, &activity_pool, NULL, &table) == ROUTE_TABLE_BUILD_OK && route_table_find(table, "A", &previous), "shared table fixture failed");
 	cJSON_Delete(config.proxy);
 	config.proxy = NULL;
 	CHECK(route_table_retain(table), "active table could not be shared");
@@ -209,7 +227,7 @@ static bool route_test_routes(void) {
 	route_table *table = NULL;
 	config.proxy = cJSON_Parse(json);
 	config.dns_refresh.mode = CONF_REFRESH_ACTIVE;
-	CHECK(config.proxy != NULL && route_table_build(&config, &table) == ROUTE_TABLE_BUILD_OK && table != NULL, "route table could not be built");
+	CHECK(config.proxy != NULL && route_table_build(&config, &activity_pool, NULL, &table) == ROUTE_TABLE_BUILD_OK && table != NULL, "route table could not be built");
 	cJSON_Delete(config.proxy);
 	config.proxy = NULL;
 	CHECK(route_test_route_count(table) == 11 && route_table_destination_count(table) == 6, "route or deduplicated destination count was incorrect");
@@ -251,6 +269,7 @@ cleanup:
 /* section: functions (entry point) */
 int main(void) {
 	int result = EXIT_FAILURE;
+	CHECK(route_activity_pool_init(&activity_pool), "cannot initialize route activity pool");
 	CHECK(route_test_activity(), "route activity tests failed");
 	CHECK(route_test_arguments(), "route argument tests failed");
 	CHECK(route_test_invalid(), "route invalid-input tests failed");
@@ -261,5 +280,6 @@ int main(void) {
 	result = EXIT_SUCCESS;
 
 cleanup:
+	route_activity_pool_destroy(&activity_pool);
 	return result;
 }

@@ -28,6 +28,7 @@
 #include "resolver/dns.h"
 #include "resolver/hosts.h"
 #include "resolver/supervisor.h"
+#include "route/activity.h"
 #include "route/bindings.h"
 #include "route/prewarmer.h"
 #include "route/resolution.h"
@@ -50,6 +51,7 @@ typedef struct {
 } resolution_schedule_fixture;
 
 /* section: global variables */
+static route_activity_pool activity_pool;
 static size_t resolution_release_count;
 static resolver_cache_entry *resolution_release_entries[16];
 static uint64_t resolution_release_entry_ids[16];
@@ -99,7 +101,7 @@ static bool resolution_address_publish(resolver_cache_entry *entry, sa_family_t 
 static bool resolution_bindings_build(const char *json, const hosts_table *hosts, resolver_cache *cache, conf *config, route_table **routes, route_bindings **bindings) {
 	memset(config, 0, sizeof(*config));
 	config->proxy = cJSON_Parse(json);
-	return config->proxy != NULL && route_table_build(config, routes) == ROUTE_TABLE_BUILD_OK && *routes != NULL
+	return config->proxy != NULL && route_table_build(config, &activity_pool, NULL, routes) == ROUTE_TABLE_BUILD_OK && *routes != NULL
 		&& route_bindings_build(*routes, hosts, cache, bindings) == ROUTE_BINDINGS_BUILD_OK && *bindings != NULL;
 }
 
@@ -728,6 +730,7 @@ int main(void) {
 	char filename[256] = { 0 };
 	hosts_table *hosts = NULL;
 	size_t malformed_line_count = 0;
+	CHECK(route_activity_pool_init(&activity_pool), "cannot initialize route activity pool");
 	CHECK(mkdtemp(directory) != NULL, "cannot create route-resolution test directory");
 	CHECK(snprintf(filename, sizeof(filename), "%s/hosts", directory) > 0, "cannot create route-resolution hosts path");
 	CHECK(resolution_fixture_write(filename) == 0, "cannot write route-resolution hosts fixture");
@@ -746,5 +749,6 @@ cleanup:
 		unlink(filename);
 	}
 	rmdir(directory);
+	route_activity_pool_destroy(&activity_pool);
 	return test_result;
 }

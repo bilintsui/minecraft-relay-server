@@ -43,8 +43,9 @@ static void route_generation_resources_destroy(route_generation *generation, boo
 	} else {
 		route_resolution_destroy(generation->resolution);
 		route_bindings_destroy(generation->bindings);
+		/* The table and all activity slots are absent in forked children. */
+		route_table_destroy(generation->routes);
 	}
-	route_table_destroy(generation->routes);
 	hosts_table_destroy(generation->hosts);
 	config_destroy(generation->config);
 	free(generation);

@@ -683,13 +683,15 @@ exit_code listener_run(conf *config, conf_cache *config_cache, const char *confi
 		exitcode = EXITCODE_BADPORT;
 		goto cleanup;
 	}
-	route_table_build_status route_status = route_table_build(context.config, &context.routes);
-	if (route_status != ROUTE_TABLE_BUILD_OK) {
-		LISTENER_LOG(&context, MKSYS_LEVEL_CRITICAL, "Cannot prepare proxy routes: %s.", route_status == ROUTE_TABLE_BUILD_MEMORY ? "memory allocation failed" : "invalid internal route state");
+	if (!route_activity_pool_init(&context.activity_pool)) {
+		LISTENER_LOG(&context, MKSYS_LEVEL_CRITICAL, "Cannot initialize route activity storage: %s", strerror(errno));
 		exitcode = EXITCODE_INTERNAL;
 		goto cleanup;
 	}
-	config_proxy_discard(context.config);
+	if (listener_generation_table_build(&context, context.config, MKSYS_LEVEL_CRITICAL, "", &context.routes) != LISTENER_ROUTE_PREPARE_OK) {
+		exitcode = EXITCODE_INTERNAL;
+		goto cleanup;
+	}
 	net_addrp bind_address = net_ntop(listener.endpoint.address.family, &listener.endpoint.address.addr);
 	LISTENER_LOG(&context, MKSYS_LEVEL_INFORMATION, "Binding on %s port %u", bind_address.text, listener.endpoint.port);
 	if (listener_socket_bind(&listener) == -1) {
@@ -703,8 +705,9 @@ cleanup:
 		final_log_level = context.config->log.level;
 	}
 	listener_generation_destroy(&context);
+	route_activity_pool_destroy(&context.activity_pool);
 	config_cache_destroy(context.config_cache);
-	listener_metrics_cache_diagnostics(&context, final_log_level, NULL);
+	listener_metrics_storage_diagnostics(&context, final_log_level, NULL);
 	if (!resolver_cache_destroy(context.dns_cache)) {
 		MKSYS_LOG(context.log_filename, final_log_level, MKSYS_LEVEL_WARNING, "Cannot release DNS cache mapping: %s", strerror(errno));
 	}

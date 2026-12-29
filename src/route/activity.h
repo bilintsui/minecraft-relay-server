@@ -19,11 +19,11 @@
 
 /* section: types */
 typedef struct route_activity_page route_activity_page;
-typedef struct route_activity_pool {
+struct route_activity_pool {
 	route_storage storage;
 	route_activity_page *available;
 	size_t capacity;
-} route_activity_pool;
+};
 
 /* section: functions (exported) */
 /* A new slot starts with one table reference and no worker references. */

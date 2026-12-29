@@ -195,9 +195,7 @@ static exit_code listener_worker_run(listener_connection *connection, net_addrbu
 	resolver_refresh_dispose_in_child(context->refresh);
 	context->refresh = NULL;
 	listener_worker_parent_status parent = listener_worker_parent_attach(listener_pid, &events->previous_signal_mask, snapshot);
-	for (size_t i = 0; i < context->workers.count; i++) {
-		route_activity_worker_remove(context->workers.slots[i].activity, NULL);
-	}
+	/* Worker-slot activities live on listener-only pages. Drop the inherited generation wrappers without touching those slots. */
 	listener_generation_dispose_in_child(context);
 	if (parent != LISTENER_WORKER_PARENT_READY) {
 		return parent == LISTENER_WORKER_PARENT_EXITED ? EXITCODE_OK : EXITCODE_INTERNAL;

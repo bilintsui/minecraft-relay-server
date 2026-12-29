@@ -28,6 +28,7 @@ add_custom_target(version_header ALL
 set(RESOLVER_CACHE_SOURCES src/resolver/cache.c src/resolver/cache_pool.c)
 set(RESOLVER_DNS_SOURCES src/resolver/dns.c src/resolver/dns_address.c src/resolver/dns_srv.c)
 set(ROUTE_STORAGE_SOURCES src/route/activity.c src/route/storage.c)
+set(ROUTE_TABLE_SOURCES ${ROUTE_STORAGE_SOURCES} src/route/table.c)
 add_executable(mcrelay${EXEC_SUFFIX}
 	src/basic.c src/config.c src/connection/dial.c src/connection/observation.c src/connection/setup.c src/connection/setup_long.c src/connection/setup_short.c
 	src/listener/admission.c src/listener/connection.c src/listener/connection_route.c src/listener/dispatch.c src/listener/events.c src/listener/generation.c
@@ -37,7 +38,7 @@ add_executable(mcrelay${EXEC_SUFFIX}
 	${RESOLVER_CACHE_SOURCES} ${RESOLVER_DNS_SOURCES} src/resolver/helper.c src/resolver/hosts.c src/resolver/hosts_watch.c
 	src/resolver/ipc.c src/resolver/ipc_assembly.c src/resolver/refresh.c src/resolver/supervisor.c src/resolver/util.c
 	src/route/bindings.c src/route/candidates.c src/route/endpoint.c src/route/generation.c src/route/generation_registry.c
-	src/route/prewarmer.c src/route/resolution.c src/route/srv.c src/route/table.c src/route/waiter.c
+	src/route/prewarmer.c src/route/resolution.c src/route/srv.c ${ROUTE_TABLE_SOURCES} src/route/waiter.c
 	src/protocol/common.c src/protocol/handshake.c
 	src/protocol/handshake_legacy.c src/protocol/proxy.c)
 add_dependencies(mcrelay${EXEC_SUFFIX} version_header)
@@ -280,14 +281,14 @@ if(BUILD_TESTING)
 	add_test(NAME resolver_supervisor COMMAND resolver_supervisor_test)
 	add_executable(route_bindings_test
 		tests/route_bindings.c src/metrics.c src/network.c src/timeutil.c ${RESOLVER_CACHE_SOURCES} ${RESOLVER_DNS_SOURCES} src/resolver/hosts.c src/resolver/util.c
-		src/route/bindings.c src/route/table.c)
+		src/route/bindings.c ${ROUTE_TABLE_SOURCES})
 	target_include_directories(route_bindings_test PRIVATE src)
 	target_compile_definitions(route_bindings_test PRIVATE _GNU_SOURCE RESOLVER_CACHE_ENTRY_LIMIT=4)
 	target_link_libraries(route_bindings_test -lcjson -lresolv)
 	add_test(NAME route_bindings COMMAND route_bindings_test)
 	add_executable(route_endpoint_test
 		tests/route_endpoint.c src/metrics.c src/network.c src/timeutil.c src/protocol/proxy.c ${RESOLVER_CACHE_SOURCES} ${RESOLVER_DNS_SOURCES} src/resolver/hosts.c
-		src/resolver/util.c src/route/bindings.c src/route/candidates.c src/route/endpoint.c src/route/prewarmer.c src/route/resolution.c src/route/srv.c src/route/table.c)
+		src/resolver/util.c src/route/bindings.c src/route/candidates.c src/route/endpoint.c src/route/prewarmer.c src/route/resolution.c src/route/srv.c ${ROUTE_TABLE_SOURCES})
 	target_include_directories(route_endpoint_test PRIVATE src)
 	target_compile_definitions(route_endpoint_test PRIVATE _GNU_SOURCE)
 	target_link_libraries(route_endpoint_test -lcjson -lresolv)
@@ -311,14 +312,14 @@ if(BUILD_TESTING)
 	add_test(NAME route_generation_registry COMMAND route_generation_registry_test)
 	add_executable(route_prewarmer_test
 		tests/route_prewarmer.c src/metrics.c src/network.c src/timeutil.c ${RESOLVER_CACHE_SOURCES} ${RESOLVER_DNS_SOURCES} src/resolver/hosts.c src/resolver/util.c
-		src/route/bindings.c src/route/prewarmer.c src/route/table.c)
+		src/route/bindings.c src/route/prewarmer.c ${ROUTE_TABLE_SOURCES})
 	target_include_directories(route_prewarmer_test PRIVATE src)
 	target_compile_definitions(route_prewarmer_test PRIVATE _GNU_SOURCE)
 	target_link_libraries(route_prewarmer_test -lcjson -lresolv)
 	add_test(NAME route_prewarmer COMMAND route_prewarmer_test)
 	add_executable(route_resolution_test
 		tests/route_resolution.c src/metrics.c src/network.c src/timeutil.c ${RESOLVER_CACHE_SOURCES} ${RESOLVER_DNS_SOURCES} src/resolver/hosts.c
-		src/resolver/util.c src/route/bindings.c src/route/prewarmer.c src/route/resolution.c src/route/srv.c src/route/table.c)
+		src/resolver/util.c src/route/bindings.c src/route/prewarmer.c src/route/resolution.c src/route/srv.c ${ROUTE_TABLE_SOURCES})
 	target_include_directories(route_resolution_test PRIVATE src)
 	target_compile_definitions(route_resolution_test PRIVATE _GNU_SOURCE)
 	target_link_libraries(route_resolution_test -lcjson -lresolv)
@@ -329,14 +330,14 @@ if(BUILD_TESTING)
 	target_compile_definitions(route_storage_test PRIVATE _GNU_SOURCE)
 	set_target_properties(route_storage_test PROPERTIES LINK_FLAGS "-Wl,--wrap=mmap,--wrap=madvise,--wrap=munmap")
 	add_test(NAME route_storage COMMAND route_storage_test)
-	add_executable(route_table_test tests/route_table.c src/network.c src/route/table.c)
+	add_executable(route_table_test tests/route_table.c src/network.c ${ROUTE_TABLE_SOURCES})
 	target_include_directories(route_table_test PRIVATE src)
 	target_compile_definitions(route_table_test PRIVATE _GNU_SOURCE)
 	target_link_libraries(route_table_test -lcjson -lresolv)
 	add_test(NAME route_table COMMAND route_table_test)
 	add_executable(route_waiter_test
 		tests/route_waiter.c src/metrics.c src/network.c src/timeutil.c src/protocol/proxy.c ${RESOLVER_CACHE_SOURCES} ${RESOLVER_DNS_SOURCES} src/resolver/hosts.c
-		src/resolver/util.c src/route/bindings.c src/route/candidates.c src/route/endpoint.c src/route/prewarmer.c src/route/resolution.c src/route/srv.c src/route/table.c
+		src/resolver/util.c src/route/bindings.c src/route/candidates.c src/route/endpoint.c src/route/prewarmer.c src/route/resolution.c src/route/srv.c ${ROUTE_TABLE_SOURCES}
 		src/route/waiter.c)
 	target_include_directories(route_waiter_test PRIVATE src)
 	target_compile_definitions(route_waiter_test PRIVATE _GNU_SOURCE)
@@ -555,7 +556,7 @@ if(BUILD_TESTING)
 		set_tests_properties(resolver_supervisor_ubsan PROPERTIES ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 		add_executable(route_bindings_ubsan_test
 			tests/route_bindings.c src/metrics.c src/network.c src/timeutil.c ${RESOLVER_CACHE_SOURCES} ${RESOLVER_DNS_SOURCES} src/resolver/hosts.c src/resolver/util.c
-			src/route/bindings.c src/route/table.c)
+			src/route/bindings.c ${ROUTE_TABLE_SOURCES})
 		target_include_directories(route_bindings_ubsan_test PRIVATE src)
 		target_compile_definitions(route_bindings_ubsan_test PRIVATE _GNU_SOURCE RESOLVER_CACHE_ENTRY_LIMIT=4)
 		target_compile_options(route_bindings_ubsan_test PRIVATE -fsanitize=undefined -fno-sanitize-recover=all)
@@ -564,7 +565,7 @@ if(BUILD_TESTING)
 		set_tests_properties(route_bindings_ubsan PROPERTIES ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 		add_executable(route_endpoint_ubsan_test
 			tests/route_endpoint.c src/metrics.c src/network.c src/timeutil.c src/protocol/proxy.c ${RESOLVER_CACHE_SOURCES} ${RESOLVER_DNS_SOURCES} src/resolver/hosts.c
-			src/resolver/util.c src/route/bindings.c src/route/candidates.c src/route/endpoint.c src/route/prewarmer.c src/route/resolution.c src/route/srv.c src/route/table.c)
+			src/resolver/util.c src/route/bindings.c src/route/candidates.c src/route/endpoint.c src/route/prewarmer.c src/route/resolution.c src/route/srv.c ${ROUTE_TABLE_SOURCES})
 		target_include_directories(route_endpoint_ubsan_test PRIVATE src)
 		target_compile_definitions(route_endpoint_ubsan_test PRIVATE _GNU_SOURCE)
 		target_compile_options(route_endpoint_ubsan_test PRIVATE -fsanitize=undefined -fno-sanitize-recover=all)
@@ -596,7 +597,7 @@ if(BUILD_TESTING)
 		set_tests_properties(route_generation_registry_ubsan PROPERTIES ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 		add_executable(route_prewarmer_ubsan_test
 			tests/route_prewarmer.c src/metrics.c src/network.c src/timeutil.c ${RESOLVER_CACHE_SOURCES} ${RESOLVER_DNS_SOURCES} src/resolver/hosts.c src/resolver/util.c
-			src/route/bindings.c src/route/prewarmer.c src/route/table.c)
+			src/route/bindings.c src/route/prewarmer.c ${ROUTE_TABLE_SOURCES})
 		target_include_directories(route_prewarmer_ubsan_test PRIVATE src)
 		target_compile_definitions(route_prewarmer_ubsan_test PRIVATE _GNU_SOURCE)
 		target_compile_options(route_prewarmer_ubsan_test PRIVATE -fsanitize=undefined -fno-sanitize-recover=all)
@@ -605,7 +606,7 @@ if(BUILD_TESTING)
 		set_tests_properties(route_prewarmer_ubsan PROPERTIES ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 		add_executable(route_resolution_ubsan_test
 			tests/route_resolution.c src/metrics.c src/network.c src/timeutil.c ${RESOLVER_CACHE_SOURCES} ${RESOLVER_DNS_SOURCES} src/resolver/hosts.c
-			src/resolver/util.c src/route/bindings.c src/route/prewarmer.c src/route/resolution.c src/route/srv.c src/route/table.c)
+			src/resolver/util.c src/route/bindings.c src/route/prewarmer.c src/route/resolution.c src/route/srv.c ${ROUTE_TABLE_SOURCES})
 		target_include_directories(route_resolution_ubsan_test PRIVATE src)
 		target_compile_definitions(route_resolution_ubsan_test PRIVATE _GNU_SOURCE)
 		target_compile_options(route_resolution_ubsan_test PRIVATE -fsanitize=undefined -fno-sanitize-recover=all)
@@ -621,7 +622,7 @@ if(BUILD_TESTING)
 		set_target_properties(route_storage_ubsan_test PROPERTIES LINK_FLAGS "-Wl,--wrap=mmap,--wrap=madvise,--wrap=munmap")
 		add_test(NAME route_storage_ubsan COMMAND route_storage_ubsan_test)
 		set_tests_properties(route_storage_ubsan PROPERTIES ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
-		add_executable(route_table_ubsan_test tests/route_table.c src/network.c src/route/table.c)
+		add_executable(route_table_ubsan_test tests/route_table.c src/network.c ${ROUTE_TABLE_SOURCES})
 		target_include_directories(route_table_ubsan_test PRIVATE src)
 		target_compile_definitions(route_table_ubsan_test PRIVATE _GNU_SOURCE)
 		target_compile_options(route_table_ubsan_test PRIVATE -fsanitize=undefined -fno-sanitize-recover=all)
@@ -630,7 +631,7 @@ if(BUILD_TESTING)
 		set_tests_properties(route_table_ubsan PROPERTIES ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 		add_executable(route_waiter_ubsan_test
 			tests/route_waiter.c src/metrics.c src/network.c src/timeutil.c src/protocol/proxy.c ${RESOLVER_CACHE_SOURCES} ${RESOLVER_DNS_SOURCES} src/resolver/hosts.c
-			src/resolver/util.c src/route/bindings.c src/route/candidates.c src/route/endpoint.c src/route/prewarmer.c src/route/resolution.c src/route/srv.c src/route/table.c
+			src/resolver/util.c src/route/bindings.c src/route/candidates.c src/route/endpoint.c src/route/prewarmer.c src/route/resolution.c src/route/srv.c ${ROUTE_TABLE_SOURCES}
 			src/route/waiter.c)
 		target_include_directories(route_waiter_ubsan_test PRIVATE src)
 		target_compile_definitions(route_waiter_ubsan_test PRIVATE _GNU_SOURCE)

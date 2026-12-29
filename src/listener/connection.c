@@ -328,6 +328,7 @@ bool listener_connection_route_release(listener_connection *connection, listener
 	}
 	int saved_errno = errno;
 	connection->waiter = NULL;
+	connection->activity = NULL;
 	route_generation_release(connection->generation);
 	connection->generation = NULL;
 	errno = saved_errno;

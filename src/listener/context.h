@@ -24,6 +24,7 @@
 #include "../resolver/hosts.h"
 #include "../resolver/refresh.h"
 #include "../resolver/supervisor.h"
+#include "../route/activity.h"
 #include "../route/bindings.h"
 #include "../route/generation_registry.h"
 #include "../route/resolution.h"
@@ -76,6 +77,9 @@ typedef struct listener_context {
 	bool refresh_dirty;
 	bool refresh_enabled;
 	resolver_supervisor *resolver;
+	route_activity_pool activity_pool;
+	uint64_t route_release_logged;
+	struct timespec route_release_at;
 	route_bindings *route_bindings;
 	route_resolution *route_resolution;
 	route_table *routes;

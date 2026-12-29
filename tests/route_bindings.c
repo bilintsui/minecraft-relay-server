@@ -23,6 +23,7 @@
 #include "network.h"
 #include "resolver/cache.h"
 #include "resolver/hosts.h"
+#include "route/activity.h"
 #include "route/bindings.h"
 #include "route/table.h"
 
@@ -35,6 +36,9 @@
 			goto cleanup; \
 		} \
 	} while (0)
+
+/* section: global variables */
+static route_activity_pool activity_pool;
 
 /* section: functions (local) */
 static bool route_test_address_equal(const net_addr *address, sa_family_t family, const char *expected) {
@@ -80,7 +84,7 @@ static int route_test_fixture_write(const char *filename) {
 static bool route_test_table_build(const char *json, conf *config, route_table **routes) {
 	memset(config, 0, sizeof(*config));
 	config->proxy = cJSON_Parse(json);
-	return config->proxy != NULL && route_table_build(config, routes) == ROUTE_TABLE_BUILD_OK && *routes != NULL;
+	return config->proxy != NULL && route_table_build(config, &activity_pool, NULL, routes) == ROUTE_TABLE_BUILD_OK && *routes != NULL;
 }
 
 static bool route_test_arguments(const hosts_table *hosts) {
@@ -221,6 +225,7 @@ int main(void) {
 	char filename[256] = { 0 };
 	hosts_table *hosts = NULL;
 	size_t malformed_line_count = 0;
+	CHECK(route_activity_pool_init(&activity_pool), "cannot initialize route activity pool");
 	CHECK(mkdtemp(directory) != NULL, "cannot create route-binding test directory");
 	CHECK(snprintf(filename, sizeof(filename), "%s/hosts", directory) > 0, "cannot create hosts fixture path");
 	CHECK(route_test_fixture_write(filename) == 0, "cannot write route-binding hosts fixture");
@@ -236,5 +241,6 @@ cleanup:
 		unlink(filename);
 	}
 	rmdir(directory);
+	route_activity_pool_destroy(&activity_pool);
 	return test_result;
 }

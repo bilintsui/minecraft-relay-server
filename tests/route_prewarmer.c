@@ -17,6 +17,7 @@
 #include "config.h"
 #include "resolver/cache.h"
 #include "resolver/hosts.h"
+#include "route/activity.h"
 #include "route/bindings.h"
 #include "route/prewarmer.h"
 #include "route/table.h"
@@ -85,13 +86,15 @@ int main(void) {
 	resolver_cache *cache = NULL;
 	hosts_table *hosts = NULL;
 	route_bindings *bindings = NULL;
+	route_activity_pool activity_pool = { 0 };
 	route_table *routes = NULL;
 	size_t malformed_line_count = 0;
 	config.proxy = cJSON_Parse(json);
 	cache = resolver_cache_create(NULL);
+	CHECK(route_activity_pool_init(&activity_pool), "cannot initialize route activity pool");
 	CHECK(config.proxy != NULL && cache != NULL, "prewarm fixture allocation failed");
 	CHECK(hosts_table_load("/definitely/missing/mcrelay-hosts", &hosts, &malformed_line_count) == HOSTS_LOAD_FILE_ERROR && hosts != NULL, "prewarm hosts fixture could not be prepared");
-	CHECK(route_table_build(&config, &routes) == ROUTE_TABLE_BUILD_OK && routes != NULL, "prewarm route table could not be prepared");
+	CHECK(route_table_build(&config, &activity_pool, NULL, &routes) == ROUTE_TABLE_BUILD_OK && routes != NULL, "prewarm route table could not be prepared");
 	CHECK(route_bindings_build(routes, hosts, cache, &bindings) == ROUTE_BINDINGS_BUILD_OK && bindings != NULL, "prewarm bindings could not be prepared");
 	CHECK(prewarm_test_arguments(bindings) && prewarm_test_cursor(bindings), "prewarm cursor tests failed");
 	test_result = EXIT_SUCCESS;
@@ -102,5 +105,6 @@ cleanup:
 	route_table_destroy(routes);
 	hosts_table_destroy(hosts);
 	cJSON_Delete(config.proxy);
+	route_activity_pool_destroy(&activity_pool);
 	return test_result;
 }

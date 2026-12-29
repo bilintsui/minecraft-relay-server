@@ -28,6 +28,7 @@ typedef struct {
 	bool refresh_active;
 	bool tracks_activity; /* Effective mode in the published generation, including for workers attached before a reload. */
 } route_activity;
+typedef struct route_activity_pool route_activity_pool;
 typedef struct {
 	bool needs_srv_order;
 	bool numeric;
@@ -41,7 +42,8 @@ typedef enum {
 	ROUTE_TABLE_BUILD_OK,
 	ROUTE_TABLE_BUILD_BAD_ARGUMENT,
 	ROUTE_TABLE_BUILD_INVALID,
-	ROUTE_TABLE_BUILD_MEMORY
+	ROUTE_TABLE_BUILD_MEMORY,
+	ROUTE_TABLE_BUILD_FATAL
 } route_table_build_status;
 typedef struct {
 	route_activity *activity;
@@ -58,8 +60,7 @@ typedef struct {
 /* section: functions (exported) */
 void route_activity_worker_add(route_activity *activity);
 void route_activity_worker_remove(route_activity *activity, const struct timespec *now);
-void route_table_activity_inherit(route_table *candidate, const route_table *active);
-route_table_build_status route_table_build(const conf *source, route_table **result);
+route_table_build_status route_table_build(const conf *source, route_activity_pool *pool, const route_table *active, route_table **result);
 size_t route_table_destination_count(const route_table *table);
 bool route_table_destination_get(const route_table *table, size_t destination_index, route_destination_view *result);
 /* Each owning generation releases one table reference. Only the last release drops its activity references. */

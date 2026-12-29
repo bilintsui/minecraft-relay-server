@@ -19,6 +19,7 @@
 /* section: headers (project) */
 #include "../config.h"
 #include "../network.h"
+#include "activity.h"
 #include "layout.h"
 
 /* section: headers (self) */
@@ -82,6 +83,7 @@ typedef struct {
 	size_t limit;
 } route_strings;
 struct route_table {
+	route_storage_mapping mapping;
 	size_t references;
 	route_destination *destinations;
 	size_t destination_count;
@@ -93,7 +95,7 @@ struct route_table {
 /* section: functions (local) */
 static void route_activity_table_remove(route_activity *activity) {
 	if (--activity->tables == 0 && activity->workers == 0) {
-		free(activity);
+		route_activity_release(activity);
 	}
 }
 
@@ -289,6 +291,23 @@ static size_t route_vhost_lookup(const route_table *table, const char *vhost, si
 	return SIZE_MAX;
 }
 
+/* Reuse a published identity directly. A rejected candidate only needs to drop the references it acquired. */
+static route_storage_status route_activity_acquire(route_activity_pool *pool, const route_table *active, const route_destination *destination, route_entry *route) {
+	size_t previous = route_vhost_lookup(active, route->vhost, strlen(route->vhost));
+	if (previous != SIZE_MAX) {
+		const route_entry *old = &active->routes[previous];
+		if (route_destination_equal(destination, &active->destinations[old->destination_index])) {
+			if (old->activity->tables == SIZE_MAX) {
+				return ROUTE_STORAGE_MEMORY;
+			}
+			old->activity->tables++;
+			route->activity = old->activity;
+			return ROUTE_STORAGE_OK;
+		}
+	}
+	return route_activity_allocate(pool, &route->activity);
+}
+
 /* section: functions (exported) */
 void route_activity_worker_add(route_activity *activity) {
 	if (activity != NULL) {
@@ -305,39 +324,31 @@ void route_activity_worker_remove(route_activity *activity, const struct timespe
 		activity->observed = true;
 	}
 	if (--activity->workers == 0 && activity->tables == 0) {
-		free(activity);
+		route_activity_release(activity);
 	}
 }
 
-void route_table_activity_inherit(route_table *candidate, const route_table *active) {
-	for (size_t i = 0; i < candidate->route_count; i++) {
-		route_entry *route = &candidate->routes[i];
-		size_t previous = route_vhost_lookup(active, route->vhost, strlen(route->vhost));
-		if (previous == SIZE_MAX) {
-			continue;
-		}
-		const route_entry *old = &active->routes[previous];
-		if (route_destination_equal(&candidate->destinations[route->destination_index], &active->destinations[old->destination_index])) {
-			old->activity->tables++;
-			route_activity_table_remove(route->activity);
-			route->activity = old->activity;
-		}
-	}
-}
-
-route_table_build_status route_table_build(const conf *source, route_table **result) {
-	if (source == NULL || result == NULL || *result != NULL) {
+route_table_build_status route_table_build(const conf *source, route_activity_pool *pool, const route_table *active, route_table **result) {
+	if (source == NULL || pool == NULL || pool->capacity == 0 || (active != NULL && active->mapping.owner != &pool->storage) || result == NULL || *result != NULL) {
 		return ROUTE_TABLE_BUILD_BAD_ARGUMENT;
 	}
+	if (pool->storage.unprotected_length != 0) {
+		return ROUTE_TABLE_BUILD_FATAL;
+	}
+	/* A size check can fail before the first mapping attempt. Do not report errors left by an older generation. */
+	pool->storage.diagnostics.advice_errno = 0;
+	pool->storage.diagnostics.allocation_errno = 0;
 	route_layout layout = { 0 };
 	route_table_build_status status = route_table_layout(source->proxy, &layout);
 	if (status != ROUTE_TABLE_BUILD_OK) {
 		return status;
 	}
-	route_table *table = calloc(1, layout.bytes);
-	if (table == NULL) {
-		return ROUTE_TABLE_BUILD_MEMORY;
+	void *mapping = NULL;
+	route_storage_status allocation = route_storage_allocate(&pool->storage, ROUTE_STORAGE_TABLE, layout.bytes, &mapping);
+	if (allocation != ROUTE_STORAGE_OK) {
+		return allocation == ROUTE_STORAGE_FATAL ? ROUTE_TABLE_BUILD_FATAL : ROUTE_TABLE_BUILD_MEMORY;
 	}
+	route_table *table = mapping;
 	table->references = 1;
 	char *base = (char *)table;
 	route_strings strings = { .base = base + layout.strings, .limit = layout.bytes - layout.strings };
@@ -397,14 +408,17 @@ route_table_build_status route_table_build(const conf *source, route_table **res
 			}
 			route_entry *route = &table->routes[table->route_count];
 			route->configured_address = address;
-			route->activity = calloc(1, sizeof(*route->activity));
-			if (route->activity == NULL || !route_string_copy(vhost->valuestring, &strings, &route->vhost)) {
-				free(route->activity);
+			if (!route_string_copy(vhost->valuestring, &strings, &route->vhost)) {
 				route_table_destroy(table);
 				free(buckets);
 				return ROUTE_TABLE_BUILD_MEMORY;
 			}
-			route->activity->tables = 1;
+			allocation = route_activity_acquire(pool, active, &table->destinations[destination_index], route);
+			if (allocation != ROUTE_STORAGE_OK) {
+				route_table_destroy(table);
+				free(buckets);
+				return allocation == ROUTE_STORAGE_FATAL ? ROUTE_TABLE_BUILD_FATAL : ROUTE_TABLE_BUILD_MEMORY;
+			}
 			route->destination_index = destination_index;
 			route->dns_refresh = refresh;
 			route->happy_eyeballs = !cJSON_IsFalse(racing);
@@ -453,7 +467,7 @@ void route_table_destroy(route_table *table) {
 	for (size_t route_index = 0; route_index < table->route_count; route_index++) {
 		route_activity_table_remove(table->routes[route_index].activity);
 	}
-	free(table);
+	route_storage_release(&table->mapping);
 }
 
 bool route_table_find(const route_table *table, const char *vhost, route_view *result) {

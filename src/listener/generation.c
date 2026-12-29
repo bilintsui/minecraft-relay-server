@@ -174,27 +174,20 @@ listener_route_prepare_status listener_generation_prepare(listener_context *cont
 	route_bindings *bindings = NULL;
 	route_resolution *resolution = NULL;
 	route_table *routes = NULL;
-	route_table_build_status route_status = ROUTE_TABLE_BUILD_BAD_ARGUMENT;
 	if (source == LISTENER_ROUTE_BUILD) {
-		route_status = route_table_build(*config, &routes);
+		listener_route_prepare_status build = listener_generation_table_build(context, *config, failure_level, failure_action, &routes);
+		if (build != LISTENER_ROUTE_PREPARE_OK) {
+			return build;
+		}
 	} else if (source == LISTENER_ROUTE_REUSE && route_table_retain(context->routes)) {
 		routes = context->routes;
-		route_status = ROUTE_TABLE_BUILD_OK;
-	}
-	if (route_status != ROUTE_TABLE_BUILD_OK) {
-		LISTENER_LOG(context, failure_level,
-			"Cannot prepare proxy routes: %s%s.",
-			route_status == ROUTE_TABLE_BUILD_MEMORY ? "memory allocation failed" : "invalid internal route state", failure_action
-		);
+	} else {
+		LISTENER_LOG(context, failure_level, "Cannot retain the active proxy routes%s.", failure_action);
 		return LISTENER_ROUTE_PREPARE_CANDIDATE_ERROR;
 	}
-	config_proxy_discard(*config);
 	if (!listener_route_bindings_prepare(context, routes, *hosts, failure_level, failure_action, &bindings)) {
 		route_table_destroy(routes);
 		return LISTENER_ROUTE_PREPARE_CANDIDATE_ERROR;
-	}
-	if (source == LISTENER_ROUTE_BUILD) {
-		route_table_activity_inherit(routes, context->routes);
 	}
 	listener_route_prepare_status status = listener_route_resolution_prepare(context, bindings, *hosts, failure_level, failure_action, &resolution);
 	if (status == LISTENER_ROUTE_PREPARE_OK && !listener_generation_create(context, *config, *hosts, routes, bindings, resolution, failure_level, failure_action, result)) {
@@ -252,6 +245,32 @@ route_generation_registry_publish_status listener_generation_publish(listener_co
 
 const char *listener_generation_publish_error(route_generation_registry_publish_status status) {
 	return status == ROUTE_GENERATION_REGISTRY_PUBLISH_BLOCKED ? "a retired generation is still pinned" : strerror(errno);
+}
+
+listener_route_prepare_status listener_generation_table_build(listener_context *context, conf *config, mksys_level failure_level, const char *failure_action, route_table **result) {
+	route_activity_pool *pool = &context->activity_pool;
+	route_table_build_status status = route_table_build(config, pool, context->routes, result);
+	if (status == ROUTE_TABLE_BUILD_OK) {
+		config_proxy_discard(config);
+		return LISTENER_ROUTE_PREPARE_OK;
+	}
+	const route_storage_diagnostics *diag = &pool->storage.diagnostics;
+	const char *object = diag->kind == ROUTE_STORAGE_TABLE ? "route table" : "route activity page";
+	if (status == ROUTE_TABLE_BUILD_FATAL) {
+		LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot exclude %s from fork: %s.", object, strerror(diag->advice_errno));
+		LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot roll back %s mapping: %s.", object, strerror(diag->rollback_errno));
+		return LISTENER_ROUTE_PREPARE_FATAL;
+	}
+	if (status != ROUTE_TABLE_BUILD_MEMORY) {
+		LISTENER_LOG(context, failure_level, "Cannot prepare proxy routes: invalid internal route state%s.", failure_action);
+	} else if (diag->advice_errno != 0) {
+		LISTENER_LOG(context, failure_level, "Cannot exclude %s from fork: %s%s.", object, strerror(diag->advice_errno), failure_action);
+	} else if (diag->allocation_errno != 0) {
+		LISTENER_LOG(context, failure_level, "Cannot allocate %s: %s%s.", object, strerror(diag->allocation_errno), failure_action);
+	} else {
+		LISTENER_LOG(context, failure_level, "Cannot prepare proxy routes: memory allocation failed%s.", failure_action);
+	}
+	return LISTENER_ROUTE_PREPARE_CANDIDATE_ERROR;
 }
 
 bool listener_hosts_prepare(listener_context *context, mksys_level failure_level, const char *failure_action, hosts_table **result) {

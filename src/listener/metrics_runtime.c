@@ -34,7 +34,7 @@ static bool listener_metrics_aggregate_snapshot_get(const listener_context *cont
 		&& resolver_supervisor_metrics_get(context->resolver, &snapshot->supervisor);
 }
 
-static bool listener_metrics_cache_log_due(uint64_t total, uint64_t *logged, struct timespec *at, const struct timespec *now) {
+static bool listener_metrics_storage_log_due(uint64_t total, uint64_t *logged, struct timespec *at, const struct timespec *now) {
 	struct timespec next;
 	if (total <= *logged || (now != NULL && *logged != 0 && (!timeutil_add_seconds(at, 10, &next) || timeutil_compare(now, &next) < 0))) {
 		return false;
@@ -52,25 +52,11 @@ static void listener_metrics_timer_failure(listener_context *context, int failur
 }
 
 /* section: functions (exported) */
-/* A NULL timestamp flushes outstanding diagnostics during final teardown. */
-void listener_metrics_cache_diagnostics(listener_context *context, uint8_t level, const struct timespec *now) {
-	int saved_errno = errno;
-	const resolver_cache_diagnostics *diag = &context->dns_diagnostics;
-	if (listener_metrics_cache_log_due(diag->reservation_failures, &context->dns_reservation_logged, &context->dns_reservation_at, now)) {
-		MKSYS_LOG(context->log_filename, level, MKSYS_LEVEL_CRITICAL, "DNS cache slot reservation failed after admission (total=%ju).", (uintmax_t)diag->reservation_failures);
-	}
-	if (listener_metrics_cache_log_due(diag->discard_failures, &context->dns_discard_logged, &context->dns_discard_at, now)) {
-		int failure = diag->discard_errno;
-		MKSYS_LOG(context->log_filename, level, MKSYS_LEVEL_WARNING, "Cannot discard unused DNS cache pages (total=%ju): %s", (uintmax_t)diag->discard_failures, strerror(failure));
-	}
-	errno = saved_errno;
-}
-
 void listener_metrics_observations_drain(listener_context *context, const struct timespec *now) {
 	if (context == NULL || context->resolver == NULL || !timeutil_valid(now)) {
 		return;
 	}
-	listener_metrics_cache_diagnostics(context, context->config->log.level, now);
+	listener_metrics_storage_diagnostics(context, context->config->log.level, now);
 	resolver_supervisor_observation observation;
 	while (resolver_supervisor_observation_take(context->resolver, &observation)) {
 		listener_metrics_helper_observation_log(&context->metrics_runtime, &observation, context->log_filename, context->config->log.level, now);
@@ -88,6 +74,25 @@ void listener_metrics_snapshot_output(listener_context *context, listener_metric
 		listener_metrics_output(&context->metrics_runtime, reason, &snapshot, log_filename, log_level, now);
 	} else {
 		listener_metrics_format_drop_record(&context->metrics_runtime);
+	}
+	errno = saved_errno;
+}
+
+/* A NULL timestamp flushes outstanding diagnostics during final teardown. */
+void listener_metrics_storage_diagnostics(listener_context *context, uint8_t level, const struct timespec *now) {
+	int saved_errno = errno;
+	const resolver_cache_diagnostics *diag = &context->dns_diagnostics;
+	if (listener_metrics_storage_log_due(diag->reservation_failures, &context->dns_reservation_logged, &context->dns_reservation_at, now)) {
+		MKSYS_LOG(context->log_filename, level, MKSYS_LEVEL_CRITICAL, "DNS cache slot reservation failed after admission (total=%ju).", (uintmax_t)diag->reservation_failures);
+	}
+	if (listener_metrics_storage_log_due(diag->discard_failures, &context->dns_discard_logged, &context->dns_discard_at, now)) {
+		int failure = diag->discard_errno;
+		MKSYS_LOG(context->log_filename, level, MKSYS_LEVEL_WARNING, "Cannot discard unused DNS cache pages (total=%ju): %s", (uintmax_t)diag->discard_failures, strerror(failure));
+	}
+	const route_storage_diagnostics *routes = &context->activity_pool.storage.diagnostics;
+	if (listener_metrics_storage_log_due(routes->release_failures, &context->route_release_logged, &context->route_release_at, now)) {
+		const char *object = routes->release_kind == ROUTE_STORAGE_TABLE ? "route table" : "route activity page";
+		MKSYS_LOG(context->log_filename, level, MKSYS_LEVEL_WARNING, "Cannot release %s mapping (total=%ju): %s", object, (uintmax_t)routes->release_failures, strerror(routes->release_errno));
 	}
 	errno = saved_errno;
 }

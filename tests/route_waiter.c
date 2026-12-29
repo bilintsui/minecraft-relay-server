@@ -29,6 +29,7 @@
 #include "resolver/dns.h"
 #include "resolver/hosts.h"
 #include "resolver/supervisor.h"
+#include "route/activity.h"
 #include "route/bindings.h"
 #include "route/endpoint.h"
 #include "route/generation.h"
@@ -69,6 +70,7 @@ typedef struct {
 } waiter_supervisor_mock;
 
 /* section: global variables */
+static route_activity_pool activity_pool;
 static waiter_supervisor_mock supervisor_mock;
 
 /* section: functions (local) */
@@ -189,7 +191,7 @@ static bool waiter_fixture_build(waiter_fixture *fixture, const hosts_table *hos
 	fixture->config.proxy = cJSON_Parse(json);
 	fixture->identity = 71;
 	fixture->reference_count = 1;
-	return fixture->cache != NULL && fixture->config.proxy != NULL && route_table_build(&fixture->config, &fixture->routes) == ROUTE_TABLE_BUILD_OK
+	return fixture->cache != NULL && fixture->config.proxy != NULL && route_table_build(&fixture->config, &activity_pool, NULL, &fixture->routes) == ROUTE_TABLE_BUILD_OK
 		&& route_bindings_build(fixture->routes, hosts, fixture->cache, &fixture->bindings) == ROUTE_BINDINGS_BUILD_OK
 		&& route_resolution_build(fixture->bindings, hosts, fixture->cache, now, &fixture->resolution) == ROUTE_RESOLUTION_BUILD_OK;
 }
@@ -969,6 +971,7 @@ int main(void) {
 	char filename[256] = { 0 };
 	hosts_table *hosts = NULL;
 	size_t malformed_line_count = 0;
+	CHECK(route_activity_pool_init(&activity_pool), "cannot initialize route activity pool");
 	CHECK(mkdtemp(directory) != NULL, "cannot create route-waiter test directory");
 	CHECK(snprintf(filename, sizeof(filename), "%s/hosts", directory) > 0, "cannot create route-waiter hosts path");
 	CHECK(waiter_fixture_write(filename) == 0, "cannot write route-waiter hosts fixture");
@@ -1000,5 +1003,6 @@ cleanup:
 		unlink(filename);
 	}
 	rmdir(directory);
+	route_activity_pool_destroy(&activity_pool);
 	return test_result;
 }

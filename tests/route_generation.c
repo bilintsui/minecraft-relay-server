@@ -121,7 +121,8 @@ static bool generation_test_dispose_in_child(void) {
 	CHECK(route_generation_retain(generation) && route_generation_retain(generation) && route_generation_reference_count(generation) == 3, "child-dispose generation references could not be prepared");
 	route_generation_dispose_in_child(generation);
 	generation = NULL;
-	CHECK(generation_destroy_count == 5 && generation_destroy_kinds[0] == GENERATION_DISPOSE_RESOLUTION && generation_destroy_kinds[1] == GENERATION_DISPOSE_BINDINGS,
+	CHECK(generation_destroy_count == 4 && generation_destroy_kinds[0] == GENERATION_DISPOSE_RESOLUTION && generation_destroy_kinds[1] == GENERATION_DISPOSE_BINDINGS
+		&& generation_destroy_kinds[2] == GENERATION_DESTROY_HOSTS && generation_destroy_kinds[3] == GENERATION_DESTROY_CONFIG,
 		"child disposal honored inherited references or used the parent teardown path");
 	test_result = true;
 

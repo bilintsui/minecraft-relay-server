@@ -30,7 +30,8 @@ struct listener_context;
 typedef enum {
 	LISTENER_ROUTE_PREPARE_OK,
 	LISTENER_ROUTE_PREPARE_CANDIDATE_ERROR,
-	LISTENER_ROUTE_PREPARE_TIME_ERROR
+	LISTENER_ROUTE_PREPARE_TIME_ERROR,
+	LISTENER_ROUTE_PREPARE_FATAL
 } listener_route_prepare_status;
 typedef enum {
 	LISTENER_ROUTE_BUILD,
@@ -46,6 +47,7 @@ listener_route_prepare_status listener_generation_prepare(struct listener_contex
 	mksys_level failure_level, const char *failure_action, route_generation **result);
 route_generation_registry_publish_status listener_generation_publish(struct listener_context *context, route_generation **candidate);
 const char *listener_generation_publish_error(route_generation_registry_publish_status status);
+listener_route_prepare_status listener_generation_table_build(struct listener_context *context, conf *config, mksys_level failure_level, const char *failure_action, route_table **result);
 bool listener_hosts_prepare(struct listener_context *context, mksys_level failure_level, const char *failure_action, hosts_table **result);
 
 #endif
