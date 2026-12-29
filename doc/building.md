@@ -152,11 +152,17 @@ Defined in [`src/resolver/cache.h`](../src/resolver/cache.h) and [`src/resolver/
 | Macro | Default | Meaning |
 |---|---|---|
 | `RESOLVER_CACHE_ENTRY_LIMIT` | 16384 | DNS cache entry/key limit, including referenced pending entries. |
-| `RESOLVER_CACHE_OWNED_BYTE_LIMIT` | 67108864 (64 MiB) | Steady-state requested allocation budget for cache metadata and payloads, not RSS. |
-| `RESOLVER_CACHE_RESULT_BYTE_LIMIT` | 262144 (256 KiB) | Maximum requested size of one publishable DNS result. |
+| `RESOLVER_CACHE_OWNED_BYTE_LIMIT` | 67108864 (64 MiB) | Logical budget for cache metadata, referenced keys and published answers. |
+| `RESOLVER_CACHE_RESULT_BYTE_LIMIT` | 262144 (256 KiB) | Maximum logical charge for one DNS answer, excluding its key. |
 | `RESOLVER_REPLY_ASSEMBLY_BYTE_LIMIT` | 1048576 (1 MiB) | Separate aggregate budget for listener-owned transient reply assembly. |
 
 Changing one budget does not remove the other checks. A larger result still needs to fit the steady-state and assembly budgets and all DNS/protocol validation limits. Capacity rejection does not authorize eviction of unrelated referenced fresh data or use beyond strict expiry.
+
+The listener reserves one private anonymous mapping for the DNS cache before starting resolver helpers. The mapping holds the index and a pool of fixed-size slots. The [logical charges](information/metrics.md#interpreting-values) preserve the previous admission limits on each target ABI. The listener obtains physical pages as it writes to the pool. Reloads reuse the mapping. Fully unused slot pages can be returned to the kernel with `MADV_DONTNEED` while the virtual addresses remain reserved.
+
+Allow enough contiguous virtual address space for the mapping, especially on 32-bit systems. The service must be able to use `mmap` and apply `MADV_DONTFORK` to keep the cache out of helpers and LOGIN/TRANSFER workers. Failure to create or exclude the mapping stops startup. There is no heap fallback for resident answers. A failure to discard free pages during operation produces a warning and leaves the slots available for reuse.
+
+For custom builds, use positive integer constants that fit the target's `size_t`. Use wide operands for large products. The total budget must cover the initial control and bucket charges even with zero keys. A budget equal to those charges admits no keys. The derived pool must fit 32-bit slot numbers and the page-rounded mapping length must fit `size_t`. Invalid limits or layouts are rejected during compilation or initialization.
 
 ### Listener and connection limits
 Defined in [`src/listener/admission.c`](../src/listener/admission.c), [`src/listener/connection.c`](../src/listener/connection.c), [`src/listener/context.h`](../src/listener/context.h), [`src/listener/events.h`](../src/listener/events.h), [`src/listener/generation.h`](../src/listener/generation.h), [`src/listener/runtime.c`](../src/listener/runtime.c), [`src/listener/short.c`](../src/listener/short.c), [`src/listener/workers.c`](../src/listener/workers.c), [`src/route/waiter.h`](../src/route/waiter.h), [`src/network.h`](../src/network.h) and [`src/connection/setup_long.c`](../src/connection/setup_long.c):

@@ -139,7 +139,8 @@ These are complete grammars, not examples that permit extra fields. A missing, u
 - Gauges are current at snapshot time and can rise or fall. Cross-owner collection is sequential in the listener loop, not a global atomic transaction.
 - Counters and histograms are lifetime cumulative and saturating. Compute deltas only between snapshots with the same `instance`; a process restart resets them.
 - High-water marks mean the maximum since process start, not the maximum since the previous snapshot. Use current gauges and rejection/failure counter deltas to assess recent pressure.
-- `cache_owned_bytes_*` and `assembly_owned_bytes_*` are module-accounted requested allocation sizes, not RSS or total heap use.
+- `cache_owned_bytes_current` and `cache_owned_bytes_high_water` measure logical charges against the [cache budgets](../building.md#cache-and-transient-reply-capacity). They include the initial control and bucket charge, one entry per distinct referenced key and the stored answers. The accounting retains the previous ABI-specific sizes, including the CNAME array charge when present, even when the pool stores only the validated records. Replacements count the final answer once.
+- `assembly_owned_bytes_*` measures the separate allocation budget for transient replies. Neither set of gauges measures physical memory.
 - Resident cache payloads can include data whose expiry has not yet been discovered by a cache view; `resident` does not mean `fresh`.
 - `outcome_ready` means route resolution produced a usable local response or endpoint/worker plan. It does not mean the upstream connected, a STATUS relay completed or a player was served; `outcome_ready / requests_started` is not an end-to-end success rate.
 - `accepted_total` counts successful TCP accepts, including peers subsequently rejected by the PROXY trust policy. Individual PROXY decisions appear in access records. Schema 1 has no per-PROXY counters.
@@ -242,7 +243,9 @@ Assess CPU and memory for the entire service, including resolver helpers and lon
 
 Setting `metrics.interval` to zero stops aggregate output while accumulation continues. Comparing intervals `0` and `900` therefore measures the additional output cost; it does not isolate all Metrics storage and counter-update costs. The opt-in [resource measurement tools](../../tests/metrics_cost/README.md) describe the separate control needed for that comparison. Keep experimental controls and their original results with the exact source and executable identities.
 
-Use cgroup memory accounting together with PSS or private-page measurements to assess memory. Summed process RSS counts shared pages repeatedly. Cache and assembly byte gauges count requested module storage, excluding page rounding, allocator retention, kernel memory and other allocations. Their limits are not a service memory ceiling. Cache occupancy and worker count must be tested together; separate low-cache worker and no-worker cache trials cannot establish the combined peak.
+Use cgroup memory accounting together with PSS or private-page measurements to assess memory. Summed process RSS counts shared pages repeatedly. The DNS cache reserves virtual space in the listener alone. A drop in logical bytes can leave physical pages in use when live slots share those pages, or when the kernel could not discard a free range. Discard errors are rate-limited warnings in the service log even with Metrics disabled. They do not undo successful publications or increase `publish_limit`.
+
+The cache and assembly limits exclude other allocations and kernel memory. Measure cache occupancy and live-worker count together to establish the combined peak.
 
 Before interpreting a production window, retain its startup version record and the complete first snapshot as the counter baseline. Validate snapshot completeness, instance identity, sequence continuity and error deltas with the offline report tool. A process restart begins a new observation window; reload preserves the existing one. Historical windows remain evidence for their original build and workload, and do not measure the resource cost of a newly deployed build.
 
