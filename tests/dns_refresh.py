@@ -196,11 +196,13 @@ def exercise(binary, hosts):
                     # Keep all traffic on this connection. Refresh must run without a Metrics channel.
                     wait_for(lambda: dns.count[owner, 33] >= 2 and all(dns.count["second.invalid", q] and dns.count["active.invalid", q] >= 2 for q in (1, 28)),
                              "active and SRV expiry", 9)
+                    wait_for(lambda: all(dns.count["zero.invalid", q] >= 2 for q in (1, 28)), "idle recheck of zero-TTL A and NODATA", 3)
                     assert dns.count[owner, 33] == 2, dns.count
                     for qtype in (1, 28):
                         assert dns.count["second.invalid", qtype] == 1, dns.count
                         assert dns.count["active.invalid", qtype] == 2, dns.count
-                        for name in ("off.invalid", "quiet.invalid", "zero.invalid"):
+                        assert dns.count["zero.invalid", qtype] == 2, dns.count
+                        for name in ("off.invalid", "quiet.invalid"):
                             assert dns.count[name, qtype] == 1, dns.count
                     assert not any("metrics schema=" in s for s in server.lines())
                     server.settings["dns_refresh"]["active_seconds"] = 59

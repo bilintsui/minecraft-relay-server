@@ -43,6 +43,7 @@ typedef struct refresh_key {
 	resolver_cache_entry *entry;
 	struct timespec due;
 	struct timespec not_before;
+	struct timespec transient_due;
 	size_t heap_index;
 	struct refresh_key *next;
 	struct refresh_request *requests;
@@ -52,7 +53,7 @@ typedef struct refresh_key {
 	bool interest;
 	bool periodic;
 	bool required;
-	bool suspended;
+	uint8_t transient_stage;
 } refresh_key;
 /* Index each outstanding address lookup both by its SRV owner (four shared names) and by key (one publication satisfies every owner). */
 typedef struct refresh_request {
@@ -96,6 +97,11 @@ static bool refresh_before(const refresh_key *left, const refresh_key *right) {
 
 static refresh_key **refresh_bucket(resolver_refresh *state, const resolver_cache_entry *entry) {
 	return &state->buckets[resolver_cache_entry_id(entry) % RESOLVER_CACHE_ENTRY_LIMIT];
+}
+
+static void refresh_clear_transient(refresh_key *key) {
+	key->transient_stage = 0;
+	key->transient_due = (struct timespec){ 0 };
 }
 
 static void refresh_deadline_reduce(struct timespec *deadline, const struct timespec *candidate) {
@@ -206,6 +212,12 @@ static refresh_key *refresh_heap_top(resolver_refresh *state, refresh_class heap
 	return state->heap_size[heap] == 0 ? NULL : *refresh_heap_slot(state, heap, 0);
 }
 
+static uint64_t refresh_jitter(const refresh_key *key, const struct timespec *now, uint32_t base, uint32_t maximum, uint8_t stage) {
+	uint64_t seed = resolver_cache_entry_id(key->entry) * UINT64_C(2654435761) + (uint64_t)now->tv_nsec + stage * UINT64_C(2246822519);
+	uint64_t delay = (uint64_t)base * (80U + seed % 41U) / 100U;
+	return delay < REFRESH_MIN_MS ? REFRESH_MIN_MS : delay > maximum ? maximum : delay;
+}
+
 static void refresh_key_release(resolver_refresh *state, refresh_key *key) {
 	if (state->scan.key == key) {
 		state->scan = (refresh_scan){ 0 };
@@ -226,7 +238,7 @@ static void refresh_key_release(resolver_refresh *state, refresh_key *key) {
 static void refresh_next(resolver_refresh *state, refresh_key *key, const struct timespec *now) {
 	struct timespec completed, expires, floor;
 	key->backoff_ms = 0;
-	key->suspended = false;
+	refresh_clear_transient(key);
 	if (!resolver_cache_entry_deadlines(key->entry, &completed, &expires)) {
 		if (key->periodic) {
 			refresh_heap_set(state, key, now);
@@ -314,26 +326,43 @@ static bool refresh_requests_prune(resolver_refresh *state, refresh_key *key, co
 	return true;
 }
 
-static void refresh_retry(resolver_refresh *state, refresh_key *key, const struct timespec *now) {
-	uint32_t base = key->backoff_ms == 0 ? REFRESH_MIN_MS : 2 * key->backoff_ms;
-	key->backoff_ms = base < REFRESH_MAX_MS ? base : REFRESH_MAX_MS;
-	uint64_t seed = resolver_cache_entry_id(key->entry) * UINT64_C(2654435761) + (uint64_t)now->tv_nsec;
-	uint32_t delay = key->backoff_ms * (80U + (uint32_t)(seed % 41U)) / 100U;
-	struct timespec due;
-	if (!timeutil_add_milliseconds(now, delay < REFRESH_MIN_MS ? REFRESH_MIN_MS : delay > REFRESH_MAX_MS ? REFRESH_MAX_MS : delay, &due)) {
+/* A one-time lookup leaves only a passive floor. A periodic recheck also respects its independent stage deadline. */
+static void refresh_reschedule(resolver_refresh *state, refresh_key *key, const struct timespec *now, uint64_t delay) {
+	if (!timeutil_add_milliseconds(now, delay, &key->not_before)) {
 		state->time_error = true;
+	} else if (key->periodic) {
+		refresh_heap_set(state, key, timeutil_compare(&key->transient_due, &key->not_before) > 0 ? &key->transient_due : &key->not_before);
 	} else {
-		key->not_before = due;
-		if (key->periodic) {
-			refresh_heap_set(state, key, &due);
-		} else {
-			refresh_heap_remove(state, key);
-		}
+		refresh_heap_remove(state, key);
 	}
 }
 
+static void refresh_retry(resolver_refresh *state, refresh_key *key, const struct timespec *now) {
+	uint32_t base = key->backoff_ms == 0 ? REFRESH_MIN_MS : 2 * key->backoff_ms;
+	key->backoff_ms = base < REFRESH_MAX_MS ? base : REFRESH_MAX_MS;
+	refresh_reschedule(state, key, now, refresh_jitter(key, now, key->backoff_ms, REFRESH_MAX_MS, 0));
+}
+
+static void refresh_transient(resolver_refresh *state, refresh_key *key, const struct timespec *now) {
+	static const uint32_t delays[] = { REFRESH_MIN_MS, 30000U, 300000U, 1800000U, 7200000U, 21600000U };
+	const size_t stages = sizeof(delays) / sizeof(delays[0]);
+	key->backoff_ms = 0;
+	/* Demand lookups can finish during the wait. Only a result at or after the original deadline advances the stage. */
+	if (key->periodic && (key->transient_stage == 0 || timeutil_compare(now, &key->transient_due) >= 0)) {
+		if (key->transient_stage < stages) {
+			key->transient_stage++;
+		}
+		uint64_t delay = refresh_jitter(key, now, delays[key->transient_stage - 1], delays[stages - 1], key->transient_stage);
+		if (!timeutil_add_milliseconds(now, delay, &key->transient_due)) {
+			state->time_error = true;
+			return;
+		}
+	}
+	refresh_reschedule(state, key, now, REFRESH_MIN_MS);
+}
+
 /* section: functions (exported) */
-bool resolver_refresh_commit(resolver_refresh *state, resolver_supervisor *supervisor, const struct timespec *now, bool reload) {
+bool resolver_refresh_commit(resolver_refresh *state, resolver_supervisor *supervisor, const struct timespec *now) {
 	for (size_t i = 0; i < state->allocated; i++) {
 		refresh_key *key = &state->keys[i];
 		if (key->entry == NULL) {
@@ -345,13 +374,12 @@ bool resolver_refresh_commit(resolver_refresh *state, resolver_supervisor *super
 		key->periodic = key->required;
 		key->required = false;
 		if (key->periodic) {
-			if (reload && key->suspended) {
-				refresh_next(state, key, now);
-			} else if (key->requests == NULL && key->heap == REFRESH_SUPPLEMENTAL && key->heap_index != SIZE_MAX) {
+			if (key->requests == NULL && key->heap == REFRESH_SUPPLEMENTAL && key->heap_index != SIZE_MAX) {
 				refresh_heap_set(state, key, &key->due);
 			}
 			continue;
 		}
+		refresh_clear_transient(key);
 		if (key->requests != NULL) {
 			continue;
 		}
@@ -440,7 +468,6 @@ void resolver_refresh_observe(void *context, resolver_cache_entry *entry, resolv
 		}
 	}
 	key->interest = false;
-	key->suspended = false;
 	switch (event) {
 		case RESOLVER_SUPERVISOR_REFRESH_DEFERRED:
 			refresh_heap_set(state, key, now);
@@ -455,12 +482,7 @@ void resolver_refresh_observe(void *context, resolver_cache_entry *entry, resolv
 			refresh_next(state, key, now);
 			break;
 		case RESOLVER_SUPERVISOR_REFRESH_TRANSIENT:
-			refresh_heap_remove(state, key);
-			key->backoff_ms = 0;
-			key->suspended = true;
-			if (!timeutil_add_milliseconds(now, REFRESH_MIN_MS, &key->not_before)) {
-				state->time_error = true;
-			}
+			refresh_transient(state, key, now);
 			break;
 		case RESOLVER_SUPERVISOR_REFRESH_DISPATCHED:
 			break;
@@ -566,7 +588,7 @@ bool resolver_refresh_require(resolver_refresh *state, resolver_cache_entry *ent
 	}
 	if (!key->periodic) {
 		key->periodic = true;
-		if (!key->interest && key->heap_index == SIZE_MAX && !key->suspended) {
+		if (!key->interest && key->heap_index == SIZE_MAX) {
 			if (key->backoff_ms != 0 || (timeutil_compare(now, &key->not_before) < 0 && resolver_cache_entry_fresh_status(entry, now) == RESOLVER_CACHE_VIEW_EMPTY)) {
 				refresh_heap_set(state, key, &key->not_before);
 			} else {
@@ -618,7 +640,7 @@ bool resolver_refresh_supplement(resolver_refresh *state, const resolver_cache_e
 			continue;
 		}
 		refresh_key *key = refresh_find(state, entry);
-		if (key != NULL && ((key->periodic && key->suspended) || timeutil_compare(now, &key->not_before) < 0)) {
+		if (key != NULL && (key->transient_stage != 0 || timeutil_compare(now, &key->not_before) < 0)) {
 			continue;
 		}
 		struct timespec end, floor;
@@ -650,7 +672,6 @@ bool resolver_refresh_supplement(resolver_refresh *state, const resolver_cache_e
 			refresh_deadline_reduce(&state->scan.expires, &expires);
 		}
 		if (!key->interest && key->heap_index == SIZE_MAX) {
-			key->suspended = false;
 			refresh_heap_set(state, key, now);
 		} else if (key->heap_index != SIZE_MAX && key->heap == REFRESH_PERIODIC) {
 			refresh_heap_set(state, key, &key->due);
@@ -661,5 +682,5 @@ bool resolver_refresh_supplement(resolver_refresh *state, const resolver_cache_e
 
 bool resolver_refresh_unavailable(resolver_refresh *state, const resolver_cache_entry *entry, const struct timespec *now) {
 	const refresh_key *key = refresh_find(state, entry);
-	return key != NULL && (key->backoff_ms != 0 || key->suspended) && resolver_cache_entry_fresh_status(entry, now) != RESOLVER_CACHE_VIEW_FRESH_POSITIVE;
+	return key != NULL && (key->backoff_ms != 0 || key->transient_stage != 0) && resolver_cache_entry_fresh_status(entry, now) != RESOLVER_CACHE_VIEW_FRESH_POSITIVE;
 }

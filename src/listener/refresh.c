@@ -6,7 +6,6 @@
  */
 
 /* section: headers (library) */
-#include <arpa/nameser.h>
 #include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -98,17 +97,7 @@ static bool listener_refresh_destination(listener_context *context, size_t index
 	return true;
 }
 
-static void listener_refresh_observe(void *data, resolver_cache_entry *entry, resolver_supervisor_refresh_event event, const struct timespec *now) {
-	listener_context *context = data;
-	resolver_refresh_observe(context->refresh, entry, event, now);
-	/* A failed or orphaned job can retire without a route completion. */
-	if ((event == RESOLVER_SUPERVISOR_REFRESH_FAILED || event == RESOLVER_SUPERVISOR_REFRESH_TRANSIENT || event == RESOLVER_SUPERVISOR_REFRESH_STORED)
-		&& resolver_cache_entry_query_type(entry) == ns_t_srv) {
-		context->refresh_dirty = true;
-	}
-}
-
-static bool listener_refresh_rebuild(listener_context *context, const struct timespec *now, bool reload) {
+static bool listener_refresh_rebuild(listener_context *context, const struct timespec *now) {
 	struct timespec next = { 0 };
 	size_t periodic = SIZE_MAX, failover = SIZE_MAX;
 	route_view route;
@@ -146,7 +135,7 @@ static bool listener_refresh_rebuild(listener_context *context, const struct tim
 	}
 	context->refresh_dirty = false;
 	context->refresh_inactive_at = next;
-	return resolver_refresh_commit(context->refresh, context->resolver, now, reload);
+	return resolver_refresh_commit(context->refresh, context->resolver, now);
 }
 
 /* section: functions (exported) */
@@ -175,12 +164,11 @@ bool listener_refresh_publish(listener_context *context, const struct timespec *
 		return true;
 	}
 	context->refresh_enabled = listener_refresh_configured(context->routes);
-	resolver_supervisor_refresh_observe(context->resolver, context->refresh_enabled ? listener_refresh_observe : NULL, context);
-	return listener_refresh_rebuild(context, now, true);
+	return listener_refresh_rebuild(context, now);
 }
 
 bool listener_refresh_reconcile(listener_context *context, const struct timespec *now) {
-	return !context->refresh_dirty || listener_refresh_rebuild(context, now, false);
+	return !context->refresh_dirty || listener_refresh_rebuild(context, now);
 }
 
 bool listener_refresh_supplement(listener_context *context, const route_endpoint_snapshot *endpoint, const route_endpoint_progress *progress, const struct timespec *now) {

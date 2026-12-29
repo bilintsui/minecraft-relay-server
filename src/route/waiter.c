@@ -157,12 +157,27 @@ static route_waiter_completion_status route_waiter_entry_overlay_records_copy(ro
 	return ROUTE_WAITER_COMPLETION_OK;
 }
 
+static bool route_waiter_entry_overlay_reset(route_waiter_entry *entry, const route_waiter *waiter, const struct timespec *completed_at) {
+	route_waiter_entry_overlay_clear(entry);
+	if (timeutil_compare(completed_at, &waiter->deadline) <= 0) {
+		return true;
+	}
+	/* A late answer cannot act as a terminal negative and authorize another target. */
+	entry->overlay.status = waiter->snapshot.srv_failover ? ROUTE_ENDPOINT_OVERLAY_LATE : ROUTE_ENDPOINT_OVERLAY_UNAVAILABLE;
+	return false;
+}
+
 static const route_endpoint_overlay *route_waiter_entry_overlays_link(route_waiter *waiter) {
 	const route_endpoint_overlay *head = NULL;
 	for (size_t entry_index = ROUTE_ENDPOINT_REQUIREMENT_LIMIT; entry_index > 0; entry_index--) {
 		route_waiter_entry *entry = &waiter->entries[entry_index - 1U];
 		if (entry->entry == NULL) {
 			continue;
+		}
+		/* A transient SRV publication cleared the previous payload. Any stored answer now present superseded it, even when the query lost its last interest. */
+		struct timespec completed_at, expires_at;
+		if (entry->overlay.srv_records != NULL && resolver_cache_entry_deadlines(entry->entry, &completed_at, &expires_at)) {
+			route_waiter_entry_overlay_reset(entry, waiter, &completed_at);
 		}
 		entry->overlay.entry = entry->entry;
 		entry->overlay.deadline = waiter->snapshot.srv_failover ? &waiter->deadline : NULL;
@@ -277,11 +292,7 @@ route_waiter_completion_status route_waiter_completion_observe(route_waiter *wai
 	}
 	entry->completion_pending = false;
 	entry->interest = false;
-	route_waiter_entry_overlay_clear(entry);
-	bool late = timeutil_compare(&completion->response.completed_at, &waiter->deadline) > 0;
-	if (waiter->snapshot.srv_failover && late) {
-		/* A late answer cannot act as a terminal negative and authorize another target. */
-		entry->overlay.status = ROUTE_ENDPOINT_OVERLAY_LATE;
+	if (!route_waiter_entry_overlay_reset(entry, waiter, &completion->response.completed_at) || completion->publication == RESOLVER_CACHE_PUBLISH_STORED) {
 		return ROUTE_WAITER_COMPLETION_OK;
 	}
 	if (waiter->snapshot.srv_failover && (completion->publication == RESOLVER_CACHE_PUBLISH_LIMIT || completion->response.status == RESOLVER_IPC_LOOKUP_LIMIT)) {
@@ -292,8 +303,8 @@ route_waiter_completion_status route_waiter_completion_observe(route_waiter *wai
 		entry->overlay.status = ROUTE_ENDPOINT_OVERLAY_MEMORY;
 		return ROUTE_WAITER_COMPLETION_OK;
 	}
-	if (late || completion->publication != RESOLVER_CACHE_PUBLISH_TRANSIENT || completion->response.status != RESOLVER_IPC_LOOKUP_OK) {
-		entry->overlay.status = completion->publication == RESOLVER_CACHE_PUBLISH_STORED && !late ? ROUTE_ENDPOINT_OVERLAY_NONE : ROUTE_ENDPOINT_OVERLAY_UNAVAILABLE;
+	if (completion->publication != RESOLVER_CACHE_PUBLISH_TRANSIENT || completion->response.status != RESOLVER_IPC_LOOKUP_OK) {
+		entry->overlay.status = ROUTE_ENDPOINT_OVERLAY_UNAVAILABLE;
 		return ROUTE_WAITER_COMPLETION_OK;
 	}
 	uint16_t query_type = completion->response.query_type;

@@ -28,7 +28,9 @@
 #include "../log.h"
 #include "../network.h"
 #include "../resolver/cache.h"
+#include "../resolver/refresh.h"
 #include "../resolver/supervisor.h"
+#include "../route/generation.h"
 #include "../route/generation_registry.h"
 #include "../route/resolution.h"
 #include "../route/table.h"
@@ -103,6 +105,14 @@ static int listener_notify_reloading(void) {
 	return 0;
 }
 
+static int listener_resolver_completion_check(route_resolution_completion_status status) {
+	if (status == ROUTE_RESOLUTION_COMPLETION_OK || status == ROUTE_RESOLUTION_COMPLETION_IGNORED) {
+		return 0;
+	}
+	errno = status == ROUTE_RESOLUTION_COMPLETION_IO ? EIO : status == ROUTE_RESOLUTION_COMPLETION_TIME ? EOVERFLOW : EINVAL;
+	return -1;
+}
+
 static void listener_resolver_destroy(listener_context *context) {
 	resolver_supervisor_destroy(context->resolver);
 	context->resolver = NULL;
@@ -133,13 +143,40 @@ static int listener_resolver_events_process(listener_context *context, listener_
 			}
 		}
 		resolver_supervisor_completion_destroy(&completion);
-		if (completion_status == ROUTE_RESOLUTION_COMPLETION_BAD_ARGUMENT || completion_status == ROUTE_RESOLUTION_COMPLETION_IO
-			|| completion_status == ROUTE_RESOLUTION_COMPLETION_TIME || waiter_invalid) {
-			errno = completion_status == ROUTE_RESOLUTION_COMPLETION_IO ? EIO : completion_status == ROUTE_RESOLUTION_COMPLETION_TIME ? EOVERFLOW : EINVAL;
+		if (listener_resolver_completion_check(completion_status) == -1) {
+			return -1;
+		}
+		if (waiter_invalid) {
+			errno = EINVAL;
+			return -1;
+		}
+	}
+	/* Orphans publish without a completion. Reconcile both generations before waking any waiter, even with refresh disabled. */
+	route_resolution *live[] = { context->route_resolution, route_generation_resolution(route_generation_registry_retired(context->generations)) };
+	for (size_t i = 0; i < sizeof(live) / sizeof(live[0]); i++) {
+		if (live[i] != NULL && listener_resolver_completion_check(route_resolution_srv_reconcile(live[i], context->resolver, now)) == -1) {
 			return -1;
 		}
 	}
 	return 0;
+}
+
+static void listener_resolver_observe(void *data, resolver_cache_entry *entry, resolver_supervisor_refresh_event event, const struct timespec *now) {
+	listener_context *context = data;
+	if (context->refresh_enabled) {
+		resolver_refresh_observe(context->refresh, entry, event, now);
+	}
+	if (resolver_cache_entry_query_type(entry) != ns_t_srv) {
+		return;
+	}
+	if (event == RESOLVER_SUPERVISOR_REFRESH_STORED) {
+		/* Applying the RRset here could release obsolete interests and reenter the supervisor. */
+		route_resolution_srv_published(context->route_resolution, entry);
+		route_resolution_srv_published(route_generation_resolution(route_generation_registry_retired(context->generations)), entry);
+	}
+	if (event == RESOLVER_SUPERVISOR_REFRESH_FAILED || event == RESOLVER_SUPERVISOR_REFRESH_TRANSIENT || event == RESOLVER_SUPERVISOR_REFRESH_STORED) {
+		context->refresh_dirty = true;
+	}
 }
 
 static int listener_resolver_init(listener_context *context, listener_events *events) {
@@ -152,6 +189,7 @@ static int listener_resolver_init(listener_context *context, listener_events *ev
 	if (context->resolver == NULL || listener_events_resolver_add(events, resolver_supervisor_event_fd(context->resolver)) == -1) {
 		return -1;
 	}
+	resolver_supervisor_refresh_observe(context->resolver, listener_resolver_observe, context);
 	return 0;
 }
 
@@ -296,7 +334,7 @@ static int listener_shutdown_begin(listener_context *context, listener_events *e
 		return -1;
 	}
 	if (listener_route_timer_set(events, NULL) == -1 || clock_gettime(CLOCK_MONOTONIC, &now) == -1
-		|| (context->refresh != NULL && !resolver_refresh_commit(context->refresh, context->resolver, &now, false)) || !resolver_supervisor_shutdown(context->resolver, &now)) {
+		|| (context->refresh != NULL && !resolver_refresh_commit(context->refresh, context->resolver, &now)) || !resolver_supervisor_shutdown(context->resolver, &now)) {
 		LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot shut down resolver runtime: %s", strerror(errno));
 		return -1;
 	}

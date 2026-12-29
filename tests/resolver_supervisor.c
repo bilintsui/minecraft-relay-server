@@ -813,7 +813,7 @@ static bool supervisor_test_refresh_backoff(void) {
 	resolver_supervisor_completion completion = { 0 };
 	CHECK(cache && state && supervisor && entry, "refresh backoff fixture failed");
 	resolver_supervisor_refresh_observe(supervisor, resolver_refresh_observe, state);
-	CHECK(resolver_refresh_require(state, entry, &now) && resolver_refresh_commit(state, supervisor, &now, false), "refresh commitment failed");
+	CHECK(resolver_refresh_require(state, entry, &now) && resolver_refresh_commit(state, supervisor, &now), "refresh commitment failed");
 	resolver_refresh_metrics metrics;
 	struct timespec deadline = { 0 };
 	/* Fail job allocation, then fail assembly creation after the job was allocated. Neither sends a DNS request. */
@@ -875,7 +875,7 @@ static bool supervisor_test_refresh_budget(void) {
 		entries[i] = supervisor_cache_entry_create(cache, name, ns_t_a);
 		CHECK(entries[i] && resolver_refresh_require(state, entries[i], &now) && resolver_refresh_require(state, entries[i], &now), "duplicate requirement failed");
 	}
-	CHECK(resolver_refresh_commit(state, supervisor, &now, false), "budget commit failed");
+	CHECK(resolver_refresh_commit(state, supervisor, &now), "budget commit failed");
 	struct timespec deadline = { 0 };
 	for (size_t i = 0; i < 10; i++) {
 		deadline = (struct timespec){ 0 };
@@ -894,7 +894,7 @@ static bool supervisor_test_refresh_budget(void) {
 		supervisor_completion_clear(&completion);
 	}
 	deadline = (struct timespec){ 0 };
-	CHECK(resolver_refresh_process(state, supervisor, &now, &deadline) && deadline.tv_sec == 505 && deadline.tv_nsec == 0, "TTL zero repeated or minimum interval lost");
+	CHECK(resolver_refresh_process(state, supervisor, &now, &deadline) && deadline.tv_sec == 505 && deadline.tv_nsec == 0, "minimum interval lost");
 	resolver_refresh_metrics metrics;
 	resolver_refresh_metrics_get(state, &now, &metrics);
 	CHECK(metrics.entries_current == 10 && metrics.pending_current == 0 && metrics.completed_total == 10 && metrics.failed_total == 0, "refresh counters incorrect");
@@ -903,8 +903,16 @@ static bool supervisor_test_refresh_budget(void) {
 	CHECK(resolver_refresh_process(state, supervisor, &now, &deadline) && resolver_supervisor_job_count(supervisor) == 1, "expired key not scheduled");
 	int peer = supervisor_fake_peer(supervisor, 0);
 	resolver_ipc_request request;
-	CHECK(supervisor_request_receive(peer, &request) && supervisor_response_temporary_send(peer, &request, &now)
+	CHECK(supervisor_request_receive(peer, &request) && !strcmp(request.query_name, "key0.refresh.test") && supervisor_response_temporary_send(peer, &request, &now)
 		&& resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_OK, "retry notification failed");
+	/* By six seconds the zero-TTL key must retry on its own, before the failed key. */
+	now.tv_sec++;
+	deadline = (struct timespec){ 0 };
+	CHECK(resolver_refresh_process(state, supervisor, &now, &deadline) && supervisor_request_receive(peer, &request) && !strcmp(request.query_name, "key1.refresh.test"),
+		"transient key did not recover during idle");
+	CHECK(supervisor_response_address_send(peer, &request, &now, 0) && resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_OK
+		&& resolver_supervisor_completion_take(supervisor, &completion) && completion.publication == RESOLVER_CACHE_PUBLISH_TRANSIENT, "second transient reply missing");
+	supervisor_completion_clear(&completion);
 	deadline = (struct timespec){ 0 };
 	CHECK(resolver_refresh_process(state, supervisor, &now, &deadline) && deadline.tv_sec >= 510 && deadline.tv_sec <= 511, "retry outside first jitter window");
 	resolver_refresh_metrics_get(state, &now, &metrics);
@@ -914,10 +922,14 @@ static bool supervisor_test_refresh_budget(void) {
 		&& resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_OK && resolver_supervisor_completion_take(supervisor, &completion), "client inherited refresh delay");
 	supervisor_completion_clear(&completion);
 	deadline = (struct timespec){ 0 };
-	CHECK(resolver_refresh_process(state, supervisor, &now, &deadline) && deadline.tv_sec == 520, "demand success did not reset backoff");
-	CHECK(resolver_refresh_require(state, entries[1], &now) && resolver_refresh_commit(state, supervisor, &now, true) && resolver_refresh_process(state, supervisor, &now, &deadline)
-		&& resolver_supervisor_job_count(supervisor) == 1, "reload did not reassess transient");
-	CHECK(resolver_refresh_commit(state, supervisor, &now, false), "demand release failed");
+	CHECK(resolver_refresh_process(state, supervisor, &now, &deadline) && deadline.tv_sec == 521, "demand success did not reset backoff");
+	deadline = (struct timespec){ 0 };
+	CHECK(resolver_refresh_require(state, entries[1], &now) && resolver_refresh_commit(state, supervisor, &now) && resolver_refresh_process(state, supervisor, &now, &deadline)
+		&& !resolver_supervisor_job_count(supervisor) && deadline.tv_sec >= 530 && deadline.tv_sec <= 542, "reconciliation reset the second transient stage");
+	now = deadline;
+	deadline = (struct timespec){ 0 };
+	CHECK(resolver_refresh_process(state, supervisor, &now, &deadline) && resolver_supervisor_job_count(supervisor) == 1, "second recheck missed");
+	CHECK(resolver_refresh_commit(state, supervisor, &now), "demand release failed");
 	resolver_supervisor_job_view view;
 	CHECK(resolver_supervisor_entry_view(supervisor, entries[1], &view) && view.orphaned, "last refresh interest did not orphan dispatched job");
 	resolver_refresh_metrics_get(state, &now, &metrics);
@@ -950,7 +962,7 @@ static bool supervisor_test_refresh_complete(void) {
 	CHECK(cache && state && supervisor && failed && other, "pending completion fixture failed");
 	resolver_supervisor_refresh_observe(supervisor, resolver_refresh_observe, state);
 	struct timespec deadline = { 0 };
-	CHECK(resolver_refresh_require(state, failed, &now) && resolver_refresh_commit(state, supervisor, &now, false) && resolver_refresh_process(state, supervisor, &now, &deadline),
+	CHECK(resolver_refresh_require(state, failed, &now) && resolver_refresh_commit(state, supervisor, &now) && resolver_refresh_process(state, supervisor, &now, &deadline),
 		"initial refresh failed");
 	CHECK(!resolver_refresh_unavailable(state, failed, &now), "in-flight renewal dropped dependencies");
 	int peer = supervisor_fake_peer(supervisor, 0);
@@ -962,7 +974,7 @@ static bool supervisor_test_refresh_complete(void) {
 		&& deadline.tv_sec >= 705 && deadline.tv_sec <= 706, "failed publication did not back off");
 	now = deadline;
 	deadline = (struct timespec){ 0 };
-	CHECK(resolver_refresh_require(state, failed, &now) && resolver_refresh_require(state, other, &now) && resolver_refresh_commit(state, supervisor, &now, false), "second key setup failed");
+	CHECK(resolver_refresh_require(state, failed, &now) && resolver_refresh_require(state, other, &now) && resolver_refresh_commit(state, supervisor, &now), "second key setup failed");
 	CHECK(resolver_refresh_process(state, supervisor, &now, &deadline) && timeutil_compare(&deadline, &now) > 0 && resolver_supervisor_job_count(supervisor) == 2,
 		"pending completion lost the next wakeup or blocked another due key");
 	CHECK(supervisor_request_receive(peer, &request) && strcmp(request.query_name, "other.refresh.test") == 0, "wrong key dispatched");
@@ -975,14 +987,18 @@ static bool supervisor_test_refresh_complete(void) {
 		"delayed retry did not resume after completion consumption");
 	CHECK(supervisor_response_temporary_send(peer, &request, &now) && resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_OK, "second failure missing");
 	uint64_t elapsed;
+	deadline = (struct timespec){ 0 };
 	CHECK(resolver_refresh_process(state, supervisor, &now, &deadline) && timeutil_elapsed_ns(&now, &deadline, &elapsed)
-		&& elapsed >= UINT64_C(8000000000) && elapsed <= UINT64_C(12000000000), "pending completion reset backoff or restarted a transient key");
+		&& elapsed >= UINT64_C(4000000000) && elapsed <= UINT64_C(5000000000), "pending transient completion lost its original recheck");
 	resolver_refresh_metrics metrics;
 	resolver_refresh_metrics_get(state, &now, &metrics);
 	CHECK(metrics.failed_total == 2 && metrics.completed_total == 1 && metrics.backoff_current == 1 && !metrics.pending_current, "pending completion counted twice");
 	CHECK(resolver_refresh_unavailable(state, failed, &now) && resolver_refresh_unavailable(state, other, &now), "failed or transient owner retained dependencies");
 	CHECK(resolver_supervisor_completion_take(supervisor, &completion) && completion.entry == other && completion.publication == RESOLVER_CACHE_PUBLISH_TRANSIENT
 		&& !resolver_supervisor_job_count(supervisor), "transient completion lost");
+	deadline = (struct timespec){ 0 };
+	CHECK(resolver_refresh_require(state, failed, &now) && resolver_refresh_commit(state, supervisor, &now) && resolver_refresh_process(state, supervisor, &now, &deadline)
+		&& timeutil_elapsed_ns(&now, &deadline, &elapsed) && elapsed >= UINT64_C(8000000000) && elapsed <= UINT64_C(12000000000), "pending completion reset failure backoff");
 	test_result = true;
 cleanup:
 	supervisor_completion_clear(&completion);
@@ -1027,7 +1043,7 @@ static bool supervisor_test_refresh_supplement(void) {
 	CHECK(resolver_cache_entry_view(a, &now, &view) && view.status == RESOLVER_CACHE_VIEW_EMPTY, "did not evict expired payload");
 	resolver_refresh_preserve(state, owner, a);
 	resolver_refresh_preserve(state, owner, aaaa);
-	CHECK(resolver_refresh_commit(state, supervisor, &now, false) && resolver_refresh_supplement(state, owner, a, aaaa, &now)
+	CHECK(resolver_refresh_commit(state, supervisor, &now) && resolver_refresh_supplement(state, owner, a, aaaa, &now)
 		&& resolver_refresh_process(state, supervisor, &now, &deadline) && !resolver_supervisor_job_count(supervisor) && !deadline.tv_sec, "background floor lost or self-armed");
 	now.tv_sec++;
 	CHECK(resolver_refresh_process(state, supervisor, &now, &deadline) && !resolver_supervisor_job_count(supervisor) && !deadline.tv_sec, "idle supplement renewed");
@@ -1040,7 +1056,7 @@ static bool supervisor_test_refresh_supplement(void) {
 			&& resolver_supervisor_job_count(supervisor) == 1 && supervisor_request_receive(peer, &request) && request.query_type == ns_t_aaaa, "negative family re-queried or missing retry");
 		CHECK(supervisor_response_temporary_send(peer, &request, &now) && resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_OK, "failure not observed");
 		resolver_refresh_preserve(state, owner, aaaa);
-		CHECK(resolver_refresh_commit(state, supervisor, &now, false), "reconcile dropped cooldown");
+		CHECK(resolver_refresh_commit(state, supervisor, &now), "reconcile dropped cooldown");
 		now.tv_sec += i == 0 ? 4 : 7;
 		CHECK(resolver_refresh_supplement(state, owner, a, aaaa, &now) && resolver_refresh_process(state, supervisor, &now, &deadline)
 			&& !resolver_supervisor_job_count(supervisor) && !deadline.tv_sec, "lost passive backoff or failure streak");
@@ -1054,13 +1070,13 @@ static bool supervisor_test_refresh_supplement(void) {
 		&& !resolver_supervisor_job_count(supervisor) && !deadline.tv_sec, "passive cooldown became pending");
 	CHECK(resolver_refresh_supplement(state, owner, a, aaaa, &now) && resolver_refresh_require(state, a, &now), "periodic overlap failed");
 	resolver_refresh_preserve(state, owner, a);
-	CHECK(resolver_refresh_commit(state, supervisor, &now, false) && resolver_refresh_process(state, supervisor, &now, &deadline)
+	CHECK(resolver_refresh_commit(state, supervisor, &now) && resolver_refresh_process(state, supervisor, &now, &deadline)
 		&& supervisor_request_receive(peer, &request) && request.query_type == ns_t_a, "retargeted reservation survived");
 	CHECK(supervisor_response_temporary_send(peer, &request, &now) && resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_OK
 		&& resolver_refresh_process(state, supervisor, &now, &deadline) && deadline.tv_sec >= now.tv_sec + 5, "periodic retry was lost");
 	resolver_refresh_preserve(state, owner, a);
 	deadline = (struct timespec){ 0 };
-	CHECK(resolver_refresh_commit(state, supervisor, &now, false) && resolver_refresh_process(state, supervisor, &now, &deadline) && !deadline.tv_sec, "periodic retry survived deactivation");
+	CHECK(resolver_refresh_commit(state, supervisor, &now) && resolver_refresh_process(state, supervisor, &now, &deadline) && !deadline.tv_sec, "periodic retry survived deactivation");
 	test_result = true;
 cleanup:
 	supervisor_completion_clear(&completion);
@@ -1129,12 +1145,12 @@ static bool supervisor_test_refresh_window(void) {
 	CHECK(metrics.entries_current == 8 && metrics.pending_current == 7, "owners failed to share a key");
 	resolver_refresh_preserve(state, owners[1], entries[2]);
 	resolver_refresh_preserve(state, owners[1], entries[3]);
-	CHECK(resolver_refresh_commit(state, supervisor, &now, true), "owner removal failed");
+	CHECK(resolver_refresh_commit(state, supervisor, &now), "owner removal failed");
 	resolver_supervisor_job_view job;
 	resolver_refresh_metrics_get(state, &now, &metrics);
 	CHECK(metrics.entries_current == 2 && metrics.pending_current == 1 && resolver_supervisor_entry_view(supervisor, entries[2], &job)
 		&& !job.orphaned && job.refresh_interest_count == 1, "remaining owner lost shared job");
-	CHECK(resolver_refresh_commit(state, supervisor, &now, false) && resolver_supervisor_entry_view(supervisor, entries[2], &job) && job.orphaned, "last owner did not orphan dispatched job");
+	CHECK(resolver_refresh_commit(state, supervisor, &now) && resolver_supervisor_entry_view(supervisor, entries[2], &job) && job.orphaned, "last owner did not orphan dispatched job");
 	CHECK(resolver_refresh_supplement(state, owners[0], entries[4], entries[5], &now), "expired owner fixture failed");
 	now.tv_sec += 300;
 	CHECK(resolver_refresh_process(state, supervisor, &now, &deadline) && !deadline.tv_sec, "expired owner armed refresh");

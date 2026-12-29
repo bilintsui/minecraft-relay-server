@@ -54,9 +54,12 @@ struct route_resolution_entry {
 	bool owned;
 	bool positive;
 	bool queued;
+	bool srv_listed;
+	bool srv_unobserved;
+	bool terminal;
 	route_resolution_entry *queue_next;
 	route_resolution_entry *queue_previous;
-	bool terminal;
+	route_resolution_entry *srv_next;
 	size_t use_count;
 };
 typedef struct {
@@ -98,6 +101,7 @@ struct route_resolution {
 	const hosts_table *hosts;
 	route_prewarmer prewarmer;
 	const route_bindings *bindings;
+	route_resolution_entry *srv_published;
 	route_resolution_target **target_buckets;
 	size_t terminal_destination_count;
 };
@@ -746,6 +750,7 @@ static route_resolution_operation_status route_resolution_entry_terminal_observe
 		}
 	}
 	if (resolver_cache_entry_query_type(entry->cache_entry) == ns_t_srv) {
+		entry->srv_unobserved = false;
 		for (route_resolution_dependency *dependency = entry->dependencies; dependency != NULL;) {
 			route_resolution_dependency *next = dependency->entry_next;
 			if (dependency->destination->srv && !dependency->address_source) {
@@ -1131,6 +1136,43 @@ route_prewarm_status route_resolution_schedule(route_resolution *resolution, res
 
 bool route_resolution_scheduling_complete(const route_resolution *resolution) {
 	return resolution != NULL && route_prewarmer_complete(&resolution->prewarmer) && resolution->dynamic_queue_head == NULL;
+}
+
+void route_resolution_srv_published(route_resolution *resolution, const resolver_cache_entry *owner) {
+	route_resolution_entry *entry = route_resolution_entry_find(resolution, owner);
+	if (entry != NULL && resolver_cache_entry_query_type(owner) == ns_t_srv) {
+		/* Only generation-owned SRV bindings are linked here. Replacing targets can free dynamic address entries. */
+		if (!entry->srv_listed) {
+			entry->srv_next = resolution->srv_published;
+			resolution->srv_published = entry;
+			entry->srv_listed = true;
+		}
+		entry->srv_unobserved = true;
+	}
+}
+
+route_resolution_completion_status route_resolution_srv_reconcile(route_resolution *resolution, resolver_supervisor *supervisor, const struct timespec *now) {
+	if (resolution == NULL || supervisor == NULL || !timeutil_valid(now)) {
+		return ROUTE_RESOLUTION_COMPLETION_BAD_ARGUMENT;
+	}
+	route_resolution_operation_context context = { .refresh_only = true, .release_background = true, .supervisor = supervisor, .now = now };
+	route_resolution_completion_status result = ROUTE_RESOLUTION_COMPLETION_IGNORED;
+	while (resolution->srv_published != NULL) {
+		route_resolution_entry *entry = resolution->srv_published;
+		resolution->srv_published = entry->srv_next;
+		entry->srv_next = NULL;
+		entry->srv_listed = false;
+		/* Ordinary completions have already applied the RRset, including any prewarm obligations. */
+		if (!entry->srv_unobserved) {
+			continue;
+		}
+		entry->srv_unobserved = false;
+		result = route_resolution_completion_from_operation(route_resolution_entry_fresh_observe(resolution, entry, now, &context));
+		if (result != ROUTE_RESOLUTION_COMPLETION_OK) {
+			return result;
+		}
+	}
+	return result;
 }
 
 bool route_resolution_warmup_complete(const route_resolution *resolution) {

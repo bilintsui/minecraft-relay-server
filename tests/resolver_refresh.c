@@ -7,6 +7,7 @@
 
 /* section: headers (library) */
 #include <arpa/nameser.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -97,14 +98,14 @@ static bool test_capacity(resolver_supervisor *fixture) {
 	CHECK(resolver_refresh_supplement(fixture->state, srv, entries[tail], entries[tail + 1], &fixture->now));
 	resolver_refresh_preserve(fixture->state, srv, entries[tail]);
 	resolver_refresh_preserve(fixture->state, srv, entries[tail + 1]);
-	CHECK(resolver_refresh_commit(fixture->state, fixture, &fixture->now, true));
+	CHECK(resolver_refresh_commit(fixture->state, fixture, &fixture->now));
 	resolver_refresh_metrics metrics;
 	resolver_refresh_metrics_get(fixture->state, &fixture->now, &metrics);
 	CHECK(metrics.entries_current == RESOLVER_CACHE_ENTRY_LIMIT && metrics.pending_current == count);
 	for (size_t i = 0; i < 8; i++) {
 		CHECK(send_one(fixture, entries[i % 4 == 3 ? tail + i / 4 : i - i / 4]));
 	}
-	CHECK(resolver_refresh_commit(fixture->state, fixture, &fixture->now, false));
+	CHECK(resolver_refresh_commit(fixture->state, fixture, &fixture->now));
 	resolver_refresh_metrics_get(fixture->state, &fixture->now, &metrics);
 	CHECK(!metrics.entries_current && !metrics.pending_current && metrics.completed_total == 8);
 	return true;
@@ -126,7 +127,7 @@ static bool test_cleanup(resolver_supervisor *fixture) {
 	resolver_cache_entry *extra = owner(fixture, 70, 2);
 	CHECK(extra && resolver_refresh_supplement(fixture->state, extra, a, aaaa, &fixture->now));
 	resolver_refresh_preserve(fixture->state, extra, aaaa);
-	CHECK(resolver_refresh_commit(fixture->state, fixture, &fixture->now, true));
+	CHECK(resolver_refresh_commit(fixture->state, fixture, &fixture->now));
 	fixture->blocked = true;
 	CHECK(process(fixture, 105) && !fixture->calls && fixture->deadline.tv_sec == 105);
 	fixture->now.tv_sec += 2;
@@ -155,8 +156,8 @@ static bool test_coalescing(resolver_supervisor *fixture) {
 	CHECK(send_one(fixture, entries[17]));
 	CHECK(send_one(fixture, entries[18]));
 	CHECK(send_one(fixture, entries[19]));
-	CHECK(resolver_refresh_commit(fixture->state, fixture, &fixture->now, false));
-	CHECK(resolver_refresh_commit(fixture->state, fixture, &fixture->now, false) && fixture->released == 16);
+	CHECK(resolver_refresh_commit(fixture->state, fixture, &fixture->now));
+	CHECK(resolver_refresh_commit(fixture->state, fixture, &fixture->now) && fixture->released == 16);
 	return true;
 }
 
@@ -212,7 +213,7 @@ static bool test_expiry(resolver_supervisor *fixture) {
 	resolver_refresh_metrics metrics;
 	resolver_refresh_metrics_get(fixture->state, &fixture->now, &metrics);
 	CHECK(metrics.entries_current == 18 && metrics.pending_current == 2);
-	CHECK(resolver_refresh_commit(fixture->state, fixture, &fixture->now, false) && fixture->released == 16);
+	CHECK(resolver_refresh_commit(fixture->state, fixture, &fixture->now) && fixture->released == 16);
 	return true;
 }
 
@@ -304,6 +305,111 @@ static bool test_saturation(resolver_supervisor *fixture) {
 	return true;
 }
 
+static bool test_transient_burst(resolver_supervisor *fixture) {
+	resolver_cache_entry *entry = address(fixture, 0);
+	CHECK(entry && resolver_refresh_require(fixture->state, entry, &fixture->now));
+	CHECK(resolver_refresh_commit(fixture->state, fixture, &fixture->now) && send_one(fixture, entry));
+	CHECK(process(fixture, 0) && !fixture->calls);
+	struct timespec first = fixture->deadline;
+	for (long i = 1; i <= 5; i++) {
+		fixture->now.tv_nsec = i * 100000000L;
+		resolver_refresh_observe(fixture->state, entry, RESOLVER_SUPERVISOR_REFRESH_TRANSIENT, &fixture->now);
+	}
+	fixture->now = (struct timespec){ .tv_sec = 104, .tv_nsec = 500000000 };
+	resolver_refresh_observe(fixture->state, entry, RESOLVER_SUPERVISOR_REFRESH_TRANSIENT, &fixture->now);
+	CHECK(process(fixture, 0) && !fixture->calls && fixture->deadline.tv_sec == 109 && fixture->deadline.tv_nsec == 500000000);
+	/* At the original boundary a client can supply the next observation before the guard expires. */
+	fixture->now = first;
+	resolver_refresh_observe(fixture->state, entry, RESOLVER_SUPERVISOR_REFRESH_TRANSIENT, &fixture->now);
+	uint64_t elapsed;
+	CHECK(process(fixture, 0) && !fixture->calls && timeutil_elapsed_ns(&first, &fixture->deadline, &elapsed));
+	CHECK(elapsed >= UINT64_C(24000000000) && elapsed <= UINT64_C(36000000000));
+	struct timespec second = fixture->deadline;
+	resolver_refresh_observe(fixture->state, entry, RESOLVER_SUPERVISOR_REFRESH_FAILED, &fixture->now);
+	CHECK(process(fixture, 0) && !timeutil_compare(&second, &fixture->deadline));
+	CHECK(resolver_refresh_require(fixture->state, entry, &fixture->now) && resolver_refresh_commit(fixture->state, fixture, &fixture->now));
+	CHECK(process(fixture, 0) && !timeutil_compare(&second, &fixture->deadline));
+	/* A stored negative clears both histories, even when the lookup came from a client. */
+	dns_address_result result = {
+		.question_name = "key0.refresh.test", .canonical_name = "key0.refresh.test",
+		.negative = { .valid = true, .owner = "refresh.test", .minimum = 10, .record_ttl = 20, .effective_ttl = 10 }
+	};
+	CHECK(resolver_cache_entry_publish_address(entry, DNS_ADDRESS_LOOKUP_NODATA, &fixture->now, &result) == RESOLVER_CACHE_PUBLISH_STORED);
+	resolver_refresh_observe(fixture->state, entry, RESOLVER_SUPERVISOR_REFRESH_STORED, &fixture->now);
+	CHECK(!resolver_refresh_unavailable(fixture->state, entry, &fixture->now));
+	CHECK(process(fixture, 0) && fixture->deadline.tv_sec == first.tv_sec + 10 && fixture->deadline.tv_nsec == first.tv_nsec);
+	resolver_refresh_metrics metrics;
+	resolver_refresh_metrics_get(fixture->state, &fixture->now, &metrics);
+	CHECK(metrics.completed_total == 1 && !metrics.failed_total && !metrics.backoff_current);
+	return true;
+}
+
+static bool test_transient_demand(resolver_supervisor *fixture) {
+	resolver_cache_entry *srv = owner(fixture, 0, 300);
+	resolver_cache_entry *a = address(fixture, 0), *aaaa = address(fixture, 1);
+	CHECK(srv && a && aaaa && resolver_refresh_require(fixture->state, a, &fixture->now) && resolver_refresh_require(fixture->state, aaaa, &fixture->now));
+	CHECK(resolver_refresh_commit(fixture->state, fixture, &fixture->now));
+	for (unsigned i = 0; i < 2; i++) {
+		resolver_refresh_observe(fixture->state, a, RESOLVER_SUPERVISOR_REFRESH_TRANSIENT, &fixture->now);
+		resolver_refresh_observe(fixture->state, aaaa, RESOLVER_SUPERVISOR_REFRESH_TRANSIENT, &fixture->now);
+		fixture->now.tv_sec += 6;
+	}
+	/* Both guards have expired. Neither stage-two key may take a backup reservation. */
+	CHECK(resolver_refresh_supplement(fixture->state, srv, a, aaaa, &fixture->now));
+	for (unsigned i = 1; i <= 4; i++) {
+		resolver_cache_entry *v4 = address(fixture, 2 * i), *v6 = address(fixture, 2 * i + 1);
+		CHECK(v4 && v6 && resolver_refresh_supplement(fixture->state, srv, v4, v6, &fixture->now));
+	}
+	resolver_refresh_metrics metrics;
+	resolver_refresh_metrics_get(fixture->state, &fixture->now, &metrics);
+	CHECK(metrics.entries_current == 10 && metrics.pending_current == 8);
+	/* Drop periodic demand while a recent client observation still protects A. */
+	resolver_refresh_observe(fixture->state, a, RESOLVER_SUPERVISOR_REFRESH_TRANSIENT, &fixture->now);
+	resolver_refresh_preserve(fixture->state, srv, a);
+	resolver_refresh_preserve(fixture->state, srv, aaaa);
+	CHECK(resolver_refresh_commit(fixture->state, fixture, &fixture->now));
+	CHECK(process(fixture, 0) && !fixture->calls && !fixture->deadline.tv_sec);
+	CHECK(resolver_refresh_supplement(fixture->state, srv, a, aaaa, &fixture->now) && send_one(fixture, aaaa));
+	fixture->now.tv_sec += 5;
+	CHECK(process(fixture, 0) && !fixture->calls && !fixture->deadline.tv_sec);
+	CHECK(resolver_refresh_supplement(fixture->state, srv, a, aaaa, &fixture->now) && send_one(fixture, a));
+	CHECK(resolver_refresh_require(fixture->state, a, &fixture->now) && resolver_refresh_commit(fixture->state, fixture, &fixture->now));
+	CHECK(process(fixture, 0) && !fixture->calls && fixture->deadline.tv_sec == fixture->now.tv_sec + 5);
+	return true;
+}
+
+static bool test_transient_stages(resolver_supervisor *fixture) {
+	static const uint32_t bounds[][2] = {
+		{ 5, 6 }, { 24, 36 }, { 240, 360 }, { 1440, 2160 }, { 5760, 8640 }, { 17280, 21600 }, { 17280, 21600 }
+	};
+	bool seen[sizeof(bounds) / sizeof(bounds[0])][2] = { 0 };
+	resolver_cache_entry *entry = NULL;
+	/* Consecutive entry IDs cover the 41 jitter percentages. Late observations must advance only one stage. */
+	for (unsigned i = 0; i < 41; i++) {
+		entry = address(fixture, i);
+		CHECK(entry && resolver_refresh_require(fixture->state, entry, &fixture->now) && resolver_refresh_commit(fixture->state, fixture, &fixture->now));
+		for (size_t j = 0; j < sizeof(bounds) / sizeof(bounds[0]); j++) {
+			resolver_refresh_observe(fixture->state, entry, RESOLVER_SUPERVISOR_REFRESH_TRANSIENT, &fixture->now);
+			uint64_t elapsed;
+			CHECK(process(fixture, 0) && !fixture->calls && timeutil_elapsed_ns(&fixture->now, &fixture->deadline, &elapsed));
+			CHECK(elapsed >= bounds[j][0] * UINT64_C(1000000000) && elapsed <= bounds[j][1] * UINT64_C(1000000000));
+			for (size_t k = 0; k < 2; k++) {
+				seen[j][k] |= elapsed == bounds[j][k] * UINT64_C(1000000000);
+			}
+			fixture->now.tv_sec += 21601;
+		}
+	}
+	for (size_t j = 0; j < sizeof(bounds) / sizeof(bounds[0]); j++) {
+		CHECK(seen[j][0] && seen[j][1]);
+	}
+	fixture->now.tv_sec = (time_t)(UINTMAX_MAX / 2) - 10;
+	if (fixture->now.tv_sec > 0) {
+		resolver_refresh_observe(fixture->state, entry, RESOLVER_SUPERVISOR_REFRESH_TRANSIENT, &fixture->now);
+		CHECK(!process(fixture, 0) && errno == EOVERFLOW);
+	}
+	return true;
+}
+
 static bool test_wave(resolver_supervisor *fixture) {
 	resolver_cache_entry *entries[8192];
 	for (unsigned i = 0; i < 8192; i++) {
@@ -352,7 +458,10 @@ bool resolver_supervisor_entry_schedule_refresh(resolver_supervisor *fixture, re
 
 /* section: functions (entry point) */
 int main(void) {
-	bool (*checks[])(resolver_supervisor *) = { test_capacity, test_cleanup, test_coalescing, test_delayed, test_expiry, test_mixed, test_pressure, test_resume, test_saturation, test_wave };
+	bool (*checks[])(resolver_supervisor *) = {
+		test_capacity, test_cleanup, test_coalescing, test_delayed, test_expiry, test_mixed, test_pressure, test_resume, test_saturation,
+		test_transient_burst, test_transient_demand, test_transient_stages, test_wave
+	};
 	for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
 		resolver_supervisor fixture = {
 			.cache = resolver_cache_create(),

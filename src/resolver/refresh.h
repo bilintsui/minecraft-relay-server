@@ -31,7 +31,7 @@ typedef struct {
 
 /* section: functions (exported) */
 /* Mark all eligible keys with require(), then commit once. Unmarked keys lose only the scheduler's interest. */
-bool resolver_refresh_commit(resolver_refresh *state, resolver_supervisor *supervisor, const struct timespec *now, bool reload);
+bool resolver_refresh_commit(resolver_refresh *state, resolver_supervisor *supervisor, const struct timespec *now);
 resolver_refresh *resolver_refresh_create(void);
 /* Destroy after detaching the supervisor or tearing it down, before destroying the cache. */
 void resolver_refresh_destroy(resolver_refresh *state);

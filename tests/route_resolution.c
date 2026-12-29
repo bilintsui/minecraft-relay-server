@@ -644,6 +644,26 @@ static bool resolution_test_srv_terminals(const hosts_table *hosts) {
 	CHECK(root.srv_records == NULL && root.srv_record_count == 0 && mixed.srv_records == NULL && mixed.srv_record_count == 0, "transient SRV metadata was retained after completion observation");
 	CHECK(route_resolution_destination_get(resolution, 2, &negative) && negative.first_terminal && negative.result == ROUTE_RESOLUTION_DESTINATION_UNAVAILABLE
 		&& route_resolution_warmup_complete(resolution), "negative SRV route was not terminal unavailable");
+	/* Batch two orphans with one ordinary completion. Repeated notifications for one owner must not lose the other. */
+	static const char *const targets[] = { "new.target" };
+	resolver_supervisor *supervisor = (resolver_supervisor *)(uintptr_t)1;
+	for (size_t i = 0; i < 3; i++) {
+		route_binding_view binding;
+		CHECK(route_bindings_destination_get(bindings, i, &binding) && resolution_srv_publish(binding.srv_entry, targets, 1, 30, &now), "cannot publish replacement SRV target");
+		route_resolution_srv_published(resolution, binding.srv_entry);
+		route_resolution_srv_published(resolution, binding.srv_entry);
+	}
+	completion = resolution_completion(negative_binding.srv_entry, RESOLVER_CACHE_PUBLISH_STORED, RESOLVER_IPC_LOOKUP_OK);
+	completion.refresh_only = true;
+	CHECK(resolution_completion_observe(resolution, &completion, &now) == ROUTE_RESOLUTION_COMPLETION_OK
+		&& route_resolution_srv_reconcile(resolution, supervisor, &now) == ROUTE_RESOLUTION_COMPLETION_OK, "could not reconcile mixed SRV publications");
+	for (size_t i = 0; i < 3; i++) {
+		route_resolution_target_view target;
+		CHECK(route_resolution_destination_target_get(resolution, i, 0, &target) && strcmp(target.name, targets[0]) == 0, "a batched SRV publication was lost");
+	}
+	route_resolution_srv_published(resolution, negative_binding.srv_entry);
+	CHECK(resolution_completion_observe(resolution, &completion, &now) == ROUTE_RESOLUTION_COMPLETION_OK
+		&& route_resolution_srv_reconcile(resolution, supervisor, &now) == ROUTE_RESOLUTION_COMPLETION_IGNORED, "a normal SRV completion was applied twice");
 	CHECK(resolver_cache_entry_acquire(cache, "unrelated.example", ns_t_a, &unrelated) == RESOLVER_CACHE_ACQUIRE_OK, "unrelated completion entry could not be acquired");
 	completion = resolution_completion(unrelated, RESOLVER_CACHE_PUBLISH_TRANSIENT, RESOLVER_IPC_LOOKUP_NODATA);
 	CHECK(resolution_completion_observe(resolution, &completion, &now) == ROUTE_RESOLUTION_COMPLETION_IGNORED, "unrelated generation completion was not ignored");

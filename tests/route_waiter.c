@@ -838,6 +838,60 @@ cleanup:
 	return test_result;
 }
 
+static bool waiter_test_srv_orphan(const hosts_table *hosts, const char *vhost, dns_srv_lookup_status answer, bool late, route_waiter_status expected) {
+	bool test_result = false;
+	waiter_fixture fixture;
+	const struct timespec start = { .tv_sec = 100 };
+	const struct timespec first = { .tv_sec = 101 };
+	const struct timespec replacement = { .tv_sec = start.tv_sec + LISTENER_ROUTE_WAIT_TIMEOUT_SEC, .tv_nsec = late ? 1 : 0 };
+	p_proxy inbound = waiter_proxy(AF_INET);
+	route_waiter *waiter = NULL;
+	resolver_supervisor *supervisor = (resolver_supervisor *)&supervisor_mock;
+	route_binding_view owner;
+	dns_srv_record transient = { .target = "old.example", .port = 25572 };
+	dns_srv_result stored = { .question_name = "_minecraft._tcp.service.example", .canonical_name = "_minecraft._tcp.service.example" };
+	resolver_supervisor_completion completion;
+	route_endpoint_snapshot snapshot = { 0 };
+	waiter_mock_reset(RESOLVER_SUPERVISOR_SCHEDULE_STARTED);
+	CHECK(waiter_fixture_build(&fixture, hosts, &start) && waiter_binding_get(&fixture, vhost, &owner, NULL)
+		&& route_waiter_create((route_generation *)&fixture, vhost, &inbound, &start, &waiter) == ROUTE_WAITER_CREATE_OK
+		&& route_waiter_progress(waiter, supervisor, &start) == ROUTE_WAITER_PENDING, "cannot start orphan SRV waiter");
+	CHECK(waiter_completion_srv(owner.srv_entry, &first, &transient, 1, &completion) && waiter_completion_observe(&fixture, waiter, &completion, &first)
+		&& route_waiter_progress(waiter, supervisor, &first) == ROUTE_WAITER_PENDING && supervisor_mock.schedule_count == 3, "waiter did not start both transient target queries");
+	if (answer == DNS_SRV_LOOKUP_OK) {
+		/* Use a warm address so that only the SRV publication time decides whether the waiter can connect. */
+		route_binding_view warm;
+		resolver_cache_publish_status publication;
+		CHECK(waiter_binding_get(&fixture, "dns", &warm, NULL) && waiter_address_publish(warm.ipv4_entry, "192.0.2.81", 30, &first, &publication)
+			&& publication == RESOLVER_CACHE_PUBLISH_STORED, "cannot warm replacement SRV address");
+		stored.records = calloc(1, sizeof(*stored.records));
+		CHECK(stored.records != NULL, "cannot allocate replacement SRV record");
+		stored.record_count = 1;
+		stored.records[0] = (dns_srv_record){ .target = "dns.example", .port = 25573, .record_ttl = 30, .effective_ttl = 30 };
+	} else {
+		stored.negative = (dns_negative_record){ .valid = true, .owner = "example", .minimum = 30, .record_ttl = 30, .effective_ttl = 30 };
+	}
+	/* Orphan publication updates the generation but delivers no completion to the waiting connection. */
+	CHECK(resolver_cache_entry_publish_srv(owner.srv_entry, answer, &replacement, &stored) == RESOLVER_CACHE_PUBLISH_STORED, "cannot store orphan SRV answer");
+	route_resolution_srv_published(fixture.resolution, owner.srv_entry);
+	CHECK(route_resolution_srv_reconcile(fixture.resolution, supervisor, &replacement) == ROUTE_RESOLUTION_COMPLETION_OK, "cannot reconcile orphan SRV answer");
+	CHECK(route_waiter_progress(waiter, supervisor, &replacement) == expected && supervisor_mock.schedule_count == 3 && supervisor_mock.release_count == 2
+		&& route_waiter_snapshot_take(waiter, &snapshot), "unexpected orphan SRV outcome or obsolete address interests");
+	if (expected == ROUTE_WAITER_READY) {
+		CHECK(strcmp(snapshot.target_name, "dns.example") == 0 && snapshot.port == 25573 && waiter_address_equal(&snapshot.address, AF_INET, "192.0.2.81"), "wrong orphan SRV target");
+	} else {
+		CHECK(snapshot.target_name[0] == '\0' && snapshot.address.family == AF_UNSPEC, "late or negative orphan answer exposed a stale SRV target");
+	}
+	test_result = true;
+
+cleanup:
+	route_waiter_destroy(waiter, supervisor, &replacement);
+	route_endpoint_snapshot_destroy(&snapshot);
+	dns_srv_result_destroy(&stored);
+	waiter_fixture_destroy(&fixture);
+	return test_result;
+}
+
 /* section: functions (exported) */
 resolver_supervisor_release_status __wrap_resolver_supervisor_entry_background_release(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now) {
 	(void)supervisor;
@@ -933,6 +987,11 @@ int main(void) {
 	CHECK(waiter_test_srv(hosts, true) && waiter_test_srv(hosts, false), "route-waiter SRV tests failed");
 	CHECK(waiter_test_srv_failover(hosts, false, ROUTE_WAITER_READY) && waiter_test_srv_failover(hosts, true, ROUTE_WAITER_READY)
 		&& waiter_test_srv_failover(hosts, false, ROUTE_WAITER_MEMORY) && waiter_test_srv_failover(hosts, false, ROUTE_WAITER_TIMEOUT), "route-waiter SRV failover tests failed");
+	CHECK(waiter_test_srv_orphan(hosts, "srv", DNS_SRV_LOOKUP_OK, false, ROUTE_WAITER_READY) && waiter_test_srv_orphan(hosts, "failover", DNS_SRV_LOOKUP_OK, false, ROUTE_WAITER_READY),
+		"route-waiter orphan SRV replacement tests failed");
+	CHECK(waiter_test_srv_orphan(hosts, "srv", DNS_SRV_LOOKUP_OK, true, ROUTE_WAITER_UNAVAILABLE) && waiter_test_srv_orphan(hosts, "failover", DNS_SRV_LOOKUP_OK, true, ROUTE_WAITER_TIMEOUT),
+		"route-waiter late orphan SRV tests failed");
+	CHECK(waiter_test_srv_orphan(hosts, "srv", DNS_SRV_LOOKUP_NODATA, false, ROUTE_WAITER_UNAVAILABLE), "route-waiter negative orphan SRV test failed");
 	test_result = EXIT_SUCCESS;
 
 cleanup:

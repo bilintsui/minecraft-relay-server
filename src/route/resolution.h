@@ -102,6 +102,9 @@ void route_resolution_destroy(route_resolution *resolution);
 /* CAPACITY and MEMORY are recoverable prewarm pressure; BAD_ARGUMENT, IO, and TIME retire the owning listener resolver runtime. */
 route_prewarm_status route_resolution_schedule(route_resolution *resolution, resolver_supervisor *supervisor, const struct timespec *now, size_t batch_limit);
 bool route_resolution_scheduling_complete(const route_resolution *resolution);
+/* Mark a stored owner inside the supervisor observer. Apply any still-unobserved RRset only after draining completions. */
+void route_resolution_srv_published(route_resolution *resolution, const resolver_cache_entry *owner);
+route_resolution_completion_status route_resolution_srv_reconcile(route_resolution *resolution, resolver_supervisor *supervisor, const struct timespec *now);
 bool route_resolution_warmup_complete(const route_resolution *resolution);
 
 #endif
