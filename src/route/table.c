@@ -54,6 +54,7 @@ typedef struct {
 	char *vhost;
 } route_entry;
 struct route_table {
+	size_t references;
 	route_destination *destinations;
 	size_t destination_count;
 	size_t *vhost_buckets;
@@ -302,6 +303,7 @@ route_table_build_status route_table_build(const conf *source, route_table **res
 	if (table == NULL) {
 		return ROUTE_TABLE_BUILD_MEMORY;
 	}
+	table->references = 1;
 	if (destination_capacity > 0) {
 		table->destinations = calloc(destination_capacity, sizeof(*table->destinations));
 		buckets = malloc(destination_capacity * sizeof(*buckets));
@@ -418,7 +420,7 @@ bool route_table_destination_get(const route_table *table, size_t destination_in
 }
 
 void route_table_destroy(route_table *table) {
-	if (table == NULL) {
+	if (table == NULL || --table->references > 0) {
 		return;
 	}
 	for (size_t destination_index = 0; destination_index < table->destination_count; destination_index++) {
@@ -444,6 +446,14 @@ bool route_table_find(const route_table *table, const char *vhost, route_view *r
 		length--;
 	}
 	return route_table_route_get(table, route_vhost_lookup(table, vhost, length), result);
+}
+
+bool route_table_retain(route_table *table) {
+	if (table == NULL || table->references == SIZE_MAX) {
+		return false;
+	}
+	table->references++;
+	return true;
 }
 
 bool route_table_route_get(const route_table *table, size_t route_index, route_view *result) {

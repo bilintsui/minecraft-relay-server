@@ -138,6 +138,29 @@ cleanup:
 	return test_result;
 }
 
+static bool route_test_retain(void) {
+	bool test_result = false;
+	conf config = { 0 };
+	route_table *table = NULL;
+	route_view previous, current;
+	config.proxy = cJSON_Parse("[{\"vhost\":[\"a\"],\"address\":\"Example.COM\",\"srv_failover\":true}]");
+	CHECK(!route_table_retain(NULL) && route_table_build(&config, &table) == ROUTE_TABLE_BUILD_OK && route_table_find(table, "A", &previous), "shared table fixture failed");
+	cJSON_Delete(config.proxy);
+	config.proxy = NULL;
+	CHECK(route_table_retain(table), "active table could not be shared");
+	route_table_destroy(table);
+	CHECK(route_table_find(table, "a.", &current) && current.activity == previous.activity && current.activity->tables == 1, "generation release changed shared route ownership");
+	route_destination_view destination;
+	CHECK(route_table_destination_get(table, current.destination_index, &destination) && destination.needs_srv_order && !strcmp(destination.query_name, "_minecraft._tcp.example.com"),
+		"retired generation release lost the SRV order requirement");
+	test_result = true;
+
+cleanup:
+	route_table_destroy(table);
+	cJSON_Delete(config.proxy);
+	return test_result;
+}
+
 static size_t route_test_route_count(const route_table *table) {
 	size_t count = 0;
 	while (route_table_route_get(table, count, &(route_view){ 0 })) {
@@ -208,6 +231,7 @@ int main(void) {
 	CHECK(route_test_arguments(), "route argument tests failed");
 	CHECK(route_test_invalid(), "route invalid-input tests failed");
 	CHECK(route_test_names(), "route name tests failed");
+	CHECK(route_test_retain(), "route sharing tests failed");
 	CHECK(route_test_routes(), "route preparation tests failed");
 	result = EXIT_SUCCESS;
 

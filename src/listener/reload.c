@@ -128,8 +128,8 @@ int listener_hosts_reload(listener_context *context) {
 		LISTENER_LOG(context, MKSYS_LEVEL_WARNING, "Cannot clone the active configuration for an automatic local static host table reload, keeping the existing generation.");
 		goto cleanup;
 	}
-	listener_route_prepare_status prepare_status = listener_generation_prepare(context, &config_candidate, &hosts_candidate, MKSYS_LEVEL_WARNING,
-		", keeping the existing generation", &generation_candidate);
+	listener_route_prepare_status prepare_status = listener_generation_prepare(context, &config_candidate, &hosts_candidate, LISTENER_ROUTE_REUSE,
+		MKSYS_LEVEL_WARNING, ", keeping the existing generation", &generation_candidate);
 	if (prepare_status == LISTENER_ROUTE_PREPARE_TIME_ERROR) {
 		LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot sample the monotonic clock while preparing automatic local static host route resolution: %s", strerror(errno));
 		result = -1;
@@ -249,8 +249,8 @@ int listener_reload(listener_context *context, listener_socket *listener, listen
 				);
 				break;
 			}
-			listener_route_prepare_status prepare_status = listener_generation_prepare(context, &config_candidate, &hosts_candidate, MKSYS_LEVEL_WARNING,
-				", will keep your old configurations", &generation_candidate);
+			listener_route_prepare_status prepare_status = listener_generation_prepare(context, &config_candidate, &hosts_candidate, LISTENER_ROUTE_BUILD,
+				MKSYS_LEVEL_WARNING, ", will keep your old configurations", &generation_candidate);
 			if (prepare_status == LISTENER_ROUTE_PREPARE_TIME_ERROR) {
 				MKSYS_LOG(config_logfull_old, config_maxlevel, MKSYS_LEVEL_CRITICAL,
 					"Cannot sample the monotonic clock while preparing candidate proxy route resolution: %s",
@@ -334,8 +334,8 @@ int listener_reload(listener_context *context, listener_socket *listener, listen
 			if (read_status == CONF_READ_UNCHANGED) {
 				config_icon_load(config_candidate, config_logfull_old, config_maxlevel, "keeping existing icon");
 			}
-			listener_route_prepare_status prepare_status = listener_generation_prepare(context, &config_candidate, &hosts_candidate, MKSYS_LEVEL_WARNING,
-				", keeping the existing generation", &generation_candidate);
+			listener_route_prepare_status prepare_status = listener_generation_prepare(context, &config_candidate, &hosts_candidate, LISTENER_ROUTE_REUSE,
+				MKSYS_LEVEL_WARNING, ", keeping the existing generation", &generation_candidate);
 			if (prepare_status == LISTENER_ROUTE_PREPARE_TIME_ERROR) {
 				MKSYS_LOG(config_logfull_old, config_maxlevel, MKSYS_LEVEL_CRITICAL,
 					"Cannot sample the monotonic clock while preparing local static host route resolution: %s",

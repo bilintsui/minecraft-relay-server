@@ -62,8 +62,10 @@ void route_table_activity_inherit(route_table *candidate, const route_table *act
 route_table_build_status route_table_build(const conf *source, route_table **result);
 size_t route_table_destination_count(const route_table *table);
 bool route_table_destination_get(const route_table *table, size_t destination_index, route_destination_view *result);
+/* Each owning generation releases one table reference. Only the last release drops its activity references. */
 void route_table_destroy(route_table *table);
 bool route_table_find(const route_table *table, const char *vhost, route_view *result);
+bool route_table_retain(route_table *table);
 bool route_table_route_get(const route_table *table, size_t route_index, route_view *result);
 
 #endif

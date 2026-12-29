@@ -166,14 +166,21 @@ bool listener_generation_initial_publish(listener_context *context) {
 	return true;
 }
 
-listener_route_prepare_status listener_generation_prepare(listener_context *context, conf **config, hosts_table **hosts, mksys_level failure_level, const char *failure_action, route_generation **result) {
+listener_route_prepare_status listener_generation_prepare(listener_context *context, conf **config, hosts_table **hosts, listener_route_source source,
+	mksys_level failure_level, const char *failure_action, route_generation **result) {
 	if (config == NULL || *config == NULL || hosts == NULL || *hosts == NULL || result == NULL || *result != NULL) {
 		return LISTENER_ROUTE_PREPARE_CANDIDATE_ERROR;
 	}
 	route_bindings *bindings = NULL;
 	route_resolution *resolution = NULL;
 	route_table *routes = NULL;
-	route_table_build_status route_status = route_table_build(*config, &routes);
+	route_table_build_status route_status = ROUTE_TABLE_BUILD_BAD_ARGUMENT;
+	if (source == LISTENER_ROUTE_BUILD) {
+		route_status = route_table_build(*config, &routes);
+	} else if (source == LISTENER_ROUTE_REUSE && route_table_retain(context->routes)) {
+		routes = context->routes;
+		route_status = ROUTE_TABLE_BUILD_OK;
+	}
 	if (route_status != ROUTE_TABLE_BUILD_OK) {
 		LISTENER_LOG(context, failure_level,
 			"Cannot prepare proxy routes: %s%s.",
@@ -185,7 +192,9 @@ listener_route_prepare_status listener_generation_prepare(listener_context *cont
 		route_table_destroy(routes);
 		return LISTENER_ROUTE_PREPARE_CANDIDATE_ERROR;
 	}
-	route_table_activity_inherit(routes, context->routes);
+	if (source == LISTENER_ROUTE_BUILD) {
+		route_table_activity_inherit(routes, context->routes);
+	}
 	listener_route_prepare_status status = listener_route_resolution_prepare(context, bindings, *hosts, failure_level, failure_action, &resolution);
 	if (status == LISTENER_ROUTE_PREPARE_OK && !listener_generation_create(context, *config, *hosts, routes, bindings, resolution, failure_level, failure_action, result)) {
 		status = LISTENER_ROUTE_PREPARE_CANDIDATE_ERROR;

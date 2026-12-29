@@ -32,14 +32,18 @@ typedef enum {
 	LISTENER_ROUTE_PREPARE_CANDIDATE_ERROR,
 	LISTENER_ROUTE_PREPARE_TIME_ERROR
 } listener_route_prepare_status;
+typedef enum {
+	LISTENER_ROUTE_BUILD,
+	LISTENER_ROUTE_REUSE
+} listener_route_source;
 
 /* section: functions (exported) */
 bool listener_generation_collect(struct listener_context *context, const struct timespec *now);
 void listener_generation_destroy(struct listener_context *context);
 void listener_generation_dispose_in_child(struct listener_context *context);
 bool listener_generation_initial_publish(struct listener_context *context);
-listener_route_prepare_status listener_generation_prepare(struct listener_context *context, conf **config, hosts_table **hosts, mksys_level failure_level,
-	const char *failure_action, route_generation **result);
+listener_route_prepare_status listener_generation_prepare(struct listener_context *context, conf **config, hosts_table **hosts, listener_route_source source,
+	mksys_level failure_level, const char *failure_action, route_generation **result);
 route_generation_registry_publish_status listener_generation_publish(struct listener_context *context, route_generation **candidate);
 const char *listener_generation_publish_error(route_generation_registry_publish_status status);
 bool listener_hosts_prepare(struct listener_context *context, mksys_level failure_level, const char *failure_action, hosts_table **result);
