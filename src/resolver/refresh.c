@@ -430,10 +430,14 @@ void resolver_refresh_metrics_get(const resolver_refresh *state, const struct ti
 			if (key->entry == NULL || key->interest) {
 				continue;
 			}
+			bool guarded = timeutil_compare(&key->not_before, now) > 0;
 			if (key->heap_index != SIZE_MAX && timeutil_compare(&key->due, now) <= 0) {
 				result->pending_current++;
-			} else if (key->backoff_ms != 0 && timeutil_compare(&key->not_before, now) > 0) {
+			} else if (key->backoff_ms != 0 && guarded && timeutil_compare(&key->not_before, &key->transient_due) >= 0) {
 				result->backoff_current++;
+			} else if (key->periodic && key->heap_index != SIZE_MAX && key->transient_stage != 0 && (guarded || timeutil_compare(&key->transient_due, now) > 0)) {
+				/* Include the spacing guard after an early observation, but exclude admission pressure alone. */
+				result->transient_current++;
 			}
 		}
 	}

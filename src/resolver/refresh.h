@@ -27,6 +27,7 @@ typedef struct {
 	uint64_t failed_total;
 	uint64_t pending_current;
 	uint64_t saturation_total;
+	uint64_t transient_current;
 } resolver_refresh_metrics;
 
 /* section: functions (exported) */

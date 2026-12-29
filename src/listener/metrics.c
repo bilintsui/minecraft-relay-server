@@ -548,9 +548,9 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 	);
 	(void)listener_metrics_line_append(&builder,
 		" interests_refresh_current=%" PRIu64 " refresh_entries_current=%" PRIu64 " refresh_pending_current=%" PRIu64
-		" refresh_backoff_current=%" PRIu64 " refresh_completed_total=%" PRIu64 " refresh_failed_total=%" PRIu64,
+		" refresh_backoff_current=%" PRIu64 " refresh_completed_total=%" PRIu64 " refresh_failed_total=%" PRIu64 " refresh_transient_current=%" PRIu64,
 		supervisor->interests_refresh_current, snapshot->refresh.entries_current, snapshot->refresh.pending_current,
-		snapshot->refresh.backoff_current, snapshot->refresh.completed_total, snapshot->refresh.failed_total
+		snapshot->refresh.backoff_current, snapshot->refresh.completed_total, snapshot->refresh.failed_total, snapshot->refresh.transient_current
 	);
 	listener_metrics_line_emit(runtime, &batch, log_level, &builder);
 

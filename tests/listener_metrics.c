@@ -61,7 +61,7 @@ static const char listener_metrics_capacity_supervisor_keys[] =
 	"schema seq family instance scope jobs_current jobs_high_water job_limit interactive_reserve jobs_queued jobs_sending jobs_dispatched jobs_retry_wait"
 	" jobs_complete jobs_background jobs_interactive orphaned_dispatched_current queue_background_current queue_background_high_water queue_interactive_current"
 	" queue_interactive_high_water interests_background_current interests_interactive_current helper_limit supervisor_saturation_total"
-	" interests_refresh_current refresh_entries_current refresh_pending_current refresh_backoff_current refresh_completed_total refresh_failed_total";
+	" interests_refresh_current refresh_entries_current refresh_pending_current refresh_backoff_current refresh_completed_total refresh_failed_total refresh_transient_current";
 static const char listener_metrics_connect_bucket_keys[] =
 	"connect_ipv4_le_10 connect_ipv4_le_50 connect_ipv4_le_250 connect_ipv4_le_1000 connect_ipv6_le_10 connect_ipv6_le_50 connect_ipv6_le_250 connect_ipv6_le_1000";
 static const char listener_metrics_dispatch_wait_keys[] =
@@ -707,6 +707,9 @@ static bool listener_metrics_test_output(void) {
 			&& strstr(metrics_line, expected[line_index]) != NULL, "aggregate schema line order or dimensions were incorrect");
 		char expected_keys[LISTENER_METRICS_LINE_SIZE];
 		const char *keys = listener_metrics_schema_keys(line_index);
+		if (line_index == 3) {
+			CHECK(strstr(metrics_line, " refresh_transient_current=18446744073709551615") != NULL, "full-width transient gauge was truncated");
+		}
 		if (line_index == 22 || line_index == 23) {
 			snprintf(expected_keys, sizeof(expected_keys), "%s %s%s dial_multiple dial_fallback_ok dial_budget_limited",
 				keys, listener_metrics_session_keys, line_index == 22 ? " local_replies_sent" : ""

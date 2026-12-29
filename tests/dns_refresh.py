@@ -226,7 +226,7 @@ def exercise(binary, hosts):
             rows = finish(server)
             stats = rows["capacity", "supervisor"]
             assert stats["refresh_completed_total"] >= 5 and stats["refresh_failed_total"] == 0, stats
-            for key in ("interests_refresh_current", "refresh_entries_current", "refresh_pending_current", "refresh_backoff_current"):
+            for key in ("interests_refresh_current", "refresh_entries_current", "refresh_pending_current", "refresh_backoff_current", "refresh_transient_current"):
                 assert stats[key] == 0, stats
 
 

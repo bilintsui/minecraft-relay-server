@@ -52,6 +52,14 @@ static void finish(resolver_supervisor *fixture) {
 	fixture->busy = NULL;
 }
 
+static bool gauges(resolver_supervisor *fixture, uint64_t pending, uint64_t backoff, uint64_t transient) {
+	resolver_refresh_metrics metrics;
+	resolver_refresh_metrics_get(fixture->state, &fixture->now, &metrics);
+	CHECK(metrics.pending_current == pending && metrics.backoff_current == backoff && metrics.transient_current == transient);
+	CHECK(pending + backoff + transient + (fixture->busy != NULL) <= metrics.entries_current);
+	return true;
+}
+
 static resolver_cache_entry *owner(resolver_supervisor *fixture, unsigned index, uint32_t ttl) {
 	dns_srv_result result = { .record_count = 1 };
 	snprintf(result.question_name, sizeof(result.question_name), "_minecraft._tcp.owner%u.refresh.test", index);
@@ -340,7 +348,7 @@ static bool test_transient_burst(resolver_supervisor *fixture) {
 	CHECK(process(fixture, 0) && fixture->deadline.tv_sec == first.tv_sec + 10 && fixture->deadline.tv_nsec == first.tv_nsec);
 	resolver_refresh_metrics metrics;
 	resolver_refresh_metrics_get(fixture->state, &fixture->now, &metrics);
-	CHECK(metrics.completed_total == 1 && !metrics.failed_total && !metrics.backoff_current);
+	CHECK(metrics.completed_total == 1 && !metrics.failed_total && gauges(fixture, 0, 0, 0));
 	return true;
 }
 
@@ -362,7 +370,7 @@ static bool test_transient_demand(resolver_supervisor *fixture) {
 	}
 	resolver_refresh_metrics metrics;
 	resolver_refresh_metrics_get(fixture->state, &fixture->now, &metrics);
-	CHECK(metrics.entries_current == 10 && metrics.pending_current == 8);
+	CHECK(metrics.entries_current == 10 && gauges(fixture, 8, 0, 2));
 	/* Drop periodic demand while a recent client observation still protects A. */
 	resolver_refresh_observe(fixture->state, a, RESOLVER_SUPERVISOR_REFRESH_TRANSIENT, &fixture->now);
 	resolver_refresh_preserve(fixture->state, srv, a);
@@ -370,11 +378,45 @@ static bool test_transient_demand(resolver_supervisor *fixture) {
 	CHECK(resolver_refresh_commit(fixture->state, fixture, &fixture->now));
 	CHECK(process(fixture, 0) && !fixture->calls && !fixture->deadline.tv_sec);
 	CHECK(resolver_refresh_supplement(fixture->state, srv, a, aaaa, &fixture->now) && send_one(fixture, aaaa));
+	CHECK(gauges(fixture, 0, 0, 0));
 	fixture->now.tv_sec += 5;
 	CHECK(process(fixture, 0) && !fixture->calls && !fixture->deadline.tv_sec);
 	CHECK(resolver_refresh_supplement(fixture->state, srv, a, aaaa, &fixture->now) && send_one(fixture, a));
 	CHECK(resolver_refresh_require(fixture->state, a, &fixture->now) && resolver_refresh_commit(fixture->state, fixture, &fixture->now));
 	CHECK(process(fixture, 0) && !fixture->calls && fixture->deadline.tv_sec == fixture->now.tv_sec + 5);
+	return true;
+}
+
+static bool test_transient_gauges(resolver_supervisor *fixture) {
+	resolver_cache_entry *entry = address(fixture, 0);
+	CHECK(entry && resolver_refresh_require(fixture->state, entry, &fixture->now));
+	CHECK(resolver_refresh_commit(fixture->state, fixture, &fixture->now));
+	/* Pick a stage-one jitter of 104%, then renew only the guard at 4.5 seconds. */
+	fixture->now.tv_nsec = 29;
+	CHECK(send_one(fixture, entry) && gauges(fixture, 0, 0, 1));
+	CHECK(process(fixture, 0) && fixture->deadline.tv_sec == 105 && fixture->deadline.tv_nsec == 200000029);
+	struct timespec first = fixture->deadline;
+	CHECK(timeutil_add_milliseconds(&fixture->now, 4500, &fixture->now));
+	resolver_refresh_observe(fixture->state, entry, RESOLVER_SUPERVISOR_REFRESH_TRANSIENT, &fixture->now);
+	fixture->now = first;
+	CHECK(gauges(fixture, 0, 0, 1));
+	fixture->now = (struct timespec){ .tv_sec = 109, .tv_nsec = 500000028 };
+	CHECK(gauges(fixture, 0, 0, 1));
+	fixture->now.tv_nsec++;
+	CHECK(gauges(fixture, 1, 0, 0));
+	fixture->status = RESOLVER_SUPERVISOR_SCHEDULE_LIMIT;
+	CHECK(process(fixture, 0) && fixture->calls == 1 && gauges(fixture, 0, 0, 0));
+	fixture->now.tv_sec++;
+	fixture->status = RESOLVER_SUPERVISOR_SCHEDULE_STARTED;
+	CHECK(process(fixture, 0) && fixture->busy == entry && gauges(fixture, 0, 0, 0));
+	finish(fixture);
+	/* First the stage-two deadline dominates, then failure pushes past it. */
+	resolver_refresh_observe(fixture->state, entry, RESOLVER_SUPERVISOR_REFRESH_FAILED, &fixture->now);
+	CHECK(gauges(fixture, 0, 0, 1) && process(fixture, 0) && fixture->deadline.tv_sec >= 134);
+	fixture->now = fixture->deadline;
+	fixture->now.tv_sec--;
+	resolver_refresh_observe(fixture->state, entry, RESOLVER_SUPERVISOR_REFRESH_FAILED, &fixture->now);
+	CHECK(gauges(fixture, 0, 1, 0));
 	return true;
 }
 
@@ -407,6 +449,20 @@ static bool test_transient_stages(resolver_supervisor *fixture) {
 		resolver_refresh_observe(fixture->state, entry, RESOLVER_SUPERVISOR_REFRESH_TRANSIENT, &fixture->now);
 		CHECK(!process(fixture, 0) && errno == EOVERFLOW);
 	}
+	return true;
+}
+
+static bool test_transient_tie(resolver_supervisor *fixture) {
+	resolver_cache_entry *entry = address(fixture, 0);
+	CHECK(entry && resolver_refresh_require(fixture->state, entry, &fixture->now));
+	CHECK(resolver_refresh_commit(fixture->state, fixture, &fixture->now));
+	/* Both delays are clamped to five seconds. A failure wins equality. */
+	fixture->now.tv_nsec = 16;
+	resolver_refresh_observe(fixture->state, entry, RESOLVER_SUPERVISOR_REFRESH_TRANSIENT, &fixture->now);
+	resolver_refresh_observe(fixture->state, entry, RESOLVER_SUPERVISOR_REFRESH_FAILED, &fixture->now);
+	CHECK(process(fixture, 0) && fixture->deadline.tv_sec == 105 && fixture->deadline.tv_nsec == 16 && gauges(fixture, 0, 1, 0));
+	fixture->now = fixture->deadline;
+	CHECK(gauges(fixture, 1, 0, 0));
 	return true;
 }
 
@@ -460,7 +516,7 @@ bool resolver_supervisor_entry_schedule_refresh(resolver_supervisor *fixture, re
 int main(void) {
 	bool (*checks[])(resolver_supervisor *) = {
 		test_capacity, test_cleanup, test_coalescing, test_delayed, test_expiry, test_mixed, test_pressure, test_resume, test_saturation,
-		test_transient_burst, test_transient_demand, test_transient_stages, test_wave
+		test_transient_burst, test_transient_demand, test_transient_gauges, test_transient_stages, test_transient_tie, test_wave
 	};
 	for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
 		resolver_supervisor fixture = {
