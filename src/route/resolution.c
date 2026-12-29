@@ -51,6 +51,7 @@ struct route_resolution_entry {
 	resolver_cache_entry *cache_entry;
 	route_resolution_dependency *dependencies;
 	route_resolution_entry *hash_next;
+	/* Only dynamically discovered entries own a cache reference and can be removed individually. */
 	bool owned;
 	bool positive;
 	bool queued;
@@ -185,28 +186,11 @@ static route_resolution_entry *route_resolution_entry_find(const route_resolutio
 	return NULL;
 }
 
-static void route_resolution_entry_queue_append(route_resolution *resolution, route_resolution_entry *entry) {
-	entry->queue_previous = resolution->dynamic_queue_tail;
-	if (resolution->dynamic_queue_tail == NULL) {
-		resolution->dynamic_queue_head = entry;
-	} else {
-		resolution->dynamic_queue_tail->queue_next = entry;
-	}
-	resolution->dynamic_queue_tail = entry;
-	entry->queued = true;
-}
-
-static route_resolution_entry *route_resolution_entry_create(route_resolution *resolution, resolver_cache_entry *cache_entry, bool owned) {
-	route_resolution_entry *entry = calloc(1, sizeof(*entry));
-	if (entry == NULL) {
-		return NULL;
-	}
+static void route_resolution_entry_insert(route_resolution *resolution, route_resolution_entry *entry, resolver_cache_entry *cache_entry) {
 	entry->cache_entry = cache_entry;
-	entry->owned = owned;
 	size_t bucket = route_resolution_entry_bucket(resolution, cache_entry);
 	entry->hash_next = resolution->buckets[bucket];
 	resolution->buckets[bucket] = entry;
-	return entry;
 }
 
 static route_resolution_entry *route_resolution_dynamic_entry_acquire(route_resolution *resolution, const char *name, uint16_t query_type, bool *created) {
@@ -221,13 +205,26 @@ static route_resolution_entry *route_resolution_dynamic_entry_acquire(route_reso
 		*created = false;
 		return entry;
 	}
-	entry = route_resolution_entry_create(resolution, cache_entry, true);
+	entry = calloc(1, sizeof(*entry));
 	if (entry == NULL) {
 		resolver_cache_entry_release(cache_entry);
 		return NULL;
 	}
+	entry->owned = true;
+	route_resolution_entry_insert(resolution, entry, cache_entry);
 	*created = true;
 	return entry;
+}
+
+static void route_resolution_entry_queue_append(route_resolution *resolution, route_resolution_entry *entry) {
+	entry->queue_previous = resolution->dynamic_queue_tail;
+	if (resolution->dynamic_queue_tail == NULL) {
+		resolution->dynamic_queue_head = entry;
+	} else {
+		resolution->dynamic_queue_tail->queue_next = entry;
+	}
+	resolution->dynamic_queue_tail = entry;
+	entry->queued = true;
 }
 
 static void route_resolution_entry_queue_remove(route_resolution *resolution, route_resolution_entry *entry) {
@@ -288,7 +285,7 @@ static route_resolution_operation_status route_resolution_entry_background_relea
 }
 
 static route_resolution_operation_status route_resolution_entry_remove(route_resolution *resolution, route_resolution_entry *entry, const route_resolution_operation_context *context) {
-	if (entry == NULL || entry->use_count != 0 || entry->dependencies != NULL) {
+	if (entry == NULL || !entry->owned || entry->use_count != 0 || entry->dependencies != NULL) {
 		return ROUTE_RESOLUTION_OPERATION_OK;
 	}
 	route_resolution_operation_status status = route_resolution_entry_background_release(entry, context);
@@ -301,9 +298,7 @@ static route_resolution_operation_status route_resolution_entry_remove(route_res
 		*cursor = entry->hash_next;
 	}
 	route_resolution_entry_queue_remove(resolution, entry);
-	if (entry->owned) {
-		resolver_cache_entry_release(entry->cache_entry);
-	}
+	resolver_cache_entry_release(entry->cache_entry);
 	free(entry);
 	return status;
 }
@@ -325,10 +320,7 @@ static route_resolution_operation_status route_resolution_dependency_unlink(rout
 		entry->use_count--;
 	}
 	memset(dependency, 0, sizeof(*dependency));
-	if (entry->owned && entry->use_count == 0) {
-		return route_resolution_entry_remove(resolution, entry, context);
-	}
-	return ROUTE_RESOLUTION_OPERATION_OK;
+	return route_resolution_entry_remove(resolution, entry, context);
 }
 
 static route_resolution_operation_status route_resolution_operation_merge(route_resolution_operation_status current, route_resolution_operation_status update) {
@@ -589,17 +581,13 @@ static route_resolution_operation_status route_resolution_target_remove(route_re
 		if (target->ipv4_entry->use_count > 0) {
 			target->ipv4_entry->use_count--;
 		}
-		if (target->ipv4_entry->owned) {
-			status = route_resolution_operation_merge(status, route_resolution_entry_remove(resolution, target->ipv4_entry, context));
-		}
+		status = route_resolution_operation_merge(status, route_resolution_entry_remove(resolution, target->ipv4_entry, context));
 	}
 	if (target->ipv6_entry != NULL) {
 		if (target->ipv6_entry->use_count > 0) {
 			target->ipv6_entry->use_count--;
 		}
-		if (target->ipv6_entry->owned) {
-			status = route_resolution_operation_merge(status, route_resolution_entry_remove(resolution, target->ipv6_entry, context));
-		}
+		status = route_resolution_operation_merge(status, route_resolution_entry_remove(resolution, target->ipv6_entry, context));
 	}
 	hosts_address_result_destroy(&target->hosts);
 	free(target);
@@ -934,11 +922,16 @@ route_resolution_build_status route_resolution_build(const route_bindings *bindi
 	}
 	for (size_t entry_index = 0; entry_index < route_bindings_entry_count(bindings); entry_index++) {
 		resolver_cache_entry *cache_entry = NULL;
-		if (!route_bindings_entry_get(bindings, entry_index, &cache_entry) || route_resolution_entry_find(resolution, cache_entry) != NULL
-			|| route_resolution_entry_create(resolution, cache_entry, false) == NULL) {
+		if (!route_bindings_entry_get(bindings, entry_index, &cache_entry) || route_resolution_entry_find(resolution, cache_entry) != NULL) {
 			route_resolution_destroy(resolution);
 			return ROUTE_RESOLUTION_BUILD_MEMORY;
 		}
+		route_resolution_entry *entry = calloc(1, sizeof(*entry));
+		if (entry == NULL) {
+			route_resolution_destroy(resolution);
+			return ROUTE_RESOLUTION_BUILD_MEMORY;
+		}
+		route_resolution_entry_insert(resolution, entry, cache_entry);
 	}
 	for (size_t destination_index = 0; destination_index < destination_count; destination_index++) {
 		route_binding_view binding;

@@ -410,6 +410,71 @@ cleanup:
 	return test_result;
 }
 
+static bool resolution_test_mixed_ownership(const hosts_table *hosts) {
+	/* Visit the warm SRV binding before the configured address whose A and AAAA it borrows. */
+	static const char json[] = "["
+		"{\"vhost\":[\"service\"],\"address\":\"service.example\"},"
+		"{\"vhost\":[\"direct\"],\"address\":\"shared.target\",\"port\":25565}"
+	"]";
+	static const char *const targets[] = { "shared.target", "dynamic.target" };
+	bool test_result = false;
+	conf config = { 0 };
+	resolver_cache *cache = resolver_cache_create(NULL);
+	route_bindings *bindings = NULL;
+	route_resolution *resolution = NULL;
+	route_table *routes = NULL;
+	const struct timespec now = { .tv_sec = 250 };
+	resolver_supervisor *supervisor = (resolver_supervisor *)(uintptr_t)1;
+	route_binding_view srv;
+	route_binding_view direct;
+	CHECK(cache != NULL && resolution_bindings_build(json, hosts, cache, &config, &routes, &bindings) && route_bindings_entry_count(bindings) == 3, "mixed bindings could not be prepared");
+	CHECK(route_bindings_destination_get(bindings, 0, &srv) && route_bindings_destination_get(bindings, 1, &direct)
+		&& resolution_srv_publish(srv.srv_entry, targets, 2, 30, &now) && resolution_address_publish(direct.ipv4_entry, AF_INET, "192.0.2.80", 30, &now), "mixed cache could not be warmed");
+	CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK && resolution_cache_entry_count(cache) == 5, "warm expansion did not reuse static keys");
+	route_resolution_target_view shared;
+	route_resolution_destination_view view;
+	CHECK(route_resolution_destination_target_get(resolution, 0, 0, &shared) && shared.ipv4_entry == direct.ipv4_entry && shared.ipv6_entry == direct.ipv6_entry
+		&& route_resolution_destination_get(resolution, 0, &view) && view.pending_entry_count == 3, "shared A result did not satisfy its SRV dependency");
+	resolution_schedule_reset(supervisor, &now);
+	resolution_schedule_fixtures[0] = (resolution_schedule_fixture){ .entry = direct.ipv6_entry, .status = RESOLVER_SUPERVISOR_SCHEDULE_STARTED };
+	resolution_schedule_fixture_count = 1;
+	CHECK(route_resolution_schedule(resolution, supervisor, &now, 1) == ROUTE_PREWARM_MORE && resolution_schedule_fixture_index == 1, "shared AAAA was not scheduled before dynamic entries");
+	CHECK(resolution_dispose_in_worker(resolution, bindings, NULL, NULL), "worker failed to dispose of mixed entries");
+
+	/* Fail after acquiring a new pair. Drop that pair and the obsolete queued pair while keeping the direct lookup in flight. */
+	dns_srv_record invalid[] = { { .target = "new.target" }, { .target = "invalid.." } };
+	resolver_supervisor_completion completion = resolution_completion(srv.srv_entry, RESOLVER_CACHE_PUBLISH_TRANSIENT, RESOLVER_IPC_LOOKUP_OK);
+	completion.response.payload.srv.records = invalid;
+	completion.response.payload.srv.record_count = 2;
+	CHECK(resolution_completion_observe(resolution, &completion, &now) == ROUTE_RESOLUTION_COMPLETION_OK && route_resolution_scheduling_complete(resolution)
+		&& resolution_cache_entry_count(cache) == 3 && resolution_release_count == 0, "failed replacement leaked dynamic keys or released static interest");
+	CHECK(route_resolution_destination_get(resolution, 0, &view) && view.target_count == 0 && view.result == ROUTE_RESOLUTION_DESTINATION_UNAVAILABLE
+		&& route_resolution_destination_get(resolution, 1, &view) && view.pending_entry_count == 1, "failed SRV replacement disturbed the direct route");
+	completion = resolution_completion(srv.srv_entry, RESOLVER_CACHE_PUBLISH_STORED, RESOLVER_IPC_LOOKUP_OK);
+	CHECK(resolution_srv_publish(srv.srv_entry, targets, 1, 30, &now) && resolution_completion_observe(resolution, &completion, &now) == ROUTE_RESOLUTION_COMPLETION_OK
+		&& route_resolution_scheduling_complete(resolution) && route_resolution_destination_get(resolution, 0, &view) && view.pending_entry_count == 1, "relink duplicated the static lookup");
+	completion = resolution_completion(direct.ipv6_entry, RESOLVER_CACHE_PUBLISH_TRANSIENT, RESOLVER_IPC_LOOKUP_NODATA);
+	CHECK(resolution_completion_observe(resolution, &completion, &now) == ROUTE_RESOLUTION_COMPLETION_OK && route_resolution_warmup_complete(resolution), "shared AAAA did not complete warm-up");
+	for (size_t i = 0; i < 2; i++) {
+		CHECK(route_resolution_destination_get(resolution, i, &view) && view.result == ROUTE_RESOLUTION_DESTINATION_AVAILABLE, "a shared destination lost the warm A result");
+	}
+	route_resolution_destroy(resolution);
+	resolution = NULL;
+	CHECK(resolution_cache_entry_count(cache) == 3, "resolution dropped borrowed cache entries");
+	route_bindings_destroy(bindings);
+	bindings = NULL;
+	CHECK(resolution_cache_entry_count(cache) == 0, "resolution retained an extra cache reference");
+	test_result = true;
+
+cleanup:
+	route_resolution_destroy(resolution);
+	route_bindings_destroy(bindings);
+	resolver_cache_destroy(cache);
+	route_table_destroy(routes);
+	cJSON_Delete(config.proxy);
+	return test_result;
+}
+
 static bool resolution_test_release_statuses(const hosts_table *hosts) {
 	static const char json[] = "[{\"vhost\":[\"route\"],\"address\":\"dns.example\",\"port\":25565}]";
 	static const struct {
@@ -737,6 +802,7 @@ int main(void) {
 	CHECK(hosts_table_load(filename, &hosts, &malformed_line_count) == HOSTS_LOAD_OK && hosts != NULL && malformed_line_count == 0, "cannot load route-resolution hosts fixture");
 	CHECK(resolution_test_arguments(hosts), "route-resolution argument tests failed");
 	CHECK(resolution_test_generation(hosts), "route-resolution generation tests failed");
+	CHECK(resolution_test_mixed_ownership(hosts), "route-resolution mixed ownership tests failed");
 	CHECK(resolution_test_release_statuses(hosts), "route-resolution release-status tests failed");
 	CHECK(resolution_test_schedule_statuses(hosts), "route-resolution schedule-status tests failed");
 	CHECK(resolution_test_shared_targets(hosts), "route-resolution shared-target tests failed");
