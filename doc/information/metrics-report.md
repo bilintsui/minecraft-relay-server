@@ -61,6 +61,10 @@ A successful configuration or hosts reload can occur between samples without cha
 ### DNS refresh backlog
 Each review shows the last periodic observation, peak periodic pending count, tracked keys, outstanding refresh interests and keys in backoff. Completed and failed counts cover the selected snapshot window. Completions per second use the actual positive elapsed time. [Refresh completions](metrics.md#dns-refresh) include transient results. Versions with SRV failover count periodic and on-demand refresh work together. Older builds without these fields show `N/A`.
 
+`backlog.transient` shows the last periodic count of keys waiting to recheck an uncacheable DNS answer (`refresh_transient_current`). These keys are not yet due, so a `clear` backlog can coexist with a positive count. Shutdown cleanup preserves the last periodic observation. The count does not affect backlog classification or the delivery verdict.
+
+Older snapshots and saved review JSON may lack this measurement. A missing value gives no evidence about whether refresh stopped. Review and comparison output distinguish it from a measured zero using `N/A` in text, `null` in JSON and an empty CSV cell where applicable. Interval reports show a signed change only when both snapshots include the gauge. Comparisons require both measurements for a difference and a nonzero baseline for a percentage.
+
 For each three consecutive complete periodic snapshots, let `D` be the first pending count minus the last, and `C` the increase in completions. Apply the first matching rule.
 
 | State | Observation |

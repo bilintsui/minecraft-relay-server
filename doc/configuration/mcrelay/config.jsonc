@@ -44,6 +44,8 @@
      * "active" refreshes DNS records for recently used routes and routes with live workers.
      * "always" also refreshes idle routes. This increases DNS traffic even without clients.
      * Refresh starts at or after expiry. Clients can still wait for DNS. Expired data is never served.
+     * Eligible routes recheck uncacheable answers, including TTL zero, with increasing delays.
+     * The first recheck is due after 5-6 seconds. See doc/information/metrics.md for the retry schedule.
      * Numeric addresses and hosts-file results need no DNS refresh.
      */
     "mode": "off",

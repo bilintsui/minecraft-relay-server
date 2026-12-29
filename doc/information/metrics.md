@@ -163,7 +163,13 @@ The last route identity is evaluated separately for `request_mode=short` and `re
 ## DNS refresh
 The optional [DNS refresh settings](../configuration/mcrelay/config.jsonc) work independently of Metrics. The listener prewarms new routes and resolves client requests in all modes. The default `off` disables periodic refresh. `active` keeps a route eligible for `active_seconds` after a matching backend request or the last worker exit, and throughout a live session. `always` keeps it eligible even after long idle periods. Aliases and routes can share DNS records. One eligible route suffices to refresh a shared key.
 
-For periodic refresh, the listener schedules each stored SRV, A and AAAA answer at its own expiry, at least five seconds after completion. The same rule covers cacheable negative answers. An uncacheable answer such as TTL zero suspends repeated background lookups until new demand or reload. Failures back off for 5–300 seconds. Client requests can query immediately or join work in progress. They still have to wait when fresh data is unavailable.
+The listener schedules each stored SRV, A and AAAA answer independently at expiry, at least five seconds after completion. This includes cacheable negative answers. Client requests can query immediately or join work in progress throughout any background wait. They may still have to wait for DNS when fresh data is unavailable.
+
+An answer with an effective TTL of zero is usable only by the current consumers. This can happen anywhere in a CNAME chain. The same rule applies to NXDOMAIN and NODATA answers without a usable negative lifetime. While a route remains eligible, the listener rechecks these answers even without a new request. It never extends their TTL or serves expired data.
+
+The nominal delays are **5 seconds, 30 seconds, 5 minutes, 30 minutes, 2 hours and 6 hours**. Each delay varies by up to 20%, bounded between five seconds and six hours. The last stage repeats. The first recheck is due in five to six seconds. Dispatch may take longer under load. Another uncacheable answer before the stage deadline renews the five-second minimum spacing without advancing the stage. A query failure has a separate 5–300 second backoff and cannot shorten a scheduled wait. A cacheable positive or negative answer resets both schedules.
+
+An unchanged reload preserves the wait. It ends when the last eligible route stops requesting periodic refresh. When an SRV answer becomes uncacheable, its old targets lose that owner's periodic refresh demand. A fresh positive SRV answer restores demand for the current targets.
 
 With [`srv_failover`](../configuration/mcrelay/config.jsonc) enabled, selecting a usable SRV target can also trigger one-time lookups of missing A or AAAA records for later targets, even with `dns_refresh` set to `off`. The current request can use only the backup addresses already available. A later request can benefit from the new answers. The relay checks each address family separately and skips fresh positive and negative answers. A request can register up to four backup names and eight address lookups. Concurrent requests sharing the same SRV destination share this limit.
 
@@ -178,10 +184,13 @@ The following optional fields appear in order at the end of the existing schema-
 | Row | Fields | Meaning |
 |---|---|---|
 | `capacity scope=supervisor` | `interests_refresh_current` | Outstanding refresh interests in supervisor jobs, at most one per key |
-| Same | `refresh_entries_current` | Distinct tracked DNS keys, including suspended keys and passive cooldowns |
-| Same | `refresh_pending_current`, `refresh_backoff_current` | Due keys awaiting admission and keys still waiting after failure, respectively |
+| Same | `refresh_entries_current` | Distinct tracked DNS keys, including keys waiting for expiry or a recheck and one-time cooldowns |
+| Same | `refresh_pending_current`, `refresh_backoff_current` | Due keys awaiting admission and keys whose next attempt is delayed by a failure, respectively |
 | Same | `refresh_completed_total`, `refresh_failed_total` | Completed refreshes with stored or transient results and failed refreshes, counted once per outcome. Deferral before dispatch adds neither. |
+| Same | `refresh_transient_current` | Periodic keys waiting to recheck an uncacheable answer, including the minimum spacing after an early repeat |
 | `schedule` | `refresh_started`, `refresh_coalesced`, `refresh_joined` | Background refresh creates a job, background refresh joins one, or an interactive request joins a job carrying refresh interest |
+
+Each tracked key contributes to at most one of the interest, pending, failure backoff and transient wait counts. If a failure and a transient wait overlap, the later deadline determines the count. A tie counts as failure backoff. Ordinary TTL waits, passive cooldowns after one-time transient answers and admission delays alone contribute only to the tracked count.
 
 For each query type, background `refresh_started` and `refresh_coalesced` are subsets of `started` and `coalesced`. Interactive `refresh_joined` is a subset of `coalesced`. The remaining combinations are zero. A join can involve a prewarm job as well. Use route wait durations and DNS attempt counts to evaluate the effect on clients.
 
