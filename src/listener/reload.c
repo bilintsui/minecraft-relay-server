@@ -124,7 +124,7 @@ int listener_hosts_reload(listener_context *context) {
 	if (!listener_hosts_prepare(context, MKSYS_LEVEL_WARNING, ", keeping the existing table", &hosts_candidate)) {
 		return 0;
 	}
-	if (!config_clone(context->config, &config_candidate)) {
+	if (!config_clone_runtime(context->config, &config_candidate)) {
 		LISTENER_LOG(context, MKSYS_LEVEL_WARNING, "Cannot clone the active configuration for an automatic local static host table reload, keeping the existing generation.");
 		goto cleanup;
 	}
@@ -322,7 +322,7 @@ int listener_reload(listener_context *context, listener_socket *listener, listen
 	config_candidate = NULL;
 	if (result == 0 && !primary_published && ((hosts_prepared && hosts_candidate != NULL) || read_status == CONF_READ_UNCHANGED)) {
 		bool publish_hosts = hosts_prepared && hosts_candidate != NULL;
-		if (!config_clone(context->config, &config_candidate)) {
+		if (!config_clone_runtime(context->config, &config_candidate)) {
 			MKSYS_LOG(config_logfull_old, config_maxlevel, MKSYS_LEVEL_WARNING,
 				"Cannot clone the active configuration for a replacement route generation, keeping the existing generation."
 			);

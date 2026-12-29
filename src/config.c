@@ -583,8 +583,28 @@ void config_cache_destroy(conf_cache *target) {
 }
 
 bool config_clone(const conf *source, conf **result) {
-	if (source == NULL || source->log.filename == NULL || source->listen.address == NULL || source->proxy == NULL || result == NULL || *result != NULL
-		|| (source->icon_cache.data == NULL) != (source->icon_cache.size == 0)) {
+	if (source == NULL || source->proxy == NULL || result == NULL || *result != NULL) {
+		errno = EINVAL;
+		return false;
+	}
+	conf *candidate = NULL;
+	if (!config_clone_runtime(source, &candidate)) {
+		return false;
+	}
+	candidate->proxy = cJSON_Duplicate(source->proxy, 1);
+	if (candidate->proxy == NULL) {
+		config_destroy(candidate);
+		errno = ENOMEM;
+		return false;
+	}
+	*result = candidate;
+	errno = 0;
+	return true;
+}
+
+bool config_clone_runtime(const conf *source, conf **result) {
+	if (source == NULL || source->log.filename == NULL || source->listen.address == NULL || result == NULL || *result != NULL
+		|| (source->listen.trusted_count != 0 && source->listen.trusted_sources == NULL) || (source->icon_cache.data == NULL) != (source->icon_cache.size == 0)) {
 		errno = EINVAL;
 		return false;
 	}
@@ -625,12 +645,6 @@ bool config_clone(const conf *source, conf **result) {
 		memcpy(candidate->icon_cache.data, source->icon_cache.data, source->icon_cache.size);
 		candidate->icon_cache.size = source->icon_cache.size;
 	}
-	candidate->proxy = cJSON_Duplicate(source->proxy, 1);
-	if (candidate->proxy == NULL) {
-		config_destroy(candidate);
-		errno = ENOMEM;
-		return false;
-	}
 	*result = candidate;
 	errno = 0;
 	return true;
@@ -643,9 +657,7 @@ void config_destroy(conf *target) {
 		free(target->listen.trusted_sources);
 		free(target->icon_path);
 		config_icon_clear(target);
-		if (target->proxy != NULL) {
-			cJSON_Delete(target->proxy);
-		}
+		config_proxy_discard(target);
 		free(target);
 	}
 }
@@ -832,6 +844,13 @@ bool config_peer_trusted(const conf *config, net_addr address) {
 		}
 	}
 	return false;
+}
+
+void config_proxy_discard(conf *target) {
+	if (target != NULL && target->proxy != NULL) {
+		cJSON_Delete(target->proxy);
+		target->proxy = NULL;
+	}
 }
 
 /*

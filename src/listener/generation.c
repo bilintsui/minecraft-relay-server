@@ -188,6 +188,7 @@ listener_route_prepare_status listener_generation_prepare(listener_context *cont
 		);
 		return LISTENER_ROUTE_PREPARE_CANDIDATE_ERROR;
 	}
+	config_proxy_discard(*config);
 	if (!listener_route_bindings_prepare(context, routes, *hosts, failure_level, failure_action, &bindings)) {
 		route_table_destroy(routes);
 		return LISTENER_ROUTE_PREPARE_CANDIDATE_ERROR;

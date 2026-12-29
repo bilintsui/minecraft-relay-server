@@ -109,12 +109,15 @@ typedef enum {
 void config_cache_commit(conf_cache *target, conf_cache *candidate);
 void config_cache_destroy(conf_cache *target);
 bool config_clone(const conf *source, conf **result);
+/* Reuse the prepared routes separately. A runtime clone never owns a proxy tree. */
+bool config_clone_runtime(const conf *source, conf **result);
 void config_destroy(conf *target);
 void config_dumper(conf *src);
 const char *config_errmsg(conf_error err);
 bool config_icon_load(conf *cfg, const char *logfile, uint8_t loglevel, const char *failure_action);
 void config_log_duplicate_error(const char *logfile, uint8_t maxlevel, mksys_level msglevel, const char *suffix);
 bool config_peer_trusted(const conf *config, net_addr address);
+void config_proxy_discard(conf *target);
 /* An omitted field selects v1. OTHER flags an invalid explicit value. */
 static inline proxy_prefix config_proxy_version(const cJSON *value) {
 	if (value == NULL) {

@@ -31,10 +31,39 @@
 		} \
 	} while (0)
 
+/* section: global variables */
+static size_t allocation_count;
+static size_t fail_allocation;
+static size_t proxy_duplicates;
+
 /* section: functions (local) */
+static bool config_clone_failures(const conf *source, bool runtime) {
+	bool test_result = false;
+	conf *clone = NULL;
+	bool (*copy)(const conf *, conf **) = runtime ? config_clone_runtime : config_clone;
+	size_t start = allocation_count;
+	size_t duplicates = proxy_duplicates;
+	CHECK(copy(source, &clone), "cannot record clone allocations");
+	size_t count = allocation_count - start;
+	CHECK(count > 0 && proxy_duplicates - duplicates == (runtime ? 0U : 1U), "unexpected proxy copy count");
+	config_destroy(clone);
+	clone = NULL;
+	for (size_t i = 1; i <= count; i++) {
+		fail_allocation = allocation_count + i;
+		CHECK(!copy(source, &clone) && errno == ENOMEM && clone == NULL, "failed allocation exposed a partial clone");
+	}
+	test_result = true;
+
+cleanup:
+	fail_allocation = 0;
+	config_destroy(clone);
+	return test_result;
+}
+
 static bool config_clone_test(void) {
 	bool test_result = false;
 	conf *clone = NULL;
+	conf *runtime = NULL;
 	conf *source = calloc(1, sizeof(*source));
 	CHECK(source != NULL, "cannot allocate clone source");
 	source->log.filename = strdup("/tmp/clone.log");
@@ -51,6 +80,8 @@ static bool config_clone_test(void) {
 	source->listen.trusted_sources[0].host_bits = 1;
 	strcpy(source->listen.trusted_sources[0].text, "192.0.2.8/31");
 	source->metrics.interval = 3600;
+	source->dns_refresh.mode = CONF_REFRESH_ACTIVE;
+	source->dns_refresh.active_seconds = 1200;
 	source->icon_path = strdup("/tmp/icon.png");
 	source->icon_b64 = strdup("YWJj");
 	source->icon_cache.data = malloc(3);
@@ -66,7 +97,12 @@ static bool config_clone_test(void) {
 	bool nonempty_preserved = clone == (conf *)(uintptr_t)1;
 	clone = NULL;
 	CHECK(!nonempty_accepted && errno == EINVAL && nonempty_preserved, "non-empty clone output was accepted or modified");
+	CHECK(config_clone_failures(source, false) && config_clone_failures(source, true), "clone allocation failure test failed");
 	CHECK(config_clone(source, &clone) && errno == 0 && clone != NULL, "configuration could not be cloned");
+	CHECK(config_clone_runtime(source, &runtime) && runtime->proxy == NULL && source->proxy != NULL, "runtime clone changed or duplicated the proxy tree");
+	CHECK(!config_clone_runtime(source, &runtime) && errno == EINVAL, "runtime clone overwrote an owned configuration");
+	config_destroy(runtime);
+	runtime = NULL;
 	CHECK(clone != source && clone->log.filename != source->log.filename && strcmp(clone->log.filename, source->log.filename) == 0 && clone->log.level == source->log.level,
 		"cloned log configuration was shallow or incorrect");
 	CHECK(clone->listen.address != source->listen.address && strcmp(clone->listen.address, source->listen.address) == 0 && clone->listen.port == source->listen.port,
@@ -87,10 +123,25 @@ static bool config_clone_test(void) {
 	CHECK(memcmp(clone->icon_cache.data, "abc", 3) == 0 && strcmp(clone->listen.address, "2001:db8::10") == 0
 		&& strcmp(cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(clone->proxy, 0), "address")->valuestring, "backend.example") == 0,
 		"mutating clone source changed the cloned configuration");
+	config_proxy_discard(NULL);
+	config_proxy_discard(clone);
+	config_proxy_discard(clone);
+	CHECK(clone->proxy == NULL && !config_clone(clone, &runtime) && errno == EINVAL && runtime == NULL, "full clone accepted a discarded proxy tree");
+	CHECK(config_clone_failures(clone, true), "runtime clone allocation failure test failed after discard");
+	CHECK(config_clone_runtime(clone, &runtime) && errno == 0 && runtime->proxy == NULL, "cannot clone a configuration after route preparation");
+	config_destroy(clone);
+	clone = NULL;
+	CHECK(strcmp(runtime->log.filename, "/tmp/clone.log") == 0 && runtime->log.level == 4 && runtime->metrics.interval == 3600, "runtime clone lost logging or Metrics");
+	CHECK(runtime->dns_refresh.mode == CONF_REFRESH_ACTIVE && runtime->dns_refresh.active_seconds == 1200, "runtime clone lost DNS refresh settings");
+	CHECK(strcmp(runtime->listen.address, "2001:db8::10") == 0 && runtime->listen.port == 25570 && runtime->listen.allow_proxy && runtime->listen.proxy_version == 1
+		&& runtime->listen.untrusted_policy == CONF_UNTRUSTED_IGNORE && config_peer_trusted(runtime, net_addr_parse("192.0.2.9")), "runtime clone lost listener settings");
+	CHECK(strcmp(runtime->icon_path, "/tmp/icon.png") == 0 && strcmp(runtime->icon_b64, "YWJj") == 0 && runtime->icon_cache.size == 3
+		&& memcmp(runtime->icon_cache.data, "abc", 3) == 0, "runtime clone lost icon state");
 	test_result = true;
 
 cleanup:
 	config_destroy(clone);
+	config_destroy(runtime);
 	config_destroy(source);
 	return test_result;
 }
@@ -109,6 +160,24 @@ static int write_config(int fd, const char *content) {
 		written += result;
 	}
 	return 0;
+}
+
+/* section: functions (exported) */
+cJSON *__real_cJSON_Duplicate(const cJSON *item, cJSON_bool recurse);
+void *__real_calloc(size_t count, size_t size);
+void *__real_malloc(size_t size);
+
+cJSON *__wrap_cJSON_Duplicate(const cJSON *item, cJSON_bool recurse) {
+	proxy_duplicates++;
+	return ++allocation_count == fail_allocation ? NULL : __real_cJSON_Duplicate(item, recurse);
+}
+
+void *__wrap_calloc(size_t count, size_t size) {
+	return ++allocation_count == fail_allocation ? NULL : __real_calloc(count, size);
+}
+
+void *__wrap_malloc(size_t size) {
+	return ++allocation_count == fail_allocation ? NULL : __real_malloc(size);
 }
 
 /* section: functions (entry point) */
@@ -140,6 +209,8 @@ int main(void) {
 	config_cache_commit(&active_cache, &candidate_cache);
 	CHECK(active_cache.data == candidate_data, "initial candidate cache was not committed");
 	CHECK((candidate_cache.data == NULL) && (candidate_cache.size == 0), "initial candidate cache retained ownership after commit");
+	config_proxy_discard(parsed);
+	CHECK(parsed->proxy == NULL && active_cache.size == sizeof(config_a) - 1U && memcmp(active_cache.data, config_a, active_cache.size) == 0, "discard changed the raw configuration cache");
 	config_destroy(parsed);
 	parsed = NULL;
 
