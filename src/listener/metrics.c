@@ -508,18 +508,18 @@ void listener_metrics_output(listener_metrics_runtime *runtime, listener_metrics
 	const resolver_ipc_assembly_metrics_snapshot *assembly = &snapshot->assembly;
 	listener_metrics_line_begin(&builder, metrics_line, sizeof(metrics_line), runtime, sequence, "capacity");
 	(void)listener_metrics_line_append(&builder,
-		" scope=storage cache_entries_current=%" PRIu64 " cache_entries_high_water=%" PRIu64 " cache_entry_limit=%u"
-		" cache_owned_bytes_current=%" PRIu64 " cache_owned_bytes_high_water=%" PRIu64 " cache_owned_byte_limit=%u cache_result_byte_limit=%u",
+		" scope=storage cache_entries_current=%" PRIu64 " cache_entries_high_water=%" PRIu64 " cache_entry_limit=%" PRIu64
+		" cache_owned_bytes_current=%" PRIu64 " cache_owned_bytes_high_water=%" PRIu64 " cache_owned_byte_limit=%" PRIu64 " cache_result_byte_limit=%" PRIu64,
 		cache->entries_current, cache->entries_high_water,
-		RESOLVER_CACHE_ENTRY_LIMIT, cache->owned_bytes_current,
-		cache->owned_bytes_high_water, RESOLVER_CACHE_OWNED_BYTE_LIMIT,
-		RESOLVER_CACHE_RESULT_BYTE_LIMIT
+		(uint64_t)RESOLVER_CACHE_ENTRY_LIMIT, cache->owned_bytes_current,
+		cache->owned_bytes_high_water, (uint64_t)RESOLVER_CACHE_OWNED_BYTE_LIMIT,
+		(uint64_t)RESOLVER_CACHE_RESULT_BYTE_LIMIT
 	);
 	(void)listener_metrics_line_append(&builder,
 		" assemblies_nonterminal_current=%" PRIu64 " assembly_owned_bytes_current=%" PRIu64 " assembly_owned_bytes_high_water=%" PRIu64
-		" assembly_owned_byte_limit=%u cache_saturation_total=%" PRIu64 " assembly_saturation_total=%" PRIu64,
+		" assembly_owned_byte_limit=%" PRIu64 " cache_saturation_total=%" PRIu64 " assembly_saturation_total=%" PRIu64,
 		assembly->nonterminal_current, assembly->owned_bytes_current,
-		assembly->owned_bytes_high_water, RESOLVER_REPLY_ASSEMBLY_BYTE_LIMIT,
+		assembly->owned_bytes_high_water, (uint64_t)RESOLVER_REPLY_ASSEMBLY_BYTE_LIMIT,
 		cache->saturation_total, assembly->saturation_total
 	);
 	listener_metrics_line_emit(runtime, &batch, log_level, &builder);

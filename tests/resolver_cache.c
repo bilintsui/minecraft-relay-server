@@ -22,6 +22,7 @@
 
 /* section: headers (project) */
 #include "resolver/cache.h"
+#include "resolver/cache_charge.h"
 #include "resolver/dns.h"
 
 /* section: defines */
@@ -339,7 +340,8 @@ static bool cache_test_metrics(void) {
 		"NULL cache metrics input was accepted or left output data behind");
 	CHECK(cache != NULL && resolver_cache_metrics_get(cache, &snapshot), "cache metrics state could not be created or read");
 	uint64_t baseline_bytes = snapshot.owned_bytes_current;
-	CHECK(baseline_bytes > 0 && snapshot.owned_bytes_high_water == baseline_bytes && snapshot.entries_current == 0 && snapshot.entries_high_water == 0, "initial cache metrics gauges were incorrect");
+	CHECK(baseline_bytes == sizeof(cache_charge_control) + RESOLVER_CACHE_ENTRY_LIMIT * sizeof(void *), "cache baseline charge changed");
+	CHECK(snapshot.owned_bytes_high_water == baseline_bytes && snapshot.entries_current == 0 && snapshot.entries_high_water == 0, "initial cache metrics gauges were incorrect");
 	CHECK(resolver_cache_entry_acquire(cache, "invalid.metrics.test", ns_t_txt, &entry) == RESOLVER_CACHE_ACQUIRE_BAD_ARGUMENT && entry == NULL, "invalid metrics query type was accepted");
 	cache_calloc_failures = 1;
 	CHECK(resolver_cache_entry_acquire(cache, "metrics.test", ns_t_a, &entry) == RESOLVER_CACHE_ACQUIRE_MEMORY && entry == NULL, "cache entry allocation failure was not reported");
@@ -519,7 +521,9 @@ static bool cache_test_positive_address(void) {
 	result.addresses[1].effective_ttl = 12;
 	CHECK(resolver_cache_entry_publish_address(entry, DNS_ADDRESS_LOOKUP_OK, &completed_at, &result) == RESOLVER_CACHE_PUBLISH_STORED, "address result was not stored");
 	CHECK(result.addresses == NULL && result.cnames == NULL && result.question_name[0] == '\0', "stored address result ownership was not transferred");
-	CHECK(cache_owned_bytes(cache) > empty_bytes, "stored address payload was not counted");
+	CHECK(empty_bytes == sizeof(cache_charge_control) + RESOLVER_CACHE_ENTRY_LIMIT * sizeof(void *) + sizeof(cache_charge_entry), "entry charge changed");
+	CHECK(cache_owned_bytes(cache) == empty_bytes + sizeof(cache_charge_payload) + 2 * sizeof(dns_address_record) + DNS_CNAME_DEPTH_LIMIT * sizeof(dns_cname_record),
+		"stored address payload omitted array or full CNAME charge");
 	const struct timespec fresh_now = { .tv_sec = 112, .tv_nsec = 320 };
 	const struct timespec expected_expiry = { .tv_sec = 112, .tv_nsec = 321 };
 	CHECK(resolver_cache_entry_view(entry, &fresh_now, &view) && view.status == RESOLVER_CACHE_VIEW_FRESH_POSITIVE && view.address_count == 2 && view.addresses != NULL, "fresh address view was invalid");

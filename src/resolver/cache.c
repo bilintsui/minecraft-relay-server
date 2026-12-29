@@ -17,6 +17,7 @@
 /* section: headers (project) */
 #include "../metrics.h"
 #include "../timeutil.h"
+#include "cache_charge.h"
 #include "util.h"
 
 /* section: headers (self) */
@@ -28,13 +29,6 @@
 #define RESOLVER_CACHE_HASH_PRIME	UINT64_C(1099511628211)
 
 /* section: types */
-typedef struct {
-	uint64_t entries_high_water;
-	uint64_t owned_bytes_high_water;
-	resolver_cache_metrics_query query[METRICS_QUERY_TYPE_COUNT];
-	uint64_t saturation_total;
-	metrics_histogram ttl[METRICS_RESOLVER_QUERY_TYPE_COUNT][METRICS_PAYLOAD_KIND_COUNT];
-} resolver_cache_metrics_state;
 typedef enum {
 	RESOLVER_CACHE_PAYLOAD_ADDRESS,
 	RESOLVER_CACHE_PAYLOAD_SRV
@@ -70,19 +64,6 @@ struct resolver_cache {
 };
 
 /* section: functions (local) */
-static bool resolver_cache_address_result_size(const dns_address_result *result, size_t *result_size) {
-	size_t size = sizeof(resolver_cache_payload);
-	size_t array_size;
-	if (!resolver_size_multiply(result->address_count, sizeof(*result->addresses), &array_size) || !resolver_size_add(&size, array_size)) {
-		return false;
-	}
-	if (result->cnames != NULL && (!resolver_size_multiply(DNS_CNAME_DEPTH_LIMIT, sizeof(*result->cnames), &array_size) || !resolver_size_add(&size, array_size))) {
-		return false;
-	}
-	*result_size = size;
-	return true;
-}
-
 static resolver_cache_entry *resolver_cache_entry_find(const resolver_cache *cache, const char *name, uint16_t query_type, uint64_t hash) {
 	size_t bucket_index = (size_t)(hash % cache->bucket_count);
 	for (resolver_cache_entry *entry = cache->buckets[bucket_index]; entry != NULL; entry = entry->next) {
@@ -338,17 +319,14 @@ static bool resolver_cache_address_result_validate(const resolver_cache_entry *e
 	return true;
 }
 
-static bool resolver_cache_srv_result_size(const dns_srv_result *result, size_t *result_size) {
-	size_t size = sizeof(resolver_cache_payload);
-	size_t array_size;
-	if (!resolver_size_multiply(result->record_count, sizeof(*result->records), &array_size) || !resolver_size_add(&size, array_size)) {
+static bool resolver_cache_result_size(uint16_t query_type, size_t cname_count, size_t record_count, size_t *size) {
+	size_t record_size = query_type == ns_t_srv ? sizeof(dns_srv_record) : sizeof(dns_address_record);
+	size_t bytes;
+	*size = sizeof(cache_charge_payload);
+	if (cname_count > 0 && (!resolver_size_multiply(DNS_CNAME_DEPTH_LIMIT, sizeof(dns_cname_record), &bytes) || !resolver_size_add(size, bytes))) {
 		return false;
 	}
-	if (result->cnames != NULL && (!resolver_size_multiply(DNS_CNAME_DEPTH_LIMIT, sizeof(*result->cnames), &array_size) || !resolver_size_add(&size, array_size))) {
-		return false;
-	}
-	*result_size = size;
-	return true;
+	return resolver_size_multiply(record_count, record_size, &bytes) && resolver_size_add(size, bytes);
 }
 
 static bool resolver_cache_srv_result_validate(const resolver_cache_entry *entry, dns_srv_lookup_status lookup_status, const dns_srv_result *result, uint32_t *ttl, resolver_cache_view_status *view_status) {
@@ -390,7 +368,7 @@ resolver_cache *resolver_cache_create(void) {
 	}
 	size_t bucket_bytes;
 	if (!resolver_size_multiply((size_t)RESOLVER_CACHE_ENTRY_LIMIT, sizeof(resolver_cache_entry *), &bucket_bytes)
-		|| sizeof(resolver_cache) > (size_t)RESOLVER_CACHE_OWNED_BYTE_LIMIT || bucket_bytes > (size_t)RESOLVER_CACHE_OWNED_BYTE_LIMIT - sizeof(resolver_cache)) {
+		|| sizeof(cache_charge_control) > (size_t)RESOLVER_CACHE_OWNED_BYTE_LIMIT || bucket_bytes > (size_t)RESOLVER_CACHE_OWNED_BYTE_LIMIT - sizeof(cache_charge_control)) {
 		return NULL;
 	}
 	resolver_cache *cache = calloc(1, sizeof(*cache));
@@ -404,7 +382,7 @@ resolver_cache *resolver_cache_create(void) {
 	}
 	cache->bucket_count = (size_t)RESOLVER_CACHE_ENTRY_LIMIT;
 	cache->next_entry_id = 1;
-	cache->owned_bytes = sizeof(*cache) + bucket_bytes;
+	cache->owned_bytes = sizeof(cache_charge_control) + bucket_bytes;
 	cache->metrics.owned_bytes_high_water = cache->owned_bytes;
 	return cache;
 }
@@ -457,7 +435,7 @@ resolver_cache_acquire_status resolver_cache_entry_acquire(resolver_cache *cache
 		resolver_cache_metrics_increment(cache, &cache->metrics.query[metrics_query].acquire_id_limit);
 		return RESOLVER_CACHE_ACQUIRE_LIMIT;
 	}
-	if (sizeof(*entry) > (size_t)RESOLVER_CACHE_OWNED_BYTE_LIMIT || cache->owned_bytes > (size_t)RESOLVER_CACHE_OWNED_BYTE_LIMIT - sizeof(*entry)) {
+	if (sizeof(cache_charge_entry) > (size_t)RESOLVER_CACHE_OWNED_BYTE_LIMIT || cache->owned_bytes > (size_t)RESOLVER_CACHE_OWNED_BYTE_LIMIT - sizeof(cache_charge_entry)) {
 		resolver_cache_metrics_increment(cache, &cache->metrics.query[metrics_query].acquire_owned_byte_limit);
 		return RESOLVER_CACHE_ACQUIRE_LIMIT;
 	}
@@ -476,7 +454,7 @@ resolver_cache_acquire_status resolver_cache_entry_acquire(resolver_cache *cache
 	entry->next = cache->buckets[bucket_index];
 	cache->buckets[bucket_index] = entry;
 	cache->entry_count++;
-	cache->owned_bytes += sizeof(*entry);
+	cache->owned_bytes += sizeof(cache_charge_entry);
 	metrics_high_water_update(&cache->metrics.entries_high_water, cache->entry_count);
 	metrics_high_water_update(&cache->metrics.owned_bytes_high_water, cache->owned_bytes);
 	cache->next_entry_id = cache->next_entry_id == UINT64_MAX ? 0 : cache->next_entry_id + 1;
@@ -527,7 +505,7 @@ resolver_cache_publish_status resolver_cache_entry_publish_address(resolver_cach
 	}
 	resolver_cache_metrics_value_record(cache, metrics_query, view_status, ttl);
 	size_t result_size;
-	if (!resolver_cache_address_result_size(result, &result_size)) {
+	if (!resolver_cache_result_size(entry->query_type, result->cname_count, result->address_count, &result_size)) {
 		resolver_cache_metrics_increment(cache, &cache->metrics.query[metrics_query].publish_limit_result_bytes);
 		resolver_cache_metrics_publication_record(cache, metrics_query, RESOLVER_CACHE_PUBLISH_LIMIT);
 		return RESOLVER_CACHE_PUBLISH_LIMIT;
@@ -555,7 +533,7 @@ resolver_cache_publish_status resolver_cache_entry_publish_srv(resolver_cache_en
 	}
 	resolver_cache_metrics_value_record(cache, metrics_query, view_status, ttl);
 	size_t result_size;
-	if (!resolver_cache_srv_result_size(result, &result_size)) {
+	if (!resolver_cache_result_size(entry->query_type, result->cname_count, result->record_count, &result_size)) {
 		resolver_cache_metrics_increment(cache, &cache->metrics.query[metrics_query].publish_limit_result_bytes);
 		resolver_cache_metrics_publication_record(cache, metrics_query, RESOLVER_CACHE_PUBLISH_LIMIT);
 		return RESOLVER_CACHE_PUBLISH_LIMIT;
@@ -587,8 +565,8 @@ void resolver_cache_entry_release(resolver_cache_entry *entry) {
 		*link = entry->next;
 	}
 	resolver_cache_entry_payload_clear(entry);
-	if (cache->owned_bytes >= sizeof(*entry)) {
-		cache->owned_bytes -= sizeof(*entry);
+	if (cache->owned_bytes >= sizeof(cache_charge_entry)) {
+		cache->owned_bytes -= sizeof(cache_charge_entry);
 	} else {
 		cache->owned_bytes = 0;
 	}
@@ -693,12 +671,7 @@ resolver_cache_result_fit resolver_cache_result_classify(uint16_t query_type, si
 		|| ((query_type == ns_t_a || query_type == ns_t_aaaa) && record_count > DNS_ADDRESS_RECORD_LIMIT) || (query_type == ns_t_srv && record_count > DNS_SRV_RECORD_LIMIT)) {
 		return RESOLVER_CACHE_RESULT_FIT_SHAPE;
 	}
-	size_t size = sizeof(resolver_cache_payload);
-	size_t array_size;
-	if (cname_count > 0 && (!resolver_size_multiply(DNS_CNAME_DEPTH_LIMIT, sizeof(dns_cname_record), &array_size) || !resolver_size_add(&size, array_size))) {
-		return RESOLVER_CACHE_RESULT_FIT_BYTES;
-	}
-	size_t record_size = query_type == ns_t_srv ? sizeof(dns_srv_record) : sizeof(dns_address_record);
-	return resolver_size_multiply(record_count, record_size, &array_size) && resolver_size_add(&size, array_size) && size <= (size_t)RESOLVER_CACHE_RESULT_BYTE_LIMIT
+	size_t size;
+	return resolver_cache_result_size(query_type, cname_count, record_count, &size) && size <= (size_t)RESOLVER_CACHE_RESULT_BYTE_LIMIT
 		? RESOLVER_CACHE_RESULT_FIT_OK : RESOLVER_CACHE_RESULT_FIT_BYTES;
 }

@@ -31,6 +31,12 @@
 #define RESOLVER_CACHE_RESULT_BYTE_LIMIT	(256U * 1024U)
 #endif
 
+/* Check build overrides before any conversion to size_t, including fixed-size array bounds in the scheduler. */
+#if RESOLVER_CACHE_ENTRY_LIMIT <= 0 || RESOLVER_CACHE_ENTRY_LIMIT > SIZE_MAX || RESOLVER_CACHE_OWNED_BYTE_LIMIT <= 0 || RESOLVER_CACHE_OWNED_BYTE_LIMIT > SIZE_MAX \
+	|| RESOLVER_CACHE_RESULT_BYTE_LIMIT <= 0 || RESOLVER_CACHE_RESULT_BYTE_LIMIT > SIZE_MAX
+#error Invalid DNS cache limits
+#endif
+
 /* section: types */
 typedef struct resolver_cache resolver_cache;
 typedef enum {
