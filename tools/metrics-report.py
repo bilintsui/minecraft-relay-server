@@ -145,6 +145,8 @@ WORKER_DST = re.compile(
     r"(?:, attempts: (?P<attempts>[1-9][0-9]{0,2}), connect_ms: (?P<connect_ms>[0-9]{1,20})(?:, srv_targets: (?P<srv_targets>[1-9][0-9]{0,2}))?)?)?)?)?")
 LEGACY_DST = re.compile(r"(?P<dst>.*):(?P<dst_port>[0-9]{1,5})")
 WORKER_ROUTE_STATUSES = ("accept", "reject_dstnoresolve", "reject_dstnoconnect", "reject_seedoverflow")
+# The worker measures microseconds and reserves UINT64_MAX for a missing time sample.
+RELAY_LIMITS = {"relay_ms": (MAX_U64 - 1) // 1000, "bytes_to_client": MAX_U64, "bytes_to_upstream": MAX_U64}
 WORKER_LOG_FIELDS = {
     **{status: (WORKER_TYPE + WORKER_VHOST, r", username: .*") for status in WORKER_ROUTE_STATUSES},
     "reject_vhostinvalid": (WORKER_TYPE + WORKER_VHOST, r", username: .*"),
@@ -153,7 +155,8 @@ WORKER_LOG_FIELDS = {
     "reject_unidentproto": ("", ""),
     "disconnect": (WORKER_TYPE, r", reason: (?P<reason>closed|idle|error)(?:, errno: (?P<errno>E[A-Z0-9_]+|[1-9][0-9]{0,9}))?"
                    r"(?:, side: (?P<side>client|upstream))?(?:, operation: (?P<operation>validate|clock_gettime|fcntl|poll|poll_event|recv|send|shutdown))?"
-                   r"(?:, read_eof: (?P<read_eof>true|false))?(?:, pending_bytes: (?P<pending_bytes>[0-9]{1,20}))?"),
+                   r"(?:, read_eof: (?P<read_eof>true|false))?(?:, pending_bytes: (?P<pending_bytes>[0-9]{1,20}))?"
+                   r"(?:(?:, relay_ms: (?P<relay_ms>[0-9]{1,20}))?, bytes_to_client: (?P<bytes_to_client>[0-9]{1,20}), bytes_to_upstream: (?P<bytes_to_upstream>[0-9]{1,20}))?"),
     "worker_exit": ("", r", (?:signal: (?P<signal>SIG[A-Z0-9]+|[1-9][0-9]{0,2})|exit_code: (?P<exit_code>[0-9]{1,3})|reason: (?P<reason>unknown))"),
 }
 LEGACY_LOGIN_BOUNDARY = re.compile(
@@ -1061,6 +1064,11 @@ def parse_worker_record(setup, identity, status, suffix, split):
         fields["read_eof"] = fields["read_eof"] == "true"
     if fields.get("pending_bytes") is not None:
         fields["pending_bytes"] = int(fields["pending_bytes"])
+    for key, limit in RELAY_LIMITS.items():
+        if fields.get(key) is not None:
+            fields[key] = int(fields[key])
+            if fields[key] > limit:
+                raise ValueError("invalid_session_fields")
     if fields.get("exit_code") is not None:
         fields["exit_code"] = int(fields["exit_code"])
         if fields["exit_code"] > 255:
@@ -1101,6 +1109,21 @@ def valid_session_level(level, status, fields):
         return level in (b"INFO", b"WARN")
     informational = status == "accept" or (status == "disconnect" and fields["reason"] != "error") or (status == "worker_exit" and fields.get("exit_code") == 0)
     return level == (b"INFO" if informational else b"WARN")
+
+
+def record_session_relay(counts, row):
+    if row["relay_ms"] is not None:
+        counts["relay_samples"] += 1
+        counts["relay_sum_ms"] += row["relay_ms"]
+    if row["bytes_to_client"] is not None:
+        counts["byte_samples"] += 1
+        counts["bytes_to_client"] += row["bytes_to_client"]
+        counts["bytes_to_upstream"] += row["bytes_to_upstream"]
+
+
+def session_relay_totals(counts):
+    return {"relay_samples": counts["relay_samples"], "relay_sum_ms": counts.get("relay_sum_ms"), "byte_samples": counts["byte_samples"],
+            "bytes_to_client": counts.get("bytes_to_client"), "bytes_to_upstream": counts.get("bytes_to_upstream")}
 
 
 class SessionReport(Diagnostics):
@@ -1198,7 +1221,7 @@ class SessionReport(Diagnostics):
                 "errno": terminal.fields.get("errno") if terminal else None, "worker_exit_time": worker_exit.time if worker_exit else None,
                 "worker_signal": exit_fields.get("signal"), "worker_exit_code": exit_fields.get("exit_code"), "worker_exit_reason": exit_fields.get("reason"),
                 **{key: connection_fields.get(key) for key in ("src_family", "peer_family", "dst", "dst_port", "dst_ip", "dst_family", "dst_candidates", "attempts", "connect_ms", "srv_targets")},
-                **{key: end_fields.get(key) for key in ("side", "operation", "read_eof", "pending_bytes")}}
+                **{key: end_fields.get(key) for key in ("side", "operation", "read_eof", "pending_bytes", *RELAY_LIMITS)}}
 
     def result(self):
         rows = [self.session_row(session_id, session) for session_id, session in self.sessions.items() if not session.conflicting]
@@ -1210,7 +1233,9 @@ class SessionReport(Diagnostics):
             groups["vhost"] = {}
         destinations = {}
         durations = []
+        relay = Counter()
         for row in rows:
+            record_session_relay(relay, row)
             coverage = row["coverage"]
             self.counts[coverage] += 1
             if row["end_status"]:
@@ -1232,7 +1257,7 @@ class SessionReport(Diagnostics):
             details = {"by_vhost": [{"vhost": key, **counts} for key, counts in groups["vhost"].items()], "sessions": rows}
         return {"report_schema": 1, "mode": "sessions", "ok": not self.errors, "counts": dict(self.counts),
                 "errors": dict(self.errors), "warnings": dict(self.warnings), "issue_examples": self.examples,
-                "end_statuses": dict(end_statuses), "disconnect_reasons": dict(disconnect_reasons),
+                "end_statuses": dict(end_statuses), "disconnect_reasons": dict(disconnect_reasons), "relay": session_relay_totals(relay),
                 "duration_seconds": {"samples": len(durations), "min": min(durations, default=None),
                                      "mean": sum(durations) / len(durations) if durations else None, "max": max(durations, default=None)},
                 "by_destination_family": [{"dst_candidates": candidates, "dst_family": family, **counts} for (candidates, family), counts in sorted(destinations.items())],
@@ -1244,6 +1269,7 @@ def backend_groups(sessions):
     for row in sessions:
         endpoint = (row["dst"], row["dst_port"]) if row["dst"] and row["dst"] != "[REDACTED]" else (None, None)
         counts = groups.setdefault(endpoint, Counter())
+        record_session_relay(counts, row)
         counts[row["coverage"]] += 1
         end = row["end_status"] or ""
         counts["rejected"] += end.startswith("reject_")
@@ -1265,7 +1291,7 @@ def backend_groups(sessions):
                "paired": counts["paired"], "accept_only": counts["accept_only"], "end_only": counts["end_only"], "rejected": counts["rejected"],
                "connected": families + counts["family_unknown"], "ipv4": counts["ipv4"] if families else None, "ipv6": counts["ipv6"] if families else None,
                "family_unknown": counts["family_unknown"], "attempts_reported": counts["attempts_reported"], "multi_attempt": counts.get("multi_attempt"),
-               "srv_targets_reported": counts["srv_targets_reported"], "srv_failover_ok": counts.get("srv_failover_ok")}
+               "srv_targets_reported": counts["srv_targets_reported"], "srv_failover_ok": counts.get("srv_failover_ok"), **session_relay_totals(counts)}
 
 
 def expand_inputs(paths, log_name):
@@ -1518,6 +1544,12 @@ def session_csv_rows(result):
         yield {**row, **escaped}
 
 
+def format_session_relay(totals):
+    elapsed = "{} ms".format(totals["relay_sum_ms"]) if totals["relay_samples"] else "N/A"
+    fields = {key: value if value is not None else "N/A" for key, value in totals.items()}
+    return "Relay time={} (n={relay_samples}), bytes to client={bytes_to_client}, bytes to upstream={bytes_to_upstream} (n={byte_samples})".format(elapsed, **fields)
+
+
 def print_backend_groups(groups):
     print("Long sessions by backend")
     for row in groups:
@@ -1530,6 +1562,7 @@ def print_backend_groups(groups):
         print("  {}  sessions={sessions}, accepted={accepted}, paired={paired}, accept-only={accept_only}, end-only={end_only}, rejected={rejected}".format(label, **fields))
         print("    TCP connected={connected} (IPv4={ipv4}, IPv6={ipv6}, unknown={family_unknown}), "
               "multi-attempt={multi_attempt} (n={attempts_reported}), SRV failover OK={srv_failover_ok} (n={srv_targets_reported})".format(**fields))
+        print("    " + format_session_relay(row))
 
 
 def print_session_summary(result):
@@ -1544,6 +1577,7 @@ def print_session_summary(result):
         print("Accept-to-disconnect wall time: {samples} samples, min={min}s, mean={mean:.1f}s, max={max}s".format(**stats))
     else:
         print("Accept-to-disconnect wall time: unavailable")
+    print(format_session_relay(result["relay"]))
     if result["by_destination_family"]:
         print("Backend candidates and selected family")
         for row in result["by_destination_family"]:

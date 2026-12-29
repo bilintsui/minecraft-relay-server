@@ -13,6 +13,7 @@ import tempfile
 import zlib
 
 
+MAX_U64 = (1 << 64) - 1
 LOG_PREFIX = re.compile(rb"\[[^\]\r\n]*\] \[(?P<level>CRIT|WARN|INFO)\] ")
 ACCESS_PREFIX = re.compile(rb"(?:\[[^\]\r\n]*\][ \t]*)*(?:src:|peer:)")
 ENDPOINT = rb"[^,]*(?:,(?! )[^,]*)*"
@@ -41,7 +42,8 @@ TERMINAL_STATUS = re.compile(
 TERMINAL_FIELDS = {
     b"disconnect": (rb", reason: (?:closed|idle|(?P<error>error)(?:, errno: (?:E[A-Z0-9_]+|[1-9][0-9]{0,9}))?"
                     rb"(?:, side: (?:client|upstream))?(?:, operation: (?:validate|clock_gettime|fcntl|poll|poll_event|recv|send|shutdown))?"
-                    rb"(?:, read_eof: (?:true|false))?(?:, pending_bytes: [0-9]{1,20})?)"),
+                    rb"(?:, read_eof: (?:true|false))?(?:, pending_bytes: [0-9]{1,20})?)"
+                    rb"(?:(?:, relay_ms: (?P<relay_ms>[0-9]{1,20}))?, bytes_to_client: (?P<bytes_to_client>[0-9]{1,20}), bytes_to_upstream: (?P<bytes_to_upstream>[0-9]{1,20}))?"),
     b"worker_exit": rb", (?:signal: (?P<signal>SIG[A-Z0-9]+|[1-9][0-9]{0,2})|exit_code: (?P<exit_code>[0-9]{1,3})|reason: unknown)",
 }
 ROUTE_STATUSES = {b"accept", b"reject_dstnoresolve", b"reject_dstnoconnect", b"reject_seedoverflow"}
@@ -125,7 +127,7 @@ def destination_fields(line, start, end, status, split):
             return None
         if match["dial"]:
             targets = int(match["targets"] or b"1")
-            if unresolved or int(match["ms"]) >= 1 << 64 or not targets <= int(match["attempts"]) <= min(128, 4 * targets):
+            if unresolved or int(match["ms"]) > MAX_U64 or not targets <= int(match["attempts"]) <= min(128, 4 * targets):
                 return None
         end = match.end("name")
     kind = b"IP" if parse_address(line[start:end]) is not None else b"BACKEND"
@@ -190,8 +192,13 @@ def status_fields(line, start, level, split):
     raise ValueError("unrecognized access record")
 
 
-def valid_ending_level(level, status, fields):
+def valid_ending(level, status, fields):
     if status == b"disconnect":
+        # The worker reports microseconds and reserves UINT64_MAX for a missing sample.
+        if fields["relay_ms"] is not None and int(fields["relay_ms"]) > (MAX_U64 - 1) // 1000:
+            return False
+        if fields["bytes_to_client"] is not None and (int(fields["bytes_to_client"]) > MAX_U64 or int(fields["bytes_to_upstream"]) > MAX_U64):
+            return False
         return level == (b"WARN" if fields["error"] else b"INFO")
     if fields["signal"] in (b"SIGINT", b"SIGTERM", b"2", b"15"):
         return level in (b"INFO", b"WARN")
@@ -209,7 +216,7 @@ def access_details(line, start, level, split, inspect_all):
         has_type = terminal["kind"] is not None
         fields = re.fullmatch(TERMINAL_FIELDS[status], line[terminal.end():])
         if (has_type != (status == b"disconnect") or re.fullmatch(WORKER_IDENTITY, terminal["identity"]) is None
-                or fields is None or not valid_ending_level(level, status, fields)):
+                or fields is None or not valid_ending(level, status, fields)):
             raise ValueError("unrecognized session ending")
         return status, []
     if level == b"WARN":

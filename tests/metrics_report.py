@@ -1188,6 +1188,85 @@ class MetricsReportTests(unittest.TestCase):
         self.assertIsNone(legacy["dst_family"])
         self.assertIsNone(legacy["dst_ip"])
 
+    def test_session_relay_stats_survive_rotation_redaction_and_reversed_clock(self):
+        accepted = backend_record(SESSION)
+        source = "src: 192.0.2.10, src_port: 51024, src_family: ipv4"
+        ending = (", reason: error, errno: EPIPE, side: client, operation: send, read_eof: true, pending_bytes: 219"
+                  ", relay_ms: 10234, bytes_to_client: 1853421, bytes_to_upstream: 32847")
+        closed = worker_record("disconnect", ", type: game", ending, level="WARN", time="2026-12-07 14:59:59 UTC+08:00", source=source)
+        masked = subprocess.run([sys.executable, str(ROOT / "tools" / "redact-accept-log.py"), "-"], input=accepted + closed, stdout=subprocess.PIPE, check=True).stdout
+        self.assertNotIn(b"192.0.2.10", masked)
+        first, last = masked.splitlines(keepends=True)
+        old = self.root / "access.log.1.gz"
+        active = self.root / "access.log"
+        old.write_bytes(gzip.compress(first))
+        active.write_bytes(last + last)
+        result = self.run_tool(paths=[active, old], extra=("--sessions",))
+        self.assertEqual(result["counts"]["duplicate_lines"], 1)
+        self.assertEqual(result["warnings"], {"session_clock_reversed": 1})
+        row, = result["sessions"]
+        self.assertIsNone(row["duration_seconds"])
+        self.assertEqual((row["errno"], row["pending_bytes"], row["relay_ms"], row["bytes_to_client"], row["bytes_to_upstream"]), ("EPIPE", 219, 10234, 1853421, 32847))
+        self.assertEqual(result["relay"], {"relay_samples": 1, "relay_sum_ms": 10234, "byte_samples": 1, "bytes_to_client": 1853421, "bytes_to_upstream": 32847})
+        text = self.run_tool(masked, format="text", extra=("--sessions",)).stdout
+        self.assertIn(b"Relay time=10234 ms (n=1), bytes to client=1853421, bytes to upstream=32847 (n=1)", text)
+
+    def test_session_relay_stats_distinguish_missing_zero_and_partial_coverage(self):
+        zeros = ", relay_ms: 0, bytes_to_client: 0, bytes_to_upstream: 0"
+        maximum = ", bytes_to_client: 18446744073709551615, bytes_to_upstream: 1"
+        data = (worker_record("disconnect", ", type: transfer", ", reason: closed" + zeros)
+                + worker_record("disconnect", ", type: game", ", reason: idle" + maximum, session=NEXT_SESSION)
+                + worker_record("disconnect", ", type: game", ", reason: closed", session=SESSION + "1")
+                + worker_record("worker_exit", suffix=", exit_code: 0", session=SESSION + "2")
+                + backend_record(SESSION + "3", status="reject_seedoverflow")
+                + backend_record(SESSION + "4"))
+        report = self.run_tool(data, extra=("--sessions",))
+        self.assertEqual(report["relay"], {"relay_samples": 1, "relay_sum_ms": 0, "byte_samples": 2, "bytes_to_client": REPORT.MAX_U64, "bytes_to_upstream": 1})
+        self.assertEqual([s["relay_ms"] for s in report["sessions"]], [0, None, None, None, None, None])
+        self.assertEqual(report["sessions"][0]["coverage"], "end_only")
+        csv_data = self.run_tool(data, extra=("--sessions",), format="csv").stdout
+        rows = list(csv.DictReader(io.StringIO(csv_data.decode())))
+        self.assertEqual([(r["relay_ms"], r["bytes_to_client"], r["bytes_to_upstream"]) for r in rows],
+                         [("0", "0", "0"), ("", str(REPORT.MAX_U64), "1")] + [("", "", "")] * 4)
+        unknown, known = self.run_tool(data, extra=("--sessions", "--by-backend"))["by_backend"]
+        self.assertIsNone(unknown["dst"])
+        self.assertEqual({k: unknown[k] for k in report["relay"]}, report["relay"])
+        self.assertEqual((known["byte_samples"], known["bytes_to_client"], known["bytes_to_upstream"]), (0, None, None))
+
+    def test_session_backend_relay_stats_count_each_valid_measurement_once(self):
+        options = ("--sessions", "--by-backend")
+        first = worker_record("disconnect", ", type: game", ", reason: closed, relay_ms: 18446744073709551, bytes_to_client: 3, bytes_to_upstream: 18446744073709551615")
+        second = worker_record("disconnect", ", type: transfer", ", reason: idle, relay_ms: 10, bytes_to_client: 4, bytes_to_upstream: 1", session=NEXT_SESSION)
+        data = (backend_record(SESSION) + first + first + backend_record(NEXT_SESSION, kind="transfer") + second
+                + backend_record(SESSION + "1") + worker_record("disconnect", ", type: game", ", reason: closed, bytes_to_client: 5, bytes_to_upstream: 2", session=SESSION + "1")
+                + backend_record(SESSION + "2", port=25566) + worker_record("disconnect", ", type: game", ", reason: closed", session=SESSION + "2"))
+        result = self.run_tool(data, extra=options)
+        self.assertEqual(result["relay"], {"relay_samples": 2, "relay_sum_ms": 18446744073709561, "byte_samples": 3, "bytes_to_client": 12, "bytes_to_upstream": REPORT.MAX_U64 + 3})
+        first_group, old_group = result["by_backend"]
+        self.assertEqual({k: first_group[k] for k in result["relay"]}, result["relay"])
+        self.assertEqual((old_group["relay_samples"], old_group["relay_sum_ms"], old_group["byte_samples"], old_group["bytes_to_client"]), (0, None, 0, None))
+        text = self.run_tool(data, extra=options, format="text").stdout
+        self.assertIn(b"Relay time=N/A (n=0), bytes to client=N/A, bytes to upstream=N/A (n=0)", text)
+        csv_data = self.run_tool(data, extra=options, format="csv").stdout
+        rows = list(csv.DictReader(io.StringIO(csv_data.decode())))
+        self.assertEqual([(r["relay_samples"], r["relay_sum_ms"], r["byte_samples"], r["bytes_to_client"]) for r in rows], [("2", "18446744073709561", "3", "12"), ("0", "", "0", "")])
+        conflict = self.run_tool(data + first.replace(b"to_client: 3", b"to_client: 6"), extra=options, expected=1)
+        self.assertEqual(conflict["errors"], {"conflicting_session_records": 1})
+        self.assertEqual(conflict["relay"], {"relay_samples": 1, "relay_sum_ms": 10, "byte_samples": 2, "bytes_to_client": 9, "bytes_to_upstream": 3})
+
+    def test_session_relay_stats_reject_invalid_suffixes(self):
+        pair = ", bytes_to_client: 1, bytes_to_upstream: 2"
+        for suffix in (", relay_ms: 5", ", bytes_to_client: 0", ", bytes_to_upstream: 3", ", relay_ms: -1" + pair, ", relay_ms: 18446744073709552" + pair,
+                       pair + pair, pair + ", relay_ms: 1", ", bytes_to_client: 18446744073709551616, bytes_to_upstream: 0",
+                       ", bytes_to_upstream: 0, bytes_to_client: 1", ", bytes_to_client: 0, bytes_to_upstream: 18446744073709551616"):
+            with self.subTest(suffix=suffix):
+                report = REPORT.SessionReport(1)
+                line = worker_record("disconnect", ", type: game", ", reason: closed" + suffix)
+                report.consume(line, {"input": "fixture", "line": 1}, len(line))
+                self.assertEqual(report.errors, {"invalid_session_fields": 1})
+        result = self.run_tool(worker_record("worker_exit", suffix=", exit_code: 0" + pair), extra=("--sessions",), expected=1)
+        self.assertEqual(result["errors"], {"invalid_session_fields": 1, "no_sessions": 1})
+
     def test_session_backend_counts_sessions_once_across_reload_and_rotation(self):
         options = ("--sessions", "--by-backend")
         first = backend_record(SESSION, attempts=2, family="ipv6")
@@ -1206,7 +1285,8 @@ class MetricsReportTests(unittest.TestCase):
         group, single = report["by_backend"]
         self.assertEqual(group, {"dst": "play.example", "dst_port": 25565, "sessions": 3, "accepted": 2, "paired": 1, "accept_only": 1, "end_only": 1,
                                  "rejected": 1, "connected": 2, "ipv4": 1, "ipv6": 1, "family_unknown": 0, "attempts_reported": 3,
-                                 "multi_attempt": 3, "srv_targets_reported": 2, "srv_failover_ok": 1})
+                                 "multi_attempt": 3, "srv_targets_reported": 2, "srv_failover_ok": 1, "relay_samples": 0, "relay_sum_ms": None,
+                                 "byte_samples": 0, "bytes_to_client": None, "bytes_to_upstream": None})
         self.assertEqual((single["dst_port"], single["multi_attempt"], single["srv_failover_ok"]), (25566, 0, 0))
         self.assertEqual(sum(row["sessions"] for row in report["by_backend"]), report["counts"]["sessions"])
 

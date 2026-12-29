@@ -152,6 +152,46 @@ class RedactAcceptLogTests(unittest.TestCase):
         self.assertEqual(self.run_tool(original).stdout, expected)
         self.assertEqual(self.run_tool(expected).stdout, expected)
 
+    def test_preserves_session_relay_statistics(self):
+        peer = b"peer: 2001:db8::1, peer_port: 41234, peer_family: ipv6, proxy: accepted_trusted, "
+        source = peer + b"src: 192.0.2.14, src_port: 51024, src_family: ipv4, type: transfer" + WORKER + b", status: disconnect, reason: "
+        records = (
+            INFO + source + b"closed, relay_ms: 0, bytes_to_client: 0, bytes_to_upstream: 0\n",
+            INFO + source + b"idle, bytes_to_client: 18446744073709551615, bytes_to_upstream: 0\n",
+            WARN + source + b"error, errno: EPIPE, side: client, operation: send, read_eof: true, pending_bytes: 219"
+            b", relay_ms: 18446744073709551, bytes_to_client: 1234, bytes_to_upstream: 18446744073709551615\n",
+        )
+        raw = b"".join(records)
+        masked = raw.replace(b"192.0.2.14", b"[REDACTED]")
+        self.assertEqual(self.run_tool(raw).stdout, masked.replace(b"2001:db8::1", b"[REDACTED]"))
+        options = ("--scope", "all", "--mask", "indexed", "--keep-client-ips", "--redact-ip", "192.0.2.14")
+        expected = masked.replace(b"2001:db8::1", b"[PEER-1]")
+        self.assertEqual(self.run_tool(gzip.compress(raw), options=options).stdout, expected)
+        self.assertEqual(self.run_tool(expected, options=options).stdout, expected)
+
+    def test_invalid_relay_statistics_stop_all_output(self):
+        source = INFO + b"src: 192.0.2.14:51024"
+        closed = source + b", type: game" + WORKER + b", status: disconnect, reason: closed"
+        counters = b", bytes_to_client: 1, bytes_to_upstream: 2"
+        invalid = (
+            closed + b", relay_ms: 1",
+            closed + b", bytes_to_client: 1",
+            closed + b", bytes_to_upstream: 2",
+            closed + b", bytes_to_upstream: 2, bytes_to_client: 1",
+            closed + counters + b", relay_ms: 1",
+            closed + counters + counters,
+            closed + b", relay_ms: -1" + counters,
+            closed + b", relay_ms: 18446744073709552" + counters,
+            closed + b", bytes_to_client: 18446744073709551616, bytes_to_upstream: 0",
+            closed + b", bytes_to_client: 0, bytes_to_upstream: 18446744073709551616",
+            source + WORKER + b", status: worker_exit, exit_code: 0" + counters,
+        )
+        for record in invalid:
+            with self.subTest(record=record):
+                result = self.run_tool(INFO + ROUTE + WORKER + ACCEPT + record + b"\n", expected=1)
+                self.assertEqual(result.stdout, b"")
+                self.assertIn(b"line 2: unrecognized session ending", result.stderr)
+
     def test_redacts_post_connect_rejections_as_standalone_records(self):
         seed = ACCEPT.replace(b"status: accept", b"status: reject_seedoverflow")
         rewrite = ACCEPT.replace(b"status: accept", b"status: reject_rewritefailed")
