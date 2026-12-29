@@ -63,6 +63,8 @@ typedef struct listener_context {
 	resolver_cache_diagnostics dns_diagnostics;
 	uint64_t dns_reservation_logged;
 	struct timespec dns_reservation_at;
+	uint64_t dns_discard_logged;
+	struct timespec dns_discard_at;
 	uint64_t generation_next_identity;
 	route_generation_registry *generations;
 	hosts_table *hosts;

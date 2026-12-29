@@ -29,6 +29,7 @@ REQUIRED_TESTS = {
     "resolver_cache_fork",
     "resolver_cache_model",
     "resolver_cache_pool",
+    "resolver_cache_reclaim",
     "resolver_refresh",
     "session_logging",
     "srv_failover",

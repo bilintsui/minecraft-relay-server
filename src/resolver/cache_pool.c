@@ -65,6 +65,17 @@ static uint64_t *pool_bitmap(resolver_cache *cache) {
 	return (uint64_t *)(void *)(cache->slots + pool_slots());
 }
 
+static void pool_discard(resolver_cache *cache, size_t begin, size_t end) {
+	int saved_errno = errno;
+	if (madvise((unsigned char *)cache + begin * cache->page_size, (end - begin) * cache->page_size, MADV_DONTNEED) == -1 && cache->diagnostics != NULL) {
+		cache->diagnostics->discard_errno = errno;
+		if (cache->diagnostics->discard_failures != UINT64_MAX) {
+			cache->diagnostics->discard_failures++;
+		}
+	}
+	errno = saved_errno;
+}
+
 static size_t pool_length(size_t page_size) {
 	size_t length = offsetof(resolver_cache, slots);
 	size_t bytes;
@@ -77,6 +88,68 @@ static size_t pool_length(size_t page_size) {
 	}
 	size_t tail = length % page_size;
 	return !tail || resolver_size_add(&length, page_size - tail) ? length : 0;
+}
+
+/* Both edge slots count, even if just one byte of a live slot lies on this page. */
+static bool pool_page_empty(const uint64_t *bitmap, size_t page, size_t page_size) {
+	size_t offset = page * page_size - offsetof(resolver_cache, slots);
+	size_t first = offset / CACHE_POOL_STRIDE;
+	size_t last = (offset + page_size - 1) / CACHE_POOL_STRIDE;
+	size_t word = first / POOL_WORD_SLOTS;
+	uint64_t mask = UINT64_MAX << (first % POOL_WORD_SLOTS);
+	while (word < last / POOL_WORD_SLOTS) {
+		if ((bitmap[word++] & mask) != 0) {
+			return false;
+		}
+		mask = UINT64_MAX;
+	}
+	return (bitmap[word] & mask & (UINT64_MAX >> (POOL_WORD_SLOTS - 1 - last % POOL_WORD_SLOTS))) == 0;
+}
+
+static void pool_reclaim(resolver_cache *cache, const uint32_t *slots, size_t count) {
+	size_t page_size = cache->page_size;
+	size_t first_page = pool_ceil(offsetof(resolver_cache, slots), page_size);
+	size_t limit = (offsetof(resolver_cache, slots) + pool_slots() * CACHE_POOL_STRIDE) / page_size;
+	if (first_page >= limit) {
+		return;
+	}
+	/* Order the bounded release set, never the intervening slots. Most payloads are already in order. */
+	uint32_t ordered[CACHE_POOL_KEY_SLOTS];
+	for (size_t i = 0; i < count; i++) {
+		size_t j = i;
+		while (j > 0 && ordered[j - 1] > slots[i]) {
+			ordered[j] = ordered[j - 1];
+			j--;
+		}
+		ordered[j] = slots[i];
+	}
+	const uint64_t *bitmap = pool_bitmap(cache);
+	size_t begin = 0;
+	size_t end = 0;
+	for (size_t i = 0; i < count; i++) {
+		size_t offset = offsetof(resolver_cache, slots) + (size_t)(ordered[i] - 1) * CACHE_POOL_STRIDE;
+		size_t last = (offset + CACHE_POOL_STRIDE - 1) / page_size;
+		size_t page = offset / page_size;
+		if (page < first_page) {
+			page = first_page;
+		}
+		for (; page <= last && page < limit; page++) {
+			first_page = page + 1;
+			if (!pool_page_empty(bitmap, page, page_size)) {
+				continue;
+			}
+			if (page != end) {
+				if (end != 0) {
+					pool_discard(cache, begin, end);
+				}
+				begin = page;
+			}
+			end = page + 1;
+		}
+	}
+	if (end != 0) {
+		pool_discard(cache, begin, end);
+	}
 }
 
 /* section: functions (exported) */
@@ -153,6 +226,13 @@ void cache_pool_release(resolver_cache *cache, const uint32_t *slots, size_t cou
 		if (word < cache->free_word_hint) {
 			cache->free_word_hint = word;
 		}
+	}
+	/* Clear the entire set first so a page shared by several released slots is considered only once. */
+	while (count > 0) {
+		size_t batch = count < CACHE_POOL_KEY_SLOTS ? count : CACHE_POOL_KEY_SLOTS;
+		pool_reclaim(cache, slots, batch);
+		slots += batch;
+		count -= batch;
 	}
 }
 

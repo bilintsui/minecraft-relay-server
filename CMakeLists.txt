@@ -231,6 +231,14 @@ if(BUILD_TESTING)
 	target_include_directories(resolver_cache_pool_test PRIVATE src)
 	target_compile_definitions(resolver_cache_pool_test PRIVATE _GNU_SOURCE RESOLVER_CACHE_ENTRY_LIMIT=1)
 	add_test(NAME resolver_cache_pool COMMAND resolver_cache_pool_test)
+	add_executable(resolver_cache_reclaim_test
+		tests/resolver_cache_reclaim.c src/metrics.c src/timeutil.c ${RESOLVER_CACHE_SOURCES} ${RESOLVER_DNS_SOURCES}
+		src/resolver/util.c)
+	target_include_directories(resolver_cache_reclaim_test PRIVATE src)
+	target_compile_definitions(resolver_cache_reclaim_test PRIVATE _GNU_SOURCE)
+	target_link_libraries(resolver_cache_reclaim_test -lresolv)
+	set_target_properties(resolver_cache_reclaim_test PROPERTIES LINK_FLAGS "-Wl,--wrap=madvise")
+	add_test(NAME resolver_cache_reclaim COMMAND resolver_cache_reclaim_test)
 	add_executable(resolver_helper_test
 		tests/resolver_helper.c src/metrics.c src/process.c src/timeutil.c ${RESOLVER_CACHE_SOURCES} ${RESOLVER_DNS_SOURCES} src/resolver/helper.c
 		src/resolver/ipc.c src/resolver/ipc_assembly.c src/resolver/util.c)
@@ -476,6 +484,16 @@ if(BUILD_TESTING)
 		target_link_libraries(resolver_cache_pool_ubsan_test -fsanitize=undefined -fno-sanitize-recover=all)
 		add_test(NAME resolver_cache_pool_ubsan COMMAND resolver_cache_pool_ubsan_test)
 		set_tests_properties(resolver_cache_pool_ubsan PROPERTIES ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
+		add_executable(resolver_cache_reclaim_ubsan_test
+			tests/resolver_cache_reclaim.c src/metrics.c src/timeutil.c ${RESOLVER_CACHE_SOURCES} ${RESOLVER_DNS_SOURCES}
+			src/resolver/util.c)
+		target_include_directories(resolver_cache_reclaim_ubsan_test PRIVATE src)
+		target_compile_definitions(resolver_cache_reclaim_ubsan_test PRIVATE _GNU_SOURCE)
+		target_compile_options(resolver_cache_reclaim_ubsan_test PRIVATE -fsanitize=undefined -fno-sanitize-recover=all)
+		target_link_libraries(resolver_cache_reclaim_ubsan_test -fsanitize=undefined -fno-sanitize-recover=all -lresolv)
+		set_target_properties(resolver_cache_reclaim_ubsan_test PROPERTIES LINK_FLAGS "-Wl,--wrap=madvise")
+		add_test(NAME resolver_cache_reclaim_ubsan COMMAND resolver_cache_reclaim_ubsan_test)
+		set_tests_properties(resolver_cache_reclaim_ubsan PROPERTIES ENVIRONMENT "UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1")
 		add_executable(resolver_helper_ubsan_test
 			tests/resolver_helper.c src/metrics.c src/process.c src/timeutil.c ${RESOLVER_CACHE_SOURCES} ${RESOLVER_DNS_SOURCES} src/resolver/helper.c
 			src/resolver/ipc.c src/resolver/ipc_assembly.c src/resolver/util.c)

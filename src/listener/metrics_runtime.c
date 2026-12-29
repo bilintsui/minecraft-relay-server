@@ -34,6 +34,18 @@ static bool listener_metrics_aggregate_snapshot_get(const listener_context *cont
 		&& resolver_supervisor_metrics_get(context->resolver, &snapshot->supervisor);
 }
 
+static bool listener_metrics_cache_log_due(uint64_t total, uint64_t *logged, struct timespec *at, const struct timespec *now) {
+	struct timespec next;
+	if (total <= *logged || (now != NULL && *logged != 0 && (!timeutil_add_seconds(at, 10, &next) || timeutil_compare(now, &next) < 0))) {
+		return false;
+	}
+	*logged = total;
+	if (now != NULL) {
+		*at = *now;
+	}
+	return true;
+}
+
 static void listener_metrics_timer_failure(listener_context *context, int failure_errno, const char *log_filename, uint8_t log_level) {
 	listener_metrics_scheduler_failure_record(&context->metrics_runtime);
 	MKSYS_LOG(log_filename, log_level, MKSYS_LEVEL_WARNING, "Metrics timer disabled after an observation-subsystem failure: %s", strerror(failure_errno));
@@ -43,15 +55,13 @@ static void listener_metrics_timer_failure(listener_context *context, int failur
 /* A NULL timestamp flushes outstanding diagnostics during final teardown. */
 void listener_metrics_cache_diagnostics(listener_context *context, uint8_t level, const struct timespec *now) {
 	int saved_errno = errno;
-	struct timespec next;
-	uint64_t total = context->dns_diagnostics.reservation_failures;
-	if (total > context->dns_reservation_logged && (now == NULL || context->dns_reservation_logged == 0
-		|| (timeutil_add_seconds(&context->dns_reservation_at, 10, &next) && timeutil_compare(now, &next) >= 0))) {
-		MKSYS_LOG(context->log_filename, level, MKSYS_LEVEL_CRITICAL, "DNS cache slot reservation failed after admission (total=%ju).", (uintmax_t)total);
-		context->dns_reservation_logged = total;
-		if (now != NULL) {
-			context->dns_reservation_at = *now;
-		}
+	const resolver_cache_diagnostics *diag = &context->dns_diagnostics;
+	if (listener_metrics_cache_log_due(diag->reservation_failures, &context->dns_reservation_logged, &context->dns_reservation_at, now)) {
+		MKSYS_LOG(context->log_filename, level, MKSYS_LEVEL_CRITICAL, "DNS cache slot reservation failed after admission (total=%ju).", (uintmax_t)diag->reservation_failures);
+	}
+	if (listener_metrics_cache_log_due(diag->discard_failures, &context->dns_discard_logged, &context->dns_discard_at, now)) {
+		int failure = diag->discard_errno;
+		MKSYS_LOG(context->log_filename, level, MKSYS_LEVEL_WARNING, "Cannot discard unused DNS cache pages (total=%ju): %s", (uintmax_t)diag->discard_failures, strerror(failure));
 	}
 	errno = saved_errno;
 }
