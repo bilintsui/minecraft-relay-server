@@ -19,6 +19,7 @@
 /* section: headers (project) */
 #include "../config.h"
 #include "../network.h"
+#include "layout.h"
 
 /* section: headers (self) */
 #include "table.h"
@@ -41,6 +42,11 @@ typedef struct {
 	char *query_name;
 	bool srv;
 } route_destination;
+/* C99 equivalent of the alignment needed by each region. */
+typedef struct {
+	char prefix;
+	route_destination value;
+} route_destination_alignment;
 typedef struct {
 	route_activity *activity;
 	size_t hash_next;
@@ -53,6 +59,28 @@ typedef struct {
 	bool srv_failover;
 	char *vhost;
 } route_entry;
+typedef struct {
+	char prefix;
+	route_entry value;
+} route_entry_alignment;
+typedef struct {
+	char prefix;
+	size_t value;
+} route_index_alignment;
+typedef struct {
+	size_t capacity;
+	size_t count;
+	size_t destinations;
+	size_t entries;
+	size_t buckets;
+	size_t strings;
+	size_t bytes;
+} route_layout;
+typedef struct {
+	char *base;
+	size_t used;
+	size_t limit;
+} route_strings;
 struct route_table {
 	size_t references;
 	route_destination *destinations;
@@ -125,10 +153,8 @@ static size_t route_hash_vhost(const route_table *table, const char *vhost, size
 	return (size_t)(hash % table->route_count);
 }
 
-static char *route_name_create(const char *source, bool srv) {
-	if (source == NULL) {
-		return NULL;
-	}
+/* The sizing and writing passes use exactly the same name normalization. */
+static bool route_name_prepare(const char *source, bool srv, route_strings *strings, char **name) {
 	size_t source_size = strlen(source);
 	bool root_name = source_size == 1 && source[0] == '.';
 	if (source_size > 1 && source[source_size - 1] == '.' && source[source_size - 2] != '.') {
@@ -139,13 +165,16 @@ static char *route_name_create(const char *source, bool srv) {
 		source_size = 0;
 		prefix_size--;
 	}
-	if (source_size > SIZE_MAX - prefix_size - 1U) {
-		return NULL;
+	size_t offset = strings->used;
+	if (source_size > SIZE_MAX - prefix_size - 1U || prefix_size + source_size + 1U > strings->limit - offset) {
+		return false;
 	}
-	char *result = malloc(prefix_size + source_size + 1U);
-	if (result == NULL) {
-		return NULL;
+	strings->used += prefix_size + source_size + 1U;
+	if (strings->base == NULL) {
+		return true;
 	}
+	char *result = strings->base + offset;
+	*name = result;
 	if (prefix_size > 0) {
 		memcpy(result, ROUTE_TABLE_SRV_PREFIX, prefix_size);
 	}
@@ -154,47 +183,10 @@ static char *route_name_create(const char *source, bool srv) {
 		result[prefix_size + index] = character >= 'A' && character <= 'Z' ? (char)(character - 'A' + 'a') : (char)character;
 	}
 	result[prefix_size + source_size] = '\0';
-	return result;
-}
-
-static bool route_proxy_count(const cJSON *proxy, size_t *destination_capacity, size_t *route_count) {
-	if (!cJSON_IsArray(proxy) || destination_capacity == NULL || route_count == NULL) {
-		return false;
-	}
-	*destination_capacity = 0;
-	*route_count = 0;
-	const cJSON *item = NULL;
-	cJSON_ArrayForEach(item, proxy) {
-		const cJSON *address = cJSON_GetObjectItemCaseSensitive(item, "address");
-		const cJSON *failover = cJSON_GetObjectItemCaseSensitive(item, "srv_failover");
-		const cJSON *port = cJSON_GetObjectItemCaseSensitive(item, "port");
-		const cJSON *vhosts = cJSON_GetObjectItemCaseSensitive(item, "vhost");
-		if (!cJSON_IsString(address) || !cJSON_IsArray(vhosts) || (port != NULL && (!cJSON_IsNumber(port) || port->valueint < 0 || port->valueint > UINT16_MAX))
-			|| (failover != NULL && (!cJSON_IsBool(failover) || (port != NULL && cJSON_IsTrue(failover))))) {
-			return false;
-		}
-		size_t item_route_count = 0;
-		const cJSON *vhost = NULL;
-		cJSON_ArrayForEach(vhost, vhosts) {
-			if (cJSON_IsString(vhost)) {
-				if (*route_count == SIZE_MAX || item_route_count == SIZE_MAX) {
-					return false;
-				}
-				(*route_count)++;
-				item_route_count++;
-			}
-		}
-		if (item_route_count > 0) {
-			if (*destination_capacity == SIZE_MAX) {
-				return false;
-			}
-			(*destination_capacity)++;
-		}
-	}
 	return true;
 }
 
-static bool route_proxy_destination_prepare(const cJSON *proxy, route_destination *destination) {
+static bool route_proxy_destination_prepare(const cJSON *proxy, route_destination *destination, route_strings *strings) {
 	const char *address = cJSON_GetObjectItemCaseSensitive(proxy, "address")->valuestring;
 	const cJSON *port = cJSON_GetObjectItemCaseSensitive(proxy, "port");
 	destination->hash_next = SIZE_MAX;
@@ -209,11 +201,18 @@ static bool route_proxy_destination_prepare(const cJSON *proxy, route_destinatio
 			memset(&destination->numeric_address, 0, sizeof(destination->numeric_address));
 		}
 	}
-	if (!destination->numeric) {
-		destination->query_name = route_name_create(address, destination->srv);
-		if (destination->query_name == NULL) {
-			return false;
-		}
+	return destination->numeric || route_name_prepare(address, destination->srv, strings, &destination->query_name);
+}
+
+static bool route_string_copy(const char *source, route_strings *strings, char **destination) {
+	size_t offset = strings->used;
+	size_t length = strlen(source) + 1U;
+	if (length > strings->limit - offset) {
+		return false;
+	}
+	strings->used += length;
+	if (strings->base != NULL) {
+		*destination = memcpy(strings->base + offset, source, length);
 	}
 	return true;
 }
@@ -222,8 +221,6 @@ static void route_table_destination_add(route_table *table, size_t *buckets, siz
 	size_t bucket = (size_t)(route_hash_destination(candidate) % (uint64_t)bucket_count);
 	for (size_t destination_index = buckets[bucket]; destination_index != SIZE_MAX; destination_index = table->destinations[destination_index].hash_next) {
 		if (route_destination_equal(&table->destinations[destination_index], candidate)) {
-			free(candidate->query_name);
-			memset(candidate, 0, sizeof(*candidate));
 			*result = destination_index;
 			return;
 		}
@@ -231,8 +228,51 @@ static void route_table_destination_add(route_table *table, size_t *buckets, siz
 	candidate->hash_next = buckets[bucket];
 	buckets[bucket] = table->destination_count;
 	table->destinations[table->destination_count] = *candidate;
-	memset(candidate, 0, sizeof(*candidate));
 	*result = table->destination_count++;
+}
+
+static route_table_build_status route_table_layout(const cJSON *proxy, route_layout *layout) {
+	if (!cJSON_IsArray(proxy)) {
+		return ROUTE_TABLE_BUILD_INVALID;
+	}
+	route_strings strings = { .limit = SIZE_MAX };
+	const cJSON *item = NULL;
+	cJSON_ArrayForEach(item, proxy) {
+		const cJSON *address = cJSON_GetObjectItemCaseSensitive(item, "address");
+		const cJSON *failover = cJSON_GetObjectItemCaseSensitive(item, "srv_failover");
+		const cJSON *port = cJSON_GetObjectItemCaseSensitive(item, "port");
+		const cJSON *vhosts = cJSON_GetObjectItemCaseSensitive(item, "vhost");
+		if (!cJSON_IsString(address) || !cJSON_IsArray(vhosts) || (port != NULL && (!cJSON_IsNumber(port) || port->valueint < 0 || port->valueint > UINT16_MAX))
+			|| (failover != NULL && (!cJSON_IsBool(failover) || (port != NULL && cJSON_IsTrue(failover))))) {
+			return ROUTE_TABLE_BUILD_INVALID;
+		}
+		size_t start = layout->count;
+		const cJSON *vhost = NULL;
+		cJSON_ArrayForEach(vhost, vhosts) {
+			if (cJSON_IsString(vhost)) {
+				if (layout->count == SIZE_MAX || !route_string_copy(vhost->valuestring, &strings, NULL)) {
+					return ROUTE_TABLE_BUILD_MEMORY;
+				}
+				layout->count++;
+			}
+		}
+		if (layout->count != start) {
+			route_destination candidate = { 0 };
+			if (!route_string_copy(address->valuestring, &strings, NULL) || !route_proxy_destination_prepare(item, &candidate, &strings)) {
+				return ROUTE_TABLE_BUILD_MEMORY;
+			}
+			/* Each contributing item has at least one route. Deduplication can only reduce this upper bound. */
+			layout->capacity++;
+		}
+	}
+	layout->bytes = sizeof(route_table);
+	if (!route_layout_append(&layout->bytes, layout->capacity, sizeof(route_destination), offsetof(route_destination_alignment, value), &layout->destinations)
+		|| !route_layout_append(&layout->bytes, layout->count, sizeof(route_entry), offsetof(route_entry_alignment, value), &layout->entries)
+		|| !route_layout_append(&layout->bytes, layout->count, sizeof(size_t), offsetof(route_index_alignment, value), &layout->buckets)
+		|| !route_layout_append(&layout->bytes, strings.used, 1, 1, &layout->strings)) {
+		return ROUTE_TABLE_BUILD_MEMORY;
+	}
+	return ROUTE_TABLE_BUILD_OK;
 }
 
 static size_t route_vhost_lookup(const route_table *table, const char *vhost, size_t length) {
@@ -289,40 +329,31 @@ route_table_build_status route_table_build(const conf *source, route_table **res
 	if (source == NULL || result == NULL || *result != NULL) {
 		return ROUTE_TABLE_BUILD_BAD_ARGUMENT;
 	}
-	size_t destination_capacity;
-	size_t route_count;
-	if (!route_proxy_count(source->proxy, &destination_capacity, &route_count)) {
-		return ROUTE_TABLE_BUILD_INVALID;
+	route_layout layout = { 0 };
+	route_table_build_status status = route_table_layout(source->proxy, &layout);
+	if (status != ROUTE_TABLE_BUILD_OK) {
+		return status;
 	}
-	if ((destination_capacity > 0 && (destination_capacity > SIZE_MAX / sizeof(route_destination) || destination_capacity > SIZE_MAX / sizeof(size_t)))
-		|| (route_count > 0 && route_count > SIZE_MAX / sizeof(route_entry))) {
-		return ROUTE_TABLE_BUILD_MEMORY;
-	}
-	route_table *table = calloc(1, sizeof(*table));
-	size_t *buckets = NULL;
+	route_table *table = calloc(1, layout.bytes);
 	if (table == NULL) {
 		return ROUTE_TABLE_BUILD_MEMORY;
 	}
 	table->references = 1;
-	if (destination_capacity > 0) {
-		table->destinations = calloc(destination_capacity, sizeof(*table->destinations));
-		buckets = malloc(destination_capacity * sizeof(*buckets));
-		if (table->destinations == NULL || buckets == NULL) {
+	char *base = (char *)table;
+	route_strings strings = { .base = base + layout.strings, .limit = layout.bytes - layout.strings };
+	size_t *buckets = NULL;
+	if (layout.count != 0) {
+		table->destinations = (route_destination *)(base + layout.destinations);
+		table->routes = (route_entry *)(base + layout.entries);
+		table->vhost_buckets = (size_t *)(base + layout.buckets);
+		/* Capacity is bounded by count, whose size_t array already fits. */
+		buckets = malloc(layout.capacity * sizeof(*buckets));
+		if (buckets == NULL) {
 			route_table_destroy(table);
-			free(buckets);
 			return ROUTE_TABLE_BUILD_MEMORY;
 		}
-		for (size_t bucket = 0; bucket < destination_capacity; bucket++) {
+		for (size_t bucket = 0; bucket < layout.capacity; bucket++) {
 			buckets[bucket] = SIZE_MAX;
-		}
-	}
-	if (route_count > 0) {
-		table->routes = calloc(route_count, sizeof(*table->routes));
-		table->vhost_buckets = malloc(route_count * sizeof(*table->vhost_buckets));
-		if (table->routes == NULL || table->vhost_buckets == NULL) {
-			route_table_destroy(table);
-			free(buckets);
-			return ROUTE_TABLE_BUILD_MEMORY;
 		}
 	}
 	const cJSON *proxy = NULL;
@@ -347,15 +378,15 @@ route_table_build_status route_table_build(const conf *source, route_table **res
 		if (!has_routes) {
 			continue;
 		}
-		route_destination candidate;
-		memset(&candidate, 0, sizeof(candidate));
-		if (!route_proxy_destination_prepare(proxy, &candidate)) {
+		route_destination candidate = { 0 };
+		char *address = NULL;
+		if (!route_proxy_destination_prepare(proxy, &candidate, &strings) || !route_string_copy(cJSON_GetObjectItemCaseSensitive(proxy, "address")->valuestring, &strings, &address)) {
 			route_table_destroy(table);
 			free(buckets);
 			return ROUTE_TABLE_BUILD_MEMORY;
 		}
 		size_t destination_index;
-		route_table_destination_add(table, buckets, destination_capacity, &candidate, &destination_index);
+		route_table_destination_add(table, buckets, layout.capacity, &candidate, &destination_index);
 		bool failover = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(proxy, "srv_failover"));
 		if (failover) {
 			table->destinations[destination_index].needs_srv_order = true;
@@ -365,14 +396,10 @@ route_table_build_status route_table_build(const conf *source, route_table **res
 				continue;
 			}
 			route_entry *route = &table->routes[table->route_count];
-			route->configured_address = strdup(cJSON_GetObjectItemCaseSensitive(proxy, "address")->valuestring);
-			route->vhost = strdup(vhost->valuestring);
+			route->configured_address = address;
 			route->activity = calloc(1, sizeof(*route->activity));
-			if (route->configured_address == NULL || route->vhost == NULL || route->activity == NULL) {
+			if (route->activity == NULL || !route_string_copy(vhost->valuestring, &strings, &route->vhost)) {
 				free(route->activity);
-				free(route->configured_address);
-				free(route->vhost);
-				memset(route, 0, sizeof(*route));
 				route_table_destroy(table);
 				free(buckets);
 				return ROUTE_TABLE_BUILD_MEMORY;
@@ -423,17 +450,9 @@ void route_table_destroy(route_table *table) {
 	if (table == NULL || --table->references > 0) {
 		return;
 	}
-	for (size_t destination_index = 0; destination_index < table->destination_count; destination_index++) {
-		free(table->destinations[destination_index].query_name);
-	}
 	for (size_t route_index = 0; route_index < table->route_count; route_index++) {
 		route_activity_table_remove(table->routes[route_index].activity);
-		free(table->routes[route_index].configured_address);
-		free(table->routes[route_index].vhost);
 	}
-	free(table->destinations);
-	free(table->vhost_buckets);
-	free(table->routes);
 	free(table);
 }
 

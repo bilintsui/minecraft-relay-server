@@ -16,6 +16,7 @@
 /* section: headers (project) */
 #include "config.h"
 #include "network.h"
+#include "route/layout.h"
 #include "route/table.h"
 
 /* section: defines */
@@ -95,7 +96,8 @@ static bool route_test_invalid(void) {
 		"[{\"vhost\":[],\"address\":\"target\",\"port\":-1}]",
 		"[{\"vhost\":[],\"address\":\"target\",\"srv_failover\":1}]",
 		"[{\"vhost\":[],\"address\":\"target\",\"srv_failover\":true,\"port\":0}]",
-		"[{\"vhost\":[],\"address\":\"target\",\"port\":65536}]"
+		"[{\"vhost\":[],\"address\":\"target\",\"port\":65536}]",
+		"[{\"vhost\":[\"valid\"],\"address\":\"one\"},{\"vhost\":[\"bad\"],\"address\":\"two\",\"happy_eyeballs\":1}]"
 	};
 	bool test_result = false;
 	conf config;
@@ -115,10 +117,27 @@ cleanup:
 	return test_result;
 }
 
+static bool route_test_layout(void) {
+	bool test_result = false;
+	size_t length = 5, offset = 0;
+	CHECK(route_layout_append(&length, 3, 16, 8, &offset) && offset == 8 && length == 56, "typed region is misaligned");
+	CHECK(!route_layout_append(&length, SIZE_MAX, 2, 1, &offset) && length == 56 && offset == 8, "array product overflow changed layout");
+	CHECK(!route_layout_append(&length, SIZE_MAX - length + 1, 1, 1, &offset), "region sum overflow was accepted");
+	length = SIZE_MAX - 1;
+	CHECK(!route_layout_append(&length, 1, 1, 8, &offset) && length == SIZE_MAX - 1, "padding overflow was accepted");
+	CHECK(route_layout_append(&length, 1, 1, 1, NULL) && length == SIZE_MAX, "last available byte could not be reserved");
+	test_result = true;
+
+cleanup:
+	return test_result;
+}
+
 static bool route_test_names(void) {
 	static const char json[] = "["
 		"{\"vhost\":[\"address\"],\"address\":\"Example.COM..\",\"port\":25565},"
-		"{\"vhost\":[\"srv\"],\"address\":\"Example.COM..\"}"
+		"{\"vhost\":[\"srv\"],\"address\":\"Example.COM..\"},"
+		"{\"vhost\":[\"root\"],\"address\":\".\"},"
+		"{\"vhost\":[\"empty\"],\"address\":\"\"}"
 	"]";
 	bool test_result = false;
 	conf config;
@@ -126,8 +145,9 @@ static bool route_test_names(void) {
 	route_table *table = NULL;
 	config.proxy = cJSON_Parse(json);
 	CHECK(config.proxy != NULL && route_table_build(&config, &table) == ROUTE_TABLE_BUILD_OK && table != NULL, "double-dot route table could not be built");
-	CHECK(route_table_destination_count(table) == 2, "double-dot destinations were incorrectly deduplicated");
+	CHECK(route_table_destination_count(table) == 3, "double-dot destinations were incorrectly deduplicated");
 	route_destination_view destination;
+	CHECK(route_table_destination_get(table, 2, &destination) && destination.srv && !strcmp(destination.query_name, "_minecraft._tcp"), "root owner size or normalization changed");
 	CHECK(route_table_destination_get(table, 0, &destination) && !destination.srv && strcmp(destination.query_name, "example.com..") == 0, "explicit-port double-dot name was silently normalized");
 	CHECK(route_table_destination_get(table, 1, &destination) && destination.srv && strcmp(destination.query_name, "_minecraft._tcp.example.com..") == 0, "SRV double-dot name was silently normalized");
 	test_result = true;
@@ -190,11 +210,15 @@ static bool route_test_routes(void) {
 	config.proxy = cJSON_Parse(json);
 	config.dns_refresh.mode = CONF_REFRESH_ACTIVE;
 	CHECK(config.proxy != NULL && route_table_build(&config, &table) == ROUTE_TABLE_BUILD_OK && table != NULL, "route table could not be built");
+	cJSON_Delete(config.proxy);
+	config.proxy = NULL;
 	CHECK(route_test_route_count(table) == 11 && route_table_destination_count(table) == 6, "route or deduplicated destination count was incorrect");
 	route_view route;
 	CHECK(route_table_find(table, "alpha.example.", &route) && strcmp(route.vhost, "Alpha.Example") == 0 && strcmp(route.configured_address, "192.0.2.1") == 0
 		&& route.dns_refresh == CONF_REFRESH_ACTIVE && route.destination_index == 0 && route.happy_eyeballs && route.rewrite && route.pheader_version == PROXY_PREFIX_OTHER,
 		"case-insensitive route lookup or flags were incorrect");
+	route_view alias;
+	CHECK(route_table_find(table, "beta.example", &alias) && alias.configured_address == route.configured_address && alias.activity != route.activity, "item aliases did not share only address storage");
 	CHECK(route_table_find(table, "gamma.example", &route) && route.destination_index == 0 && route.dns_refresh == CONF_REFRESH_OFF
 		&& !route.happy_eyeballs && route.pheader_version == PROXY_PREFIX_V2 && !route.rewrite,
 		"shared numeric destination was not reused");
@@ -230,6 +254,7 @@ int main(void) {
 	CHECK(route_test_activity(), "route activity tests failed");
 	CHECK(route_test_arguments(), "route argument tests failed");
 	CHECK(route_test_invalid(), "route invalid-input tests failed");
+	CHECK(route_test_layout(), "route layout tests failed");
 	CHECK(route_test_names(), "route name tests failed");
 	CHECK(route_test_retain(), "route sharing tests failed");
 	CHECK(route_test_routes(), "route preparation tests failed");
