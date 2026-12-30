@@ -393,7 +393,7 @@ bool resolver_refresh_commit(resolver_refresh *state, resolver_supervisor *super
 		}
 		/* A passive limit never wakes the listener. Keep the failure streak across cooldowns, reclaiming it after a long idle period. */
 		refresh_heap_remove(state, key);
-		if (!eligible || (timeutil_compare(now, &key->not_before) >= 0 && (key->backoff_ms == 0 || now->tv_sec - key->not_before.tv_sec >= REFRESH_MAX_MS / 1000U))) {
+		if (!eligible || (timeutil_compare(now, &key->not_before) >= 0 && (key->backoff_ms == 0 || now->tv_sec - key->not_before.tv_sec >= (time_t)(REFRESH_MAX_MS / 1000U)))) {
 			refresh_key_release(state, key);
 		}
 	}
