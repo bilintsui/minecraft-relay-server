@@ -133,6 +133,7 @@ install -D -m 0644 "$ROOT/doc/information/logging.md" "$STAGING/usr/share/doc/mc
 install -D -m 0644 "$ROOT/doc/information/metrics.md" "$STAGING/usr/share/doc/mcrelay/metrics.md"
 install -D -m 0644 "$ROOT/doc/information/metrics-report.md" "$STAGING/usr/share/doc/mcrelay/metrics-report.md"
 install -D -m 0644 "$ROOT/tools/metrics-report.py" "$STAGING/usr/share/doc/mcrelay/examples/metrics-report.py"
+install -D -m 0644 "$ROOT/tools/redact-accept-log.py" "$STAGING/usr/share/doc/mcrelay/examples/redact-accept-log.py"
 install -D -m 0644 "$ROOT/doc/configuration/mcrelay/config.jsonc" "$STAGING/usr/share/doc/mcrelay/examples/config.jsonc"
 
 mandir="$STAGING/usr/share/man/man1"

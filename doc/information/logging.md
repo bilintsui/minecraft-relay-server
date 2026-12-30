@@ -163,6 +163,8 @@ From a source checkout, use `tools/redact-accept-log.py` to convert a saved plai
 python3 tools/redact-accept-log.py access.log.gz > access.redacted.log
 ```
 
+With the Debian package, use `/usr/share/doc/mcrelay/examples/redact-accept-log.py` in place of `tools/redact-accept-log.py` in these commands.
+
 The default `--scope accepted` masks `src`, `peer`, `dst`, `dst_ip`, `vhost` and `username` where present on `accept`, `reject_seedoverflow` and `reject_rewritefailed` records. It masks the `src` and `peer` addresses on `disconnect`, `worker_exit` and `abort_short`, including aborts logged before a short connection reaches the backend. On `reject_dstnoconnect` it masks the attempted IP in `dst_ip` or the numeric `dst`. Each record can be redacted on its own, so a missing or rotated `accept` does not affect its ending. Use `--scope all` to cover the same six fields on every access record, including pre-connection rejections and PROXY errors.
 
 The script accepts both separate and combined address and port fields. It preserves ports, address families, `dst_candidates`, `attempts`, `connect_ms`, `srv_targets`, timestamps, log levels, request types, PROXY results, worker identities and ending details.
