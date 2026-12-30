@@ -44,6 +44,41 @@ jobs:
             build-release/mcrelay
             build-debug/mcrelay
 
+  armhf:
+    name: Strict Release cross-build (armhf)
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v7
+      - name: Install armhf toolchain and libraries
+        shell: bash
+        run: |
+          sudo dpkg --add-architecture armhf
+          codename=$(lsb_release -cs)
+          sources="$RUNNER_TEMP/mcrelay-armhf.list"
+          for suite in "$codename" "$codename-updates" "$codename-security"; do
+            echo "deb [arch=amd64] http://archive.ubuntu.com/ubuntu $suite main universe"
+            echo "deb [arch=armhf] http://ports.ubuntu.com/ubuntu-ports $suite main universe"
+          done > "$sources"
+          apt_options=(-o "Dir::Etc::sourcelist=$sources" -o "Dir::Etc::sourceparts=-")
+          sudo apt-get "${apt_options[@]}" update
+          sudo apt-get "${apt_options[@]}" install -y --no-install-recommends \
+            cmake make binutils gcc-arm-linux-gnueabihf libc6-dev-armhf-cross libcjson-dev:armhf libsystemd-dev:armhf
+      - name: Cross-compile and link mcrelay
+        run: |
+          cmake -S . -B build-armhf -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_C_COMPILER=arm-linux-gnueabihf-gcc \
+            -DCMAKE_BUILD_TYPE=Release -DDEBUG_MODE=OFF -DBUILD_TESTING=OFF -DUBSAN_TEST=OFF \
+            -DCMAKE_C_FLAGS="-Wall -Wextra -Wshadow -Wpedantic -Werror"
+          cmake --build build-armhf --target mcrelay --parallel "$(nproc)"
+      - name: Verify armhf ELF
+        env:
+          LC_ALL: C
+        run: |
+          readelf -h build-armhf/mcrelay > build-armhf/elf-header
+          grep -E 'Class: +ELF32$' build-armhf/elf-header
+          grep -E 'Machine: +ARM$' build-armhf/elf-header
+          grep -F 'hard-float ABI' build-armhf/elf-header
+
   release_ubsan:
     name: Release + UBSan
     runs-on: ubuntu-22.04
