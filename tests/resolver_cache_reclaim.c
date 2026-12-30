@@ -8,6 +8,7 @@
 /* section: headers (library) */
 #include <arpa/nameser.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -34,6 +35,7 @@
 /* section: types */
 typedef struct {
 	const resolver_cache *base;
+	size_t mapping_length;
 	size_t calls;
 	size_t failures;
 	size_t starts[2];
@@ -50,6 +52,13 @@ static void check_charge(resolver_cache *cache, size_t entries, size_t records) 
 	CHECK(resolver_cache_metrics_get(cache, &metrics));
 	CHECK(metrics.entries_current == entries && metrics.query[METRICS_QUERY_TYPE_SRV].resident_positive == entries);
 	CHECK(metrics.owned_bytes_current == base + entries * (sizeof(cache_charge_entry) + sizeof(cache_charge_payload)) + records * sizeof(dns_srv_record));
+}
+
+static void check_discards(const resolver_cache_diagnostics *diagnostics, unsigned pass) {
+	if (diagnostics->discard_failures != 0) {
+		fprintf(stderr, "sparse pass %u: %" PRIu64 " MADV_DONTNEED failures (last errno=%d)\n", pass, diagnostics->discard_failures, diagnostics->discard_errno);
+		exit(EXIT_FAILURE);
+	}
 }
 
 static void check_geometry(uint32_t page_size, uint32_t survivor, size_t failures) {
@@ -167,6 +176,18 @@ static const dns_srv_record *check_record(resolver_cache_entry *entry, size_t in
 	return resolver_cache_view_srv(&view, 0);
 }
 
+static void check_residency(void *page, size_t page_size, unsigned pass, bool expected) {
+	unsigned char resident;
+	if (mincore(page, page_size, &resident) != 0) {
+		fprintf(stderr, "sparse pass %u: mincore(%p, %zu) failed (errno=%d)\n", pass, page, page_size, errno);
+		exit(EXIT_FAILURE);
+	}
+	if ((resident & 1) != expected) {
+		fprintf(stderr, "sparse pass %u: page=%p page_size=%zu resident=%d expected=%d\n", pass, page, page_size, resident & 1, expected);
+		exit(EXIT_FAILURE);
+	}
+}
+
 static const dns_srv_record *publish(resolver_cache_entry *entry, size_t index, size_t count) {
 	dns_srv_result result = { .records = calloc(count, sizeof(*result.records)), .record_count = count };
 	CHECK(result.records != NULL);
@@ -210,8 +231,16 @@ static void check_shrink(void) {
 }
 
 static void check_sparse(void) {
-	resolver_cache *cache = resolver_cache_create(NULL);
-	CHECK(cache != NULL);
+	resolver_cache_diagnostics diagnostics;
+	trace = (discard_trace){ 0 };
+	resolver_cache *cache = resolver_cache_create(&diagnostics);
+	CHECK(cache != NULL && trace.mapping_length != 0);
+	/* A huge page collapse can repopulate discarded holes before mincore samples them. */
+	if (madvise(NULL, 0, MADV_NOHUGEPAGE) == 0) {
+		CHECK(madvise(cache, trace.mapping_length, MADV_NOHUGEPAGE) == 0);
+	} else {
+		CHECK(errno == EINVAL);
+	}
 	resolver_cache_entry *entries[KEY_COUNT];
 	const dns_srv_record *records[KEY_COUNT];
 	for (unsigned pass = 0; pass < 2; pass++) {
@@ -225,20 +254,21 @@ static void check_sparse(void) {
 		/* A page in the middle of a hole stays mapped but loses its backing until the next fill. */
 		uintptr_t address = (uintptr_t)entries[KEEP_INTERVAL / 2];
 		void *page = (void *)(address - address % cache->page_size);
-		unsigned char resident;
-		CHECK(mincore(page, cache->page_size, &resident) == 0 && (resident & 1) != 0);
+		check_residency(page, cache->page_size, pass + 1, true);
 		for (size_t i = 0; i < KEY_COUNT; i++) {
 			if (i % KEEP_INTERVAL != 0) {
 				resolver_cache_entry_release(entries[i]);
 			}
 		}
-		CHECK(mincore(page, cache->page_size, &resident) == 0 && (resident & 1) == 0);
+		check_discards(&diagnostics, pass + 1);
+		check_residency(page, cache->page_size, pass + 1, false);
 		check_charge(cache, KEY_COUNT / KEEP_INTERVAL, KEY_COUNT / KEEP_INTERVAL);
 		for (size_t i = 0; i < KEY_COUNT; i += KEEP_INTERVAL) {
 			CHECK(resolver_cache_entry_id(entries[i]) == pass * KEY_COUNT + i + 1);
 			CHECK(check_record(entries[i], i, 1) == records[i]);
 			resolver_cache_entry_release(entries[i]);
 		}
+		check_discards(&diagnostics, pass + 1);
 		check_charge(cache, 0, 0);
 	}
 	CHECK(resolver_cache_destroy(cache));
@@ -248,6 +278,9 @@ static void check_sparse(void) {
 int __real_madvise(void *address, size_t length, int advice);
 
 int __wrap_madvise(void *address, size_t length, int advice) {
+	if (advice == MADV_DONTFORK) {
+		trace.mapping_length = length;
+	}
 	if (advice != MADV_DONTNEED) {
 		return __real_madvise(address, length, advice);
 	}
