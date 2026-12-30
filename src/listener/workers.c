@@ -8,6 +8,7 @@
 /* section: headers (library) */
 #include <errno.h>
 #include <inttypes.h>
+#include <malloc.h>
 #include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -177,6 +178,15 @@ static void listener_worker_refusal_log(listener_context *context) {
 	workers->refusal_logged_at = now;
 }
 
+#if LISTENER_WORKER_TRIM_ENABLED
+/* Discard free pages inherited from the listener once the initial payload is on its way. */
+static void listener_worker_trim_heap(void) {
+	if (mallinfo2().fordblks >= LISTENER_WORKER_TRIM_THRESHOLD_BYTES) {
+		malloc_trim(0);
+	}
+}
+#endif
+
 static exit_code listener_worker_run(listener_connection *connection, net_addrbundle client, const connection_setup_snapshot *snapshot, listener_socket *listener,
 	listener_events *events, pid_t listener_pid, listener_context *context, uint64_t id) {
 	int client_fd = connection->socket_fd;
@@ -212,8 +222,12 @@ static exit_code listener_worker_run(listener_connection *connection, net_addrbu
 	route_endpoint_snapshot_destroy(&connection->endpoint);
 	listener_worker_result result = { .setup = setup_status };
 	if (setup_status == CONNECTION_SETUP_LONG_GAME || setup_status == CONNECTION_SETUP_LONG_TRANSFER) {
+		void (*on_seed_sent)(void) = NULL;
+#if LISTENER_WORKER_TRIM_ENABLED
+		on_seed_sent = listener_worker_trim_heap;
+#endif
 		connection_observation_relay_begin(&observation);
-		net_relay_status status = net_relay(client_fd, socket_outbound, seed, seed_size, NULL, &observation.result.bytes, &result.relay_error);
+		net_relay_status status = net_relay(client_fd, socket_outbound, seed, seed_size, on_seed_sent, &observation.result.bytes, &result.relay_error);
 		time_t disconnected_at = time(NULL);
 		result.disconnected_at = disconnected_at < 0 ? (time_t)-1 : disconnected_at;
 		connection_relay_outcome outcome = status == NET_RELAY_CLOSED ? CONNECTION_RELAY_CLOSED : (status == NET_RELAY_IDLE ? CONNECTION_RELAY_IDLE : CONNECTION_RELAY_ERROR);

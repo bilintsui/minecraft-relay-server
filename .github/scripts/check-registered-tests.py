@@ -19,6 +19,7 @@ REQUIRED_TESTS = {
     "listener_assembly_proxy_v2",
     "log_rotation",
     "metrics_report",
+    "network_relay",
     "packaging_preflight",
     "packaging_purge",
     "proxy_chain",
@@ -39,6 +40,7 @@ REQUIRED_TESTS = {
     "version_log",
     "version_log_report",
     "worker_results",
+    "worker_trim",
 }
 
 

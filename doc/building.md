@@ -172,7 +172,7 @@ Allow room for two tables while changing configuration. Reloading unchanged conf
 Failure to allocate or exclude route storage stops startup. On reload the listener rejects the candidate and keeps the previous configuration if it can undo the failed allocation. If both exclusion and rollback fail, the listener logs both errors and exits before another fork. A failure to release already excluded storage produces a warning.
 
 ### Listener and connection limits
-Defined in [`src/listener/admission.c`](../src/listener/admission.c), [`src/listener/connection.c`](../src/listener/connection.c), [`src/listener/context.h`](../src/listener/context.h), [`src/listener/events.h`](../src/listener/events.h), [`src/listener/generation.h`](../src/listener/generation.h), [`src/listener/runtime.c`](../src/listener/runtime.c), [`src/listener/short.c`](../src/listener/short.c), [`src/listener/workers.c`](../src/listener/workers.c), [`src/route/waiter.h`](../src/route/waiter.h), [`src/network.h`](../src/network.h) and [`src/connection/setup_long.c`](../src/connection/setup_long.c):
+Defined in [`src/listener/admission.c`](../src/listener/admission.c), [`src/listener/connection.c`](../src/listener/connection.c), [`src/listener/context.h`](../src/listener/context.h), [`src/listener/events.h`](../src/listener/events.h), [`src/listener/generation.h`](../src/listener/generation.h), [`src/listener/runtime.c`](../src/listener/runtime.c), [`src/listener/short.c`](../src/listener/short.c), [`src/listener/workers.c`](../src/listener/workers.c), [`src/listener/workers.h`](../src/listener/workers.h), [`src/route/waiter.h`](../src/route/waiter.h), [`src/network.h`](../src/network.h) and [`src/connection/setup_long.c`](../src/connection/setup_long.c):
 
 | Macro | Default | Meaning |
 |---|---|---|
@@ -191,9 +191,12 @@ Defined in [`src/listener/admission.c`](../src/listener/admission.c), [`src/list
 | `LISTENER_SHORT_RELAY_IDLE_TIMEOUT_SEC` | 10 | Short-connection idle deadline. |
 | `LISTENER_WORKER_REFUSAL_TIMEOUT_SEC` | 1 | Deadline for sending a worker-cap refusal response. |
 | `LISTENER_WORKER_LOG_INTERVAL_SEC` | 10 | Minimum interval between worker-cap refusal warnings. |
+| `LISTENER_WORKER_TRIM_THRESHOLD_BYTES` | 1048576 (1 MiB) | Minimum free heap space for a worker to attempt page reclamation. Set to 0 to disable the check. |
 | `CONNECTION_SETUP_LONG_CONNECT_TIMEOUT_SEC` | 5 | Long worker's nonblocking outbound connect deadline. |
 | `NET_RELAY_BUFFER_BYTES` | 16384 | Long relay buffer size per direction. |
 | `NET_RELAY_IDLE_TIMEOUT_SEC` | 300 | Long relay sliding idle deadline, refreshed by positive-byte transfers. |
+
+When built with glibc 2.33 or later, a long-session worker checks `mallinfo2().fordblks` once after writing its entire initial payload to the upstream socket. At or above the threshold it calls `malloc_trim(0)` to release free pages inherited from the listener. The amount reclaimed depends on heap layout. Older glibc builds skip this optimization.
 
 Descriptor-based admission additionally uses `LISTENER_CONNECTION_FD_COUNT=3`, `LISTENER_CONNECTION_FD_RESERVE=16` and `LISTENER_CONNECTION_LIMIT_FALLBACK=256`. The worker result channel adds two descriptors to the reserve when available. The listener skips this channel if reserving it would leave no admissible connection. Normally the listener uses the smaller of the configured connection ceiling and `(RLIMIT_NOFILE - reserve) / fd_count`; fallback applies when `getrlimit()` fails. These are internal sizing assumptions, not substitutes for raising OS limits, and should not be reduced merely to force higher admission.
 
