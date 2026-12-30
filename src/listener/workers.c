@@ -213,7 +213,7 @@ static exit_code listener_worker_run(listener_connection *connection, net_addrbu
 	listener_worker_result result = { .setup = setup_status };
 	if (setup_status == CONNECTION_SETUP_LONG_GAME || setup_status == CONNECTION_SETUP_LONG_TRANSFER) {
 		connection_observation_relay_begin(&observation);
-		net_relay_status status = net_relay(client_fd, socket_outbound, seed, seed_size, &observation.result.bytes, &result.relay_error);
+		net_relay_status status = net_relay(client_fd, socket_outbound, seed, seed_size, NULL, &observation.result.bytes, &result.relay_error);
 		time_t disconnected_at = time(NULL);
 		result.disconnected_at = disconnected_at < 0 ? (time_t)-1 : disconnected_at;
 		connection_relay_outcome outcome = status == NET_RELAY_CLOSED ? CONNECTION_RELAY_CLOSED : (status == NET_RELAY_IDLE ? CONNECTION_RELAY_IDLE : CONNECTION_RELAY_ERROR);

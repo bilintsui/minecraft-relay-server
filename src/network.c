@@ -35,6 +35,8 @@ typedef struct {
 	size_t offset;
 	size_t length;
 	uint64_t delivered;
+	size_t seed_end;
+	void (*on_seed_sent)(void);
 	bool peer_eof;
 	bool shutdown_sent;
 	uint8_t data[NET_RELAY_BUFFER_BYTES];
@@ -117,6 +119,14 @@ static net_relay_operation net_relay_queue_drain(net_relay_queue *queue, int soc
 			net_relay_bytes_add(&queue->delivered, (size_t)sent);
 			if (!net_relay_mark_activity(last_activity)) {
 				return NET_RELAY_OP_CLOCK_GETTIME;
+			}
+			/* A write can include both the end of the seed and later client data. */
+			if (queue->on_seed_sent != NULL && queue->delivered >= queue->seed_end) {
+				void (*notify)(void) = queue->on_seed_sent;
+				queue->on_seed_sent = NULL;
+				int saved_errno = errno;
+				notify();
+				errno = saved_errno;
 			}
 			continue;
 		}
@@ -318,7 +328,7 @@ net_addrp net_ntop(sa_family_t family, const void *src) {
  * Each direction has a bounded queue.  pending_out is copied into the
  * client-to-upstream queue before any client bytes are read.
  */
-net_relay_status net_relay(int socket_in, int socket_out, const void *pending_out, size_t pending_size, net_relay_bytes *bytes, net_relay_error *error) {
+net_relay_status net_relay(int socket_in, int socket_out, const void *pending_out, size_t pending_size, void (*on_seed_sent)(void), net_relay_bytes *bytes, net_relay_error *error) {
 	net_relay_queue queue_c2o = { 0 };
 	net_relay_queue queue_o2c = { 0 };
 	struct pollfd events[NET_RELAY_POLL_COUNT];
@@ -356,6 +366,8 @@ net_relay_status net_relay(int socket_in, int socket_out, const void *pending_ou
 	if (pending_size > 0) {
 		memcpy(queue_c2o.data, pending_out, pending_size);
 		queue_c2o.length = pending_size;
+		queue_c2o.seed_end = pending_size;
+		queue_c2o.on_seed_sent = on_seed_sent;
 	}
 	while (true) {
 		bool want_read_in = (!queue_c2o.peer_eof) && (queue_c2o.length - queue_c2o.offset < NET_RELAY_BUFFER_BYTES);

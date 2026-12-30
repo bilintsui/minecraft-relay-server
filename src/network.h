@@ -117,8 +117,9 @@ net_connect_status net_connect_nonblocking(const net_addr *address, in_port_t po
 net_connect_status net_connect_nonblocking_complete(int socket_fd);
 const char *net_family_name(sa_family_t family);
 net_addrp net_ntop(sa_family_t family, const void *src);
-/* Takes ownership of both sockets. On NET_RELAY_ERROR, preserves errno and fills the optional error details. */
-net_relay_status net_relay(int socket_in, int socket_out, const void *pending_out, size_t pending_size, net_relay_bytes *bytes, net_relay_error *error);
+/* Takes ownership of both sockets. On NET_RELAY_ERROR, preserves errno and fills the optional error details.
+ * A non-NULL on_seed_sent runs once after a nonempty seed has been written to the upstream socket. */
+net_relay_status net_relay(int socket_in, int socket_out, const void *pending_out, size_t pending_size, void (*on_seed_sent)(void), net_relay_bytes *bytes, net_relay_error *error);
 void net_relay_bytes_add(uint64_t *total, size_t sent);
 int net_socket(net_socket_action action, sa_family_t family, const void *address, in_port_t port, bool reuseaddr);
 

@@ -47,12 +47,36 @@
 
 /* section: types */
 typedef struct {
+	size_t seed;
+	size_t tail;
+	size_t write_limit;
+	size_t before_error;
+	int send_error;
+	bool clock_error;
+	size_t notify_at;
+} relay_seed_case;
+typedef struct {
+	int upstream_fd;
+	size_t write_limit;
+	bool clock_error;
+	size_t sent;
+	size_t writes;
+	size_t replies;
+	size_t calls;
+	size_t notified;
+	size_t notified_writes;
+	size_t notified_replies;
+	int callback_errno;
+	int retry_errno;
+} relay_seed_probe;
+typedef struct {
 	int client_fd;
 	int upstream_fd;
 	pid_t relay_pid;
 } relay_test_session;
 
 /* section: global variables */
+static relay_seed_probe relay_probe = { .upstream_fd = -1 };
 static size_t relay_send_injection_allowance;
 static int relay_send_injection_error = EAGAIN;
 static int relay_send_injection_fd = -1;
@@ -168,6 +192,15 @@ static bool relay_read_exact(int socket_fd, void *buffer, size_t size, int timeo
 	return true;
 }
 
+static void relay_seed_sent(void) {
+	relay_probe.calls++;
+	relay_probe.notified = relay_probe.sent;
+	relay_probe.notified_writes = relay_probe.writes;
+	relay_probe.notified_replies = relay_probe.replies;
+	relay_probe.callback_errno = errno;
+	errno = ENOTTY;
+}
+
 static bool relay_session_cleanup(relay_test_session *session) {
 	bool result = true;
 	if (session == NULL) {
@@ -236,11 +269,11 @@ static bool relay_session_start(relay_test_session *session, const void *pending
 			relay_send_injection_pending = true;
 		}
 		net_relay_bytes bytes;
-		net_relay_status status = net_relay(client_pair[1], upstream_pair[1], pending_out, pending_size, &bytes, NULL);
+		net_relay_status status = net_relay(client_pair[1], upstream_pair[1], pending_out, pending_size, inject_backpressure ? relay_seed_sent : NULL, &bytes, NULL);
 		if (expected != NULL && (bytes.to_client != expected->to_client || bytes.to_upstream != expected->to_upstream)) {
 			_exit(RELAY_TEST_CHILD_ERROR);
 		}
-		if (inject_backpressure && relay_send_injection_pending) {
+		if (inject_backpressure && (relay_send_injection_pending || relay_probe.calls != 1)) {
 			_exit(RELAY_TEST_CHILD_ERROR);
 		}
 		_exit(status == NET_RELAY_CLOSED ? EXIT_SUCCESS : (status == NET_RELAY_IDLE ? EXIT_FAILURE : RELAY_TEST_CHILD_ERROR));
@@ -288,15 +321,16 @@ static bool relay_test_arguments(void) {
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "could not create argument sockets");
 	errno = 0;
 	net_relay_error error;
-	CHECK(net_relay(pair[0], pair[1], NULL, 1, NULL, &error) == NET_RELAY_ERROR && errno == EINVAL, "NULL non-empty seed was accepted");
+	CHECK(net_relay(pair[0], pair[1], NULL, 1, relay_seed_sent, NULL, &error) == NET_RELAY_ERROR && errno == EINVAL, "NULL non-empty seed was accepted");
 	CHECK(error.number == EINVAL && error.operation == NET_RELAY_OP_VALIDATE && error.side == NET_RELAY_SIDE_NONE, "invalid seed error context was lost");
 	pair[0] = -1;
 	pair[1] = -1;
 	CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "could not recreate argument sockets");
 	errno = 0;
-	CHECK(net_relay(pair[0], pair[1], &byte, NET_RELAY_BUFFER_BYTES + 1U, NULL, NULL) == NET_RELAY_ERROR && errno == EINVAL, "oversized seed was accepted");
+	CHECK(net_relay(pair[0], pair[1], &byte, NET_RELAY_BUFFER_BYTES + 1U, relay_seed_sent, NULL, NULL) == NET_RELAY_ERROR && errno == EINVAL, "oversized seed was accepted");
 	pair[0] = -1;
 	pair[1] = -1;
+	CHECK(relay_probe.calls == 0, "invalid seed triggered notification");
 	test_result = true;
 
 cleanup:
@@ -377,20 +411,20 @@ static bool relay_test_stream(void) {
 	uint8_t *payload = NULL;
 	uint8_t *received = NULL;
 	const size_t payload_size = (size_t)NET_RELAY_BUFFER_BYTES * 32U;
-	size_t sent = 0;
+	size_t sent = NET_RELAY_BUFFER_BYTES;
 	size_t received_size = 0;
 	bool test_result = false;
 	int send_buffer_size = 16384;
 	CHECK(relay_deadline_create(&deadline, RELAY_TEST_STREAM_TIMEOUT_MS), "could not create stream deadline");
-	CHECK(relay_session_start(&session, NULL, 0, true, &(net_relay_bytes){ .to_upstream = payload_size }), "could not start stream relay");
-	CHECK(relay_set_nonblocking(session.client_fd) && relay_set_nonblocking(session.upstream_fd), "could not make stream sockets nonblocking");
-	CHECK(setsockopt(session.client_fd, SOL_SOCKET, SO_SNDBUF, &send_buffer_size, sizeof(send_buffer_size)) == 0, "could not limit stream send buffer");
 	payload = malloc(payload_size);
 	received = malloc(payload_size);
 	CHECK((payload != NULL) && (received != NULL), "could not allocate stream buffers");
 	for (size_t index = 0; index < payload_size; index++) {
 		payload[index] = (uint8_t)(index * 31U + 7U);
 	}
+	CHECK(relay_session_start(&session, payload, sent, true, &(net_relay_bytes){ .to_upstream = payload_size }), "could not start stream relay");
+	CHECK(relay_set_nonblocking(session.client_fd) && relay_set_nonblocking(session.upstream_fd), "could not make stream sockets nonblocking");
+	CHECK(setsockopt(session.client_fd, SOL_SOCKET, SO_SNDBUF, &send_buffer_size, sizeof(send_buffer_size)) == 0, "could not limit stream send buffer");
 	while ((sent < payload_size) || (received_size < payload_size)) {
 		int wait_ms = relay_deadline_remaining_ms(&deadline);
 		CHECK(wait_ms > 0, "stream relay exceeded its absolute deadline");
@@ -558,6 +592,67 @@ cleanup:
 	return test_result;
 }
 
+static bool relay_test_seed_boundary(const relay_seed_case *test) {
+	int client[2] = { -1, -1 }, upstream[2] = { -1, -1 };
+	static const char payload[] = "12345678abcdefgh";
+	static const char response[] = "early response";
+	char received[sizeof(payload)];
+	bool test_result = false;
+	CHECK(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, client) == 0 && socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, upstream) == 0, "could not create seed sockets");
+	/* Queue the tail before poll so that it can share the very first write with the seed. */
+	if (test->tail) {
+		CHECK(send(client[0], payload + test->seed, test->tail, 0) == (ssize_t)test->tail, "could not queue client tail");
+	}
+	CHECK(send(upstream[0], response, sizeof(response), 0) == sizeof(response), "could not queue early response");
+	CHECK(relay_shutdown_write(client[0]) && relay_shutdown_write(upstream[0]), "could not half-close seed sockets");
+	relay_probe = (relay_seed_probe){ .upstream_fd = upstream[1], .write_limit = test->write_limit, .clock_error = test->clock_error };
+	relay_send_injection_allowance = test->before_error;
+	relay_send_injection_error = test->send_error;
+	relay_send_injection_fd = upstream[1];
+	relay_send_injection_pending = test->send_error != 0;
+	net_relay_error error;
+	net_relay_bytes bytes;
+	net_relay_status status = net_relay(client[1], upstream[1], payload, test->seed, relay_seed_sent, &bytes, &error);
+	client[1] = upstream[1] = -1;
+	CHECK(!relay_send_injection_pending && !relay_probe.clock_error, "seed fault was not exercised");
+	CHECK(relay_probe.calls == (test->notify_at != 0) && relay_probe.notified == test->notify_at, "wrong notification count or byte boundary");
+	CHECK(bytes.to_upstream == relay_probe.sent, "upstream byte count changed");
+	if (test->clock_error) {
+		CHECK(status == NET_RELAY_ERROR && errno == EIO && error.operation == NET_RELAY_OP_CLOCK_GETTIME && error.side == NET_RELAY_SIDE_UPSTREAM, "clock failure lost");
+		CHECK(bytes.to_upstream == test->seed, "clock failure did not follow seed delivery");
+	} else if (test->send_error == EPIPE || test->send_error == ECONNRESET) {
+		CHECK(status == NET_RELAY_ERROR && errno == test->send_error && error.number == errno, "seed write error lost");
+		CHECK(error.operation == NET_RELAY_OP_SEND && error.side == NET_RELAY_SIDE_UPSTREAM, "wrong seed write error context");
+		CHECK(bytes.to_upstream == test->before_error && error.pending_bytes == test->seed + test->tail - test->before_error, "wrong partial seed accounting");
+		CHECK(!test->notify_at || relay_probe.callback_errno == relay_probe.retry_errno, "callback changed errno before the next send");
+	} else {
+		CHECK(status == NET_RELAY_CLOSED && bytes.to_upstream == test->seed + test->tail && bytes.to_client == sizeof(response), "wrong seeded relay result");
+		CHECK(relay_read_exact(client[0], received, sizeof(response), RELAY_TEST_IO_TIMEOUT_MS) && memcmp(response, received, sizeof(response)) == 0, "reverse payload changed");
+		if (test->write_limit == 1) {
+			CHECK(relay_probe.notified_writes == test->seed, "short-write notification came at the wrong send");
+		}
+		if (test->send_error == EAGAIN) {
+			CHECK(relay_probe.notified_replies > 0, "reverse traffic did not precede seed completion");
+		}
+	}
+	CHECK(relay_read_exact(upstream[0], received, relay_probe.sent, RELAY_TEST_IO_TIMEOUT_MS) && memcmp(payload, received, relay_probe.sent) == 0, "initial payload changed");
+	test_result = true;
+
+cleanup:
+	relay_probe = (relay_seed_probe){ .upstream_fd = -1 };
+	relay_send_injection_pending = false;
+	relay_send_injection_error = EAGAIN;
+	for (size_t index = 0; index < 2; index++) {
+		if (client[index] >= 0) {
+			close(client[index]);
+		}
+		if (upstream[index] >= 0) {
+			close(upstream[index]);
+		}
+	}
+	return test_result;
+}
+
 static bool relay_test_write_error(int number) {
 	int client[2] = { -1, -1 }, upstream[2] = { -1, -1 };
 	static const char payload[] = "queued response";
@@ -574,7 +669,7 @@ static bool relay_test_write_error(int number) {
 		relay_send_injection_pending = true;
 	}
 	net_relay_error error;
-	net_relay_status status = net_relay(client[1], upstream[1], NULL, 0, NULL, &error);
+	net_relay_status status = net_relay(client[1], upstream[1], NULL, 0, NULL, NULL, &error);
 	client[1] = upstream[1] = -1;
 	CHECK(status == NET_RELAY_ERROR && errno == number && error.number == number, "write error number was lost");
 	CHECK(error.side == NET_RELAY_SIDE_CLIENT && error.operation == NET_RELAY_OP_SEND, "write error side or operation was lost");
@@ -596,29 +691,63 @@ cleanup:
 }
 
 /* section: functions (exported) */
+int __real_clock_gettime(clockid_t clock_id, struct timespec *time);
 ssize_t __real_send(int socket_fd, const void *buffer, size_t size, int flags);
 
+int __wrap_clock_gettime(clockid_t clock_id, struct timespec *time) {
+	if (relay_probe.clock_error && relay_probe.sent > 0 && clock_id == CLOCK_MONOTONIC) {
+		relay_probe.clock_error = false;
+		errno = EIO;
+		return -1;
+	}
+	return __real_clock_gettime(clock_id, time);
+}
+
 ssize_t __wrap_send(int socket_fd, const void *buffer, size_t size, int flags) {
-	if (relay_send_injection_pending && socket_fd == relay_send_injection_fd) {
+	bool inject = relay_send_injection_pending && socket_fd == relay_send_injection_fd;
+	if (inject) {
 		if (relay_send_injection_allowance == 0) {
 			relay_send_injection_pending = false;
+			relay_probe.retry_errno = errno;
 			errno = relay_send_injection_error;
 			return -1;
 		}
 		if (size > relay_send_injection_allowance) {
 			size = relay_send_injection_allowance;
 		}
-		ssize_t result = __real_send(socket_fd, buffer, size, flags);
-		if (result > 0) {
+	}
+	if (socket_fd == relay_probe.upstream_fd && relay_probe.write_limit && size > relay_probe.write_limit) {
+		size = relay_probe.write_limit;
+	}
+	ssize_t result = __real_send(socket_fd, buffer, size, flags);
+	if (result > 0) {
+		if (inject) {
 			relay_send_injection_allowance -= (size_t)result;
 		}
-		return result;
+		if (socket_fd == relay_probe.upstream_fd) {
+			relay_probe.sent += (size_t)result;
+			relay_probe.writes++;
+		} else if (relay_probe.upstream_fd >= 0) {
+			relay_probe.replies++;
+		}
 	}
-	return __real_send(socket_fd, buffer, size, flags);
+	return result;
 }
 
 /* section: functions (entry point) */
 int main(void) {
+	static const relay_seed_case seeds[] = {
+		{ .seed = 8, .notify_at = 8 },
+		{ .seed = 8, .tail = 4, .write_limit = 1, .notify_at = 8 },
+		{ .seed = 8, .before_error = 3, .send_error = EAGAIN, .notify_at = 8 },
+		{ .seed = 8, .before_error = 3, .send_error = EINTR, .notify_at = 8 },
+		{ .seed = 8, .before_error = 3, .send_error = EPIPE },
+		{ .seed = 8, .before_error = 3, .send_error = ECONNRESET },
+		{ .seed = 8, .tail = 4, .write_limit = 10, .notify_at = 10 },
+		{ .seed = 8, .tail = 4, .before_error = 8, .send_error = EPIPE, .notify_at = 8 },
+		{ .seed = 8, .clock_error = true },
+		{ .tail = 8 }
+	};
 	signal(SIGPIPE, SIG_IGN);
 	if (!relay_test_arguments()) {
 		fprintf(stderr, "argument test failed\n");
@@ -631,6 +760,12 @@ int main(void) {
 	if (!relay_test_seed()) {
 		fprintf(stderr, "seed test failed\n");
 		return EXIT_FAILURE;
+	}
+	for (size_t i = 0; i < sizeof(seeds) / sizeof(seeds[0]); i++) {
+		if (!relay_test_seed_boundary(&seeds[i])) {
+			fprintf(stderr, "seed boundary case %zu failed\n", i);
+			return EXIT_FAILURE;
+		}
 	}
 	if (!relay_test_stream()) {
 		fprintf(stderr, "stream test failed\n");
