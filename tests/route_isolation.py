@@ -20,7 +20,7 @@ ALIASES = ["game.example"] + [f"alias-{i}.example" for i in range(4095)]
 
 
 class Listener:
-    def __init__(self, binary, directory, notify, port, aliases, startup, level):
+    def __init__(self, binary, directory, notify, port, aliases, startup, level, dns):
         self.root = Path(directory)
         self.hosts = self.root / "route-isolation.hosts"
         self.hosts.write_text("127.0.0.1 local.example\n")
@@ -33,6 +33,9 @@ class Listener:
         self.port = unused_port()
         self.route = {"vhost": aliases, "address": "127.0.0.1", "port": port, "rewrite": False}
         self.settings = {"log": {"filename": str(self.log), "level": level}, "listen": {"address": "127.0.0.1", "port": self.port}, "proxy": [self.route]}
+        if dns:
+            self.route["vhost"] = "direct.example"
+            self.settings["proxy"].append({"vhost": aliases, "address": "srv.invalid", "srv_failover": True, "rewrite": True, "pheader": True})
         self.config.write_text(json.dumps(self.settings))
         self.notify = notify
         notify.bind(str(self.root / "notify"))
@@ -40,6 +43,8 @@ class Listener:
         if startup:
             self.inject(*startup)
         env = dict(os.environ, LC_ALL="C", MCRELAY_TEST_ROUTE_ISOLATION="1", NOTIFY_SOCKET=notify.getsockname())
+        if dns:
+            env["MCRELAY_BENCH_DNS_PORT"] = str(dns.sock.getsockname()[1])
         with self.console.open("w") as output:
             self.process = subprocess.Popen([binary, "run", "-c", str(self.config)], cwd=directory, env=env, start_new_session=True,
                                             stdin=subprocess.DEVNULL, stdout=output, stderr=output)
@@ -75,15 +80,15 @@ class Listener:
     def stopped(self, expected):
         assert self.process.wait(timeout=10) == expected, self.console.read_text()
         assert not list(self.root.glob("fail-*")), "fault injection was bypassed"
-        assert not self.events("inherited"), self.trace.read_text()
+        assert not self.events("inherited") and not self.events("forbidden"), self.trace.read_text()
         assert Counter(self.events("allocate")) == Counter(self.events("release")), self.trace.read_text()
         self.verified = True
 
 
 @contextmanager
-def listener(binary, port=9, *, aliases="game.example", startup=None, level=3):
+def listener(binary, port=9, *, aliases="game.example", startup=None, level=3, dns=None):
     with tempfile.TemporaryDirectory(prefix="mrs-route-") as directory, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
-        server = Listener(binary, directory, notify, port, aliases, startup, level)
+        server = Listener(binary, directory, notify, port, aliases, startup, level, dns)
         try:
             if not startup:
                 server.ready()

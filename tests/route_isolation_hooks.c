@@ -8,6 +8,7 @@
 /* section: headers (library) */
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -37,13 +38,20 @@ typedef struct {
 static bool allocating;
 static route_storage_kind current_kind;
 static bool enabled;
+static bool fork_forbidden;
 static size_t page_size;
 static size_t range_count;
-static route_range ranges[256];
+static route_range ranges[16384];
 
 /* section: functions (local) */
 static const char *kind_name(route_storage_kind kind) {
-	return kind == ROUTE_STORAGE_TABLE ? "table" : "activity";
+	static const char *const names[ROUTE_STORAGE_KIND_COUNT] = {
+		[ROUTE_STORAGE_TABLE] = "table",
+		[ROUTE_STORAGE_ACTIVITY] = "activity",
+		[ROUTE_STORAGE_SRV_TARGET] = "target",
+		[ROUTE_STORAGE_SRV_ENTRY] = "entry"
+	};
+	return names[kind];
 }
 
 static bool inject(route_storage_kind kind, const char *operation) {
@@ -74,6 +82,11 @@ route_storage_status __real_route_storage_allocate(route_storage *storage, route
 
 pid_t __wrap_fork(void) {
 	int previous_errno = errno;
+	if (fork_forbidden) {
+		observe("forbidden", "fork", 1);
+		errno = ECANCELED;
+		return -1;
+	}
 	if (enabled && unlink("fail-fork") == 0) {
 		errno = EAGAIN;
 		return -1;
@@ -83,9 +96,9 @@ pid_t __wrap_fork(void) {
 	if (child == 0 && enabled) {
 		/* Check every tracked page before helper or worker initialization can reuse the holes. */
 		int saved = errno;
-		size_t tables = 0;
+		size_t counts[ROUTE_STORAGE_KIND_COUNT] = { 0 };
 		for (size_t i = 0; i < range_count; i++) {
-			tables += ranges[i].kind == ROUTE_STORAGE_TABLE;
+			counts[ranges[i].kind]++;
 			for (size_t offset = 0; offset < ranges[i].length; offset += page_size) {
 				unsigned char resident;
 				if (mincore((unsigned char *)ranges[i].base + offset, page_size, &resident) != -1 || errno != ENOMEM) {
@@ -94,9 +107,26 @@ pid_t __wrap_fork(void) {
 				}
 			}
 		}
-		char counts[48];
-		snprintf(counts, sizeof(counts), "%zu/%zu", tables, range_count - tables);
-		observe("fork", counts, (size_t)getpid());
+		char label[48];
+		snprintf(label, sizeof(label), "%zu/%zu", counts[ROUTE_STORAGE_TABLE], counts[ROUTE_STORAGE_ACTIVITY]);
+		if (counts[ROUTE_STORAGE_SRV_TARGET] || counts[ROUTE_STORAGE_SRV_ENTRY]) {
+			char dynamic[48];
+			snprintf(dynamic, sizeof(dynamic), "%zu/%zu", counts[ROUTE_STORAGE_SRV_TARGET], counts[ROUTE_STORAGE_SRV_ENTRY]);
+			observe("dynamic", dynamic, (size_t)getpid());
+		}
+		observe("fork", label, (size_t)getpid());
+		/* Delay a selected child until the listener has replaced its SRV answer. */
+		if (unlink("hold-child") == 0) {
+			observe("held", "child", (size_t)getpid());
+			for (unsigned i = 0; i < 1000; i++) {
+				if (unlink("resume-child") == 0) {
+					errno = saved;
+					return child;
+				}
+				usleep(10000);
+			}
+			_exit(EXIT_FAILURE);
+		}
 		errno = saved;
 	}
 	return child;
@@ -120,6 +150,10 @@ void *__wrap_mmap(void *address, size_t length, int protection, int flags, int f
 
 int __wrap_munmap(void *address, size_t length) {
 	if (allocating && inject(current_kind, "rollback")) {
+		fork_forbidden = true;
+		if (unlink("stop-on-rollback") == 0) {
+			raise(SIGSTOP);
+		}
 		errno = EBUSY;
 		return -1;
 	}
