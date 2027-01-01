@@ -243,26 +243,27 @@ static bool resolution_static_build(const hosts_table *hosts, const char *json, 
 	entry_array_length = keys;
 	entry_array_count = 0;
 	size_t start = allocation_count;
-	CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK, "static entry build failed");
+	CHECK(route_resolution_build(bindings, hosts, cache, &activity_pool.storage, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK, "static entry build failed");
 	*allocations = allocation_count - start;
 	CHECK(entry_array_count == (keys == 0 ? 0U : 1U), "expected one array for nonempty bindings and none for numeric routes");
 	route_resolution_destroy(resolution);
 	resolution = NULL;
 	for (size_t i = 1; i <= *allocations; i++) {
 		fail_allocation = allocation_count + i;
-		CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_MEMORY && resolution == NULL, "allocation failure exposed a coordinator");
+		CHECK(route_resolution_build(bindings, hosts, cache, &activity_pool.storage, &now, &resolution) == ROUTE_RESOLUTION_BUILD_MEMORY && resolution == NULL,
+			"allocation failure exposed a coordinator");
 		CHECK(resolution_cache_entry_count(cache) == keys, "failed build released a borrowed key");
 	}
 	fail_allocation = 0;
 	/* A missing last binding forces rollback after indexing all preceding slots. */
 	override_entry_count = keys + 1;
-	CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_MEMORY && resolution == NULL, "incomplete bindings exposed a coordinator");
+	CHECK(route_resolution_build(bindings, hosts, cache, &activity_pool.storage, &now, &resolution) == ROUTE_RESOLUTION_BUILD_MEMORY && resolution == NULL, "incomplete bindings exposed a coordinator");
 	override_entry_count = SIZE_MAX;
 	start = allocation_count;
-	CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_MEMORY && resolution == NULL && start == allocation_count,
+	CHECK(route_resolution_build(bindings, hosts, cache, &activity_pool.storage, &now, &resolution) == ROUTE_RESOLUTION_BUILD_MEMORY && resolution == NULL && start == allocation_count,
 		"entry array overflow reached allocation");
 	override_entry_count = 0;
-	CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK, "could not reuse bindings after a failed build");
+	CHECK(route_resolution_build(bindings, hosts, cache, &activity_pool.storage, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK, "could not reuse bindings after a failed build");
 	test_result = true;
 
 cleanup:
@@ -288,14 +289,14 @@ static bool resolution_test_arguments(const hosts_table *hosts) {
 	const struct timespec now = { .tv_sec = 100 };
 	struct timespec invalid_time = { .tv_sec = -1 };
 	CHECK(cache != NULL && resolution_bindings_build(json, hosts, cache, &config, &routes, &bindings), "argument fixtures could not be prepared");
-	CHECK(route_resolution_build(NULL, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT, "NULL bindings were accepted");
-	CHECK(route_resolution_build(bindings, NULL, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT, "NULL hosts were accepted");
-	CHECK(route_resolution_build(bindings, hosts, NULL, &now, &resolution) == ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT, "NULL cache was accepted");
-	CHECK(route_resolution_build(bindings, hosts, cache, NULL, &resolution) == ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT, "NULL build time was accepted");
-	CHECK(route_resolution_build(bindings, hosts, cache, &invalid_time, &resolution) == ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT, "invalid build time was accepted");
-	CHECK(route_resolution_build(bindings, hosts, cache, &now, NULL) == ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT, "NULL build output was accepted");
-	CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK && resolution != NULL, "valid coordinator could not be built");
-	CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT, "nonempty build output was accepted");
+	CHECK(route_resolution_build(NULL, hosts, cache, &activity_pool.storage, &now, &resolution) == ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT, "NULL bindings were accepted");
+	CHECK(route_resolution_build(bindings, NULL, cache, &activity_pool.storage, &now, &resolution) == ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT, "NULL hosts were accepted");
+	CHECK(route_resolution_build(bindings, hosts, NULL, &activity_pool.storage, &now, &resolution) == ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT, "NULL cache was accepted");
+	CHECK(route_resolution_build(bindings, hosts, cache, &activity_pool.storage, NULL, &resolution) == ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT, "NULL build time was accepted");
+	CHECK(route_resolution_build(bindings, hosts, cache, &activity_pool.storage, &invalid_time, &resolution) == ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT, "invalid build time was accepted");
+	CHECK(route_resolution_build(bindings, hosts, cache, &activity_pool.storage, &now, NULL) == ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT, "NULL build output was accepted");
+	CHECK(route_resolution_build(bindings, hosts, cache, &activity_pool.storage, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK && resolution != NULL, "valid coordinator could not be built");
+	CHECK(route_resolution_build(bindings, hosts, cache, &activity_pool.storage, &now, &resolution) == ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT, "nonempty build output was accepted");
 	CHECK(route_resolution_destination_count(NULL) == 0 && route_resolution_destination_count(resolution) == 1, "destination count argument handling was incorrect");
 	route_resolution_destination_view destination;
 	memset(&destination, 0xFF, sizeof(destination));
@@ -359,8 +360,8 @@ static bool resolution_test_dynamic_lifetime(const hosts_table *hosts) {
 		}
 	}
 	heap_watch = true;
-	CHECK(route_resolution_build(bindings, hosts, cache, &now, &retired) == ROUTE_RESOLUTION_BUILD_OK
-		&& route_resolution_build(bindings, hosts, cache, &now, &active) == ROUTE_RESOLUTION_BUILD_OK && heap_count > 0, "cannot build two warm coordinators");
+	CHECK(route_resolution_build(bindings, hosts, cache, &activity_pool.storage, &now, &retired) == ROUTE_RESOLUTION_BUILD_OK
+		&& route_resolution_build(bindings, hosts, cache, &activity_pool.storage, &now, &active) == ROUTE_RESOLUTION_BUILD_OK && heap_count > 0, "cannot build two warm coordinators");
 	CHECK(route_resolution_destination_get(active, 0, &view) && view.target_count == 4 && view.srv_record_count == 6
 		&& route_resolution_destination_target_get(active, 0, 3, &a) && a.ipv4_entry == owners[2].ipv4_entry && a.ipv6_entry == owners[2].ipv6_entry, "static keys lost or duplicated");
 	CHECK(route_resolution_destination_target_get(active, 0, 0, &a) && route_resolution_destination_target_get(active, 1, 0, &b)
@@ -418,7 +419,7 @@ static bool resolution_test_generation(const hosts_table *hosts) {
 	const struct timespec now = { .tv_sec = 200, .tv_nsec = 300 };
 	resolver_supervisor *supervisor = (resolver_supervisor *)(uintptr_t)1;
 	CHECK(cache != NULL && resolution_bindings_build(json, hosts, cache, &config, &routes, &bindings), "generation fixtures could not be prepared");
-	CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK && resolution != NULL, "generation coordinator could not be built");
+	CHECK(route_resolution_build(bindings, hosts, cache, &activity_pool.storage, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK && resolution != NULL, "generation coordinator could not be built");
 	CHECK(route_resolution_destination_count(resolution) == 4 && !route_resolution_warmup_complete(resolution), "initial generation terminal state was incorrect");
 	route_resolution_destination_view numeric;
 	route_resolution_destination_view local;
@@ -527,7 +528,7 @@ static bool resolution_test_generation(const hosts_table *hosts) {
 		&& route_resolution_destination_get(resolution, 3, &srv) && srv.first_terminal && srv.result == ROUTE_RESOLUTION_DESTINATION_AVAILABLE
 		&& route_resolution_warmup_complete(resolution), "SRV route did not complete after every target source reached a terminal result");
 	CHECK(route_bindings_build(routes, hosts, cache, &bindings_second) == ROUTE_BINDINGS_BUILD_OK && bindings_second != NULL, "replacement bindings generation could not be built");
-	CHECK(route_resolution_build(bindings_second, hosts, cache, &now, &resolution_second) == ROUTE_RESOLUTION_BUILD_OK && resolution_second != NULL
+	CHECK(route_resolution_build(bindings_second, hosts, cache, &activity_pool.storage, &now, &resolution_second) == ROUTE_RESOLUTION_BUILD_OK && resolution_second != NULL
 		&& resolution_cache_entry_count(cache) == 5, "replacement coordinator did not retain fresh SRV target entries before handoff");
 	CHECK(resolution_dispose_in_worker(resolution_second, bindings_second, resolution, bindings), "worker failed to dispose of two generations sharing cached answers");
 	route_resolution_destroy(resolution);
@@ -573,7 +574,8 @@ static bool resolution_test_mixed_ownership(const hosts_table *hosts) {
 	CHECK(cache != NULL && resolution_bindings_build(json, hosts, cache, &config, &routes, &bindings) && route_bindings_entry_count(bindings) == 3, "mixed bindings could not be prepared");
 	CHECK(route_bindings_destination_get(bindings, 0, &srv) && route_bindings_destination_get(bindings, 1, &direct)
 		&& resolution_srv_publish(srv.srv_entry, targets, 2, 30, &now) && resolution_address_publish(direct.ipv4_entry, AF_INET, "192.0.2.80", 30, &now), "mixed cache could not be warmed");
-	CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK && resolution_cache_entry_count(cache) == 5, "warm expansion did not reuse static keys");
+	CHECK(route_resolution_build(bindings, hosts, cache, &activity_pool.storage, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK && resolution_cache_entry_count(cache) == 5,
+		"warm expansion did not reuse static keys");
 	route_resolution_target_view shared;
 	route_resolution_destination_view view;
 	CHECK(route_resolution_destination_target_get(resolution, 0, 0, &shared) && shared.ipv4_entry == direct.ipv4_entry && shared.ipv6_entry == direct.ipv6_entry
@@ -639,7 +641,8 @@ static bool resolution_test_release_statuses(const hosts_table *hosts) {
 	for (size_t fixture_index = 0; fixture_index < sizeof(fixtures) / sizeof(fixtures[0]); fixture_index++) {
 		cache = resolver_cache_create(NULL);
 		CHECK(cache != NULL && resolution_bindings_build(json, hosts, cache, &config, &routes, &bindings), "release-status fixtures could not be prepared");
-		CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK && resolution != NULL, "release-status coordinator could not be built");
+		CHECK(route_resolution_build(bindings, hosts, cache, &activity_pool.storage, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK && resolution != NULL,
+			"release-status coordinator could not be built");
 		resolver_cache_entry *entry = NULL;
 		CHECK(route_bindings_entry_get(bindings, 0, &entry), "release-status entry could not be read");
 		resolution_schedule_reset(supervisor, &now);
@@ -695,7 +698,8 @@ static bool resolution_test_schedule_statuses(const hosts_table *hosts) {
 	for (size_t fixture_index = 0; fixture_index < sizeof(fixtures) / sizeof(fixtures[0]); fixture_index++) {
 		cache = resolver_cache_create(NULL);
 		CHECK(cache != NULL && resolution_bindings_build(json, hosts, cache, &config, &routes, &bindings), "schedule-status fixtures could not be prepared");
-		CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK && resolution != NULL, "schedule-status coordinator could not be built");
+		CHECK(route_resolution_build(bindings, hosts, cache, &activity_pool.storage, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK && resolution != NULL,
+			"schedule-status coordinator could not be built");
 		resolver_cache_entry *entry = NULL;
 		CHECK(route_bindings_entry_get(bindings, 0, &entry), "schedule-status entry could not be read");
 		resolution_schedule_reset(supervisor, &now);
@@ -747,7 +751,7 @@ static bool resolution_test_shared_targets(const hosts_table *hosts) {
 		CHECK(route_bindings_destination_get(bindings, destination_index, &binding) && binding.source == ROUTE_BINDING_SOURCE_DNS_SRV
 			&& resolution_srv_publish(binding.srv_entry, targets, 1, 30, &now), "shared-target SRV fixture could not be published");
 	}
-	CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK && resolution != NULL
+	CHECK(route_resolution_build(bindings, hosts, cache, &activity_pool.storage, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK && resolution != NULL
 		&& resolution_cache_entry_count(cache) == 4, "shared-target coordinator did not deduplicate dynamic cache entries generation-wide");
 	route_resolution_destination_view first_destination;
 	route_resolution_destination_view second_destination;
@@ -842,7 +846,7 @@ static bool resolution_test_srv_terminals(const hosts_table *hosts) {
 	route_table *routes = NULL;
 	const struct timespec now = { .tv_sec = 300, .tv_nsec = 400 };
 	CHECK(cache != NULL && resolution_bindings_build(json, hosts, cache, &config, &routes, &bindings), "SRV terminal fixtures could not be prepared");
-	CHECK(route_resolution_build(bindings, hosts, cache, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK && resolution != NULL, "SRV terminal coordinator could not be built");
+	CHECK(route_resolution_build(bindings, hosts, cache, &activity_pool.storage, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK && resolution != NULL, "SRV terminal coordinator could not be built");
 	for (size_t destination_index = 0; destination_index < 2; destination_index++) {
 		route_binding_view binding;
 		CHECK(route_bindings_destination_get(bindings, destination_index, &binding) && binding.source == ROUTE_BINDING_SOURCE_DNS_SRV, "SRV terminal binding was incorrect");

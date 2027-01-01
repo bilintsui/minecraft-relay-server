@@ -193,7 +193,7 @@ static bool waiter_fixture_build(waiter_fixture *fixture, const hosts_table *hos
 	fixture->reference_count = 1;
 	return fixture->cache != NULL && fixture->config.proxy != NULL && route_table_build(&fixture->config, &activity_pool, NULL, &fixture->routes) == ROUTE_TABLE_BUILD_OK
 		&& route_bindings_build(fixture->routes, hosts, fixture->cache, &fixture->bindings) == ROUTE_BINDINGS_BUILD_OK
-		&& route_resolution_build(fixture->bindings, hosts, fixture->cache, now, &fixture->resolution) == ROUTE_RESOLUTION_BUILD_OK;
+		&& route_resolution_build(fixture->bindings, hosts, fixture->cache, &activity_pool.storage, now, &fixture->resolution) == ROUTE_RESOLUTION_BUILD_OK;
 }
 
 static void waiter_fixture_destroy(waiter_fixture *fixture) {

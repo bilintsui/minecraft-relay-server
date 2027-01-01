@@ -150,7 +150,7 @@ static bool endpoint_fixture_build(endpoint_fixture *fixture, const hosts_table 
 	fixture->identity = 42;
 	return fixture->cache != NULL && fixture->config.proxy != NULL && route_table_build(&fixture->config, &activity_pool, NULL, &fixture->routes) == ROUTE_TABLE_BUILD_OK
 		&& route_bindings_build(fixture->routes, hosts, fixture->cache, &fixture->bindings) == ROUTE_BINDINGS_BUILD_OK
-		&& route_resolution_build(fixture->bindings, hosts, fixture->cache, now, &fixture->resolution) == ROUTE_RESOLUTION_BUILD_OK;
+		&& route_resolution_build(fixture->bindings, hosts, fixture->cache, &activity_pool.storage, now, &fixture->resolution) == ROUTE_RESOLUTION_BUILD_OK;
 }
 
 static void endpoint_fixture_destroy(endpoint_fixture *fixture) {
@@ -806,7 +806,7 @@ static bool endpoint_test_srv_storage(const hosts_table *hosts) {
 				&& current.activity == previous.activity, "changing ordering demand broke activity inheritance");
 		}
 		size_t before = order_builds;
-		CHECK(route_resolution_build(fixture->bindings, hosts, cache, &now, &fixture->resolution) == ROUTE_RESOLUTION_BUILD_OK, "cannot expand a warm SRV owner");
+		CHECK(route_resolution_build(fixture->bindings, hosts, cache, &activity_pool.storage, &now, &fixture->resolution) == ROUTE_RESOLUTION_BUILD_OK, "cannot expand a warm SRV owner");
 		if (i == 0) {
 			CHECK(endpoint_srv_publish(fixture, binding.srv_entry, 0, records, 2, 60, &now), "cannot populate the initial owner");
 		}

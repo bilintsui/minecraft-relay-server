@@ -93,7 +93,7 @@ static listener_route_prepare_status listener_route_resolution_prepare(listener_
 	if (clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
 		return LISTENER_ROUTE_PREPARE_TIME_ERROR;
 	}
-	route_resolution_build_status status = route_resolution_build(bindings, hosts, context->dns_cache, &now, result);
+	route_resolution_build_status status = route_resolution_build(bindings, hosts, context->dns_cache, &context->activity_pool.storage, &now, result);
 	if (status == ROUTE_RESOLUTION_BUILD_OK) {
 		return LISTENER_ROUTE_PREPARE_OK;
 	}

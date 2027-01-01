@@ -22,6 +22,7 @@
 #include "../resolver/supervisor.h"
 #include "../timeutil.h"
 #include "bindings.h"
+#include "pool.h"
 #include "prewarmer.h"
 #include "srv.h"
 
@@ -64,6 +65,26 @@ struct route_resolution_entry {
 	size_t use_count;
 };
 typedef struct {
+	route_resolution_entry value;
+	route_pool_link link;
+} route_resolution_entry_slot;
+typedef struct {
+	route_pool_block block;
+	route_resolution_entry_slot slots[];
+} route_resolution_entry_block;
+typedef struct {
+	char prefix;
+	route_resolution_entry_slot slot;
+} route_resolution_entry_alignment;
+typedef char route_resolution_entry_layout_check[offsetof(route_resolution_entry_slot, value) == 0
+	&& offsetof(route_resolution_entry_block, slots) % offsetof(route_resolution_entry_alignment, slot) == 0
+	&& sizeof(route_resolution_entry_slot) % offsetof(route_resolution_entry_alignment, slot) == 0 ? 1 : -1];
+typedef struct route_resolution_hosts {
+	hosts_address_result result;
+	struct route_resolution_hosts *next;
+	struct route_resolution_hosts *previous;
+} route_resolution_hosts;
+typedef struct {
 	bool refresh_only;
 	bool release_background;
 	resolver_supervisor *supervisor;
@@ -83,7 +104,7 @@ typedef struct {
 typedef struct route_resolution_target {
 	uint64_t hash;
 	struct route_resolution_target *hash_next;
-	hosts_address_result hosts;
+	route_resolution_hosts *hosts;
 	route_resolution_entry *ipv4_entry;
 	route_resolution_entry *ipv6_entry;
 	char name[NS_MAXDNAME];
@@ -91,7 +112,25 @@ typedef struct route_resolution_target {
 	route_resolution_target_source source;
 	size_t use_count;
 } route_resolution_target;
+typedef struct {
+	route_resolution_target value;
+	route_pool_link link;
+} route_resolution_target_slot;
+typedef struct {
+	route_pool_block block;
+	route_resolution_target_slot slots[];
+} route_resolution_target_block;
+typedef struct {
+	char prefix;
+	route_resolution_target_slot slot;
+} route_resolution_target_alignment;
+typedef char route_resolution_target_layout_check[offsetof(route_resolution_target_slot, value) == 0
+	&& offsetof(route_resolution_target_block, slots) % offsetof(route_resolution_target_alignment, slot) == 0
+	&& sizeof(route_resolution_target_slot) % offsetof(route_resolution_target_alignment, slot) == 0 ? 1 : -1];
 struct route_resolution {
+	route_pool entry_pool;
+	route_pool target_pool;
+	route_resolution_hosts *hosts_results;
 	size_t bucket_count;
 	route_resolution_entry **buckets;
 	resolver_cache *cache;
@@ -206,7 +245,7 @@ static route_resolution_entry *route_resolution_dynamic_entry_acquire(route_reso
 		*created = false;
 		return entry;
 	}
-	entry = calloc(1, sizeof(*entry));
+	entry = route_pool_allocate(&resolution->entry_pool);
 	if (entry == NULL) {
 		resolver_cache_entry_release(cache_entry);
 		return NULL;
@@ -300,7 +339,7 @@ static route_resolution_operation_status route_resolution_entry_remove(route_res
 	}
 	route_resolution_entry_queue_remove(resolution, entry);
 	resolver_cache_entry_release(entry->cache_entry);
-	free(entry);
+	route_pool_release(&resolution->entry_pool, entry);
 	return status;
 }
 
@@ -322,6 +361,23 @@ static route_resolution_operation_status route_resolution_dependency_unlink(rout
 	}
 	memset(dependency, 0, sizeof(*dependency));
 	return route_resolution_entry_remove(resolution, entry, context);
+}
+
+/* Hosts results have an independent heap list, so a child needs neither hash index. */
+static void route_resolution_hosts_remove(route_resolution *resolution, route_resolution_hosts *node) {
+	if (node == NULL) {
+		return;
+	}
+	if (node->previous == NULL) {
+		resolution->hosts_results = node->next;
+	} else {
+		node->previous->next = node->next;
+	}
+	if (node->next != NULL) {
+		node->next->previous = node->previous;
+	}
+	hosts_address_result_destroy(&node->result);
+	free(node);
 }
 
 static route_resolution_operation_status route_resolution_operation_merge(route_resolution_operation_status current, route_resolution_operation_status update) {
@@ -362,36 +418,17 @@ static void route_resolution_release_target_arrays(route_resolution_target_set *
 	free(targets->targets);
 }
 
-/* The entry index mixes slots in the static array with individually allocated dynamic entries. */
-static void route_resolution_resources_destroy(route_resolution *resolution, bool release_entries) {
-	if (resolution == NULL) {
-		return;
-	}
+static void route_resolution_resources_destroy(route_resolution *resolution) {
 	if (resolution->destinations != NULL) {
 		for (size_t i = 0; i < resolution->destination_count; i++) {
 			route_resolution_release_target_arrays(&resolution->destinations[i].targets);
 		}
 	}
-	for (size_t bucket = 0; bucket < resolution->bucket_count; bucket++) {
-		route_resolution_target *target = resolution->target_buckets == NULL ? NULL : resolution->target_buckets[bucket];
-		while (target != NULL) {
-			route_resolution_target *next = target->hash_next;
-			hosts_address_result_destroy(&target->hosts);
-			free(target);
-			target = next;
-		}
-		route_resolution_entry *entry = resolution->buckets == NULL ? NULL : resolution->buckets[bucket];
-		while (entry != NULL) {
-			route_resolution_entry *next = entry->hash_next;
-			if (entry->owned) {
-				if (release_entries) {
-					resolver_cache_entry_release(entry->cache_entry);
-				}
-				free(entry);
-			}
-			entry = next;
-		}
+	while (resolution->hosts_results != NULL) {
+		route_resolution_hosts_remove(resolution, resolution->hosts_results);
 	}
+	route_pool_destroy(&resolution->entry_pool);
+	route_pool_destroy(&resolution->target_pool);
 	free(resolution->buckets);
 	free(resolution->destinations);
 	free(resolution->static_entries);
@@ -527,12 +564,25 @@ static bool route_resolution_target_prepare(route_resolution *resolution, route_
 		return true;
 	}
 	memset(&target->numeric_address, 0, sizeof(target->numeric_address));
-	hosts_lookup_status hosts_status = hosts_table_lookup(resolution->hosts, target->name, &target->hosts);
+	hosts_address_result result = { 0 };
+	hosts_lookup_status hosts_status = hosts_table_lookup(resolution->hosts, target->name, &result);
 	if (hosts_status == HOSTS_LOOKUP_OK) {
+		route_resolution_hosts *node = calloc(1, sizeof(*node));
+		if (node == NULL) {
+			hosts_address_result_destroy(&result);
+			return false;
+		}
+		node->result = result;
+		node->next = resolution->hosts_results;
+		if (node->next != NULL) {
+			node->next->previous = node;
+		}
+		resolution->hosts_results = node;
+		target->hosts = node;
 		target->source = ROUTE_RESOLUTION_TARGET_HOSTS;
 		return true;
 	}
-	hosts_address_result_destroy(&target->hosts);
+	hosts_address_result_destroy(&result);
 	if (hosts_status != HOSTS_LOOKUP_NOT_FOUND) {
 		return false;
 	}
@@ -546,19 +596,18 @@ static route_resolution_target *route_resolution_target_create(route_resolution 
 		*created = false;
 		return target;
 	}
-	target = calloc(1, sizeof(*target));
+	target = route_pool_allocate(&resolution->target_pool);
 	if (target == NULL) {
 		return NULL;
 	}
 	if (strlen(name) >= sizeof(target->name)) {
-		free(target);
+		route_pool_release(&resolution->target_pool, target);
 		return NULL;
 	}
 	strcpy(target->name, name);
 	target->hash = hash;
 	if (!route_resolution_target_prepare(resolution, target)) {
-		hosts_address_result_destroy(&target->hosts);
-		free(target);
+		route_pool_release(&resolution->target_pool, target);
 		return NULL;
 	}
 	size_t bucket = route_resolution_target_bucket(resolution, target->hash);
@@ -593,8 +642,8 @@ static route_resolution_operation_status route_resolution_target_remove(route_re
 		}
 		status = route_resolution_operation_merge(status, route_resolution_entry_remove(resolution, target->ipv6_entry, context));
 	}
-	hosts_address_result_destroy(&target->hosts);
-	free(target);
+	route_resolution_hosts_remove(resolution, target->hosts);
+	route_pool_release(&resolution->target_pool, target);
 	return status;
 }
 
@@ -900,8 +949,9 @@ route_resolution_release_status route_resolution_background_release(route_resolu
 	return route_resolution_release_from_operation(status);
 }
 
-route_resolution_build_status route_resolution_build(const route_bindings *bindings, const hosts_table *hosts, resolver_cache *cache, const struct timespec *now, route_resolution **result) {
-	if (bindings == NULL || hosts == NULL || cache == NULL || !timeutil_valid(now) || result == NULL || *result != NULL || RESOLVER_CACHE_ENTRY_LIMIT == 0) {
+route_resolution_build_status route_resolution_build(const route_bindings *bindings, const hosts_table *hosts, resolver_cache *cache, route_storage *storage,
+	const struct timespec *now, route_resolution **result) {
+	if (bindings == NULL || hosts == NULL || cache == NULL || storage == NULL || !timeutil_valid(now) || result == NULL || *result != NULL || RESOLVER_CACHE_ENTRY_LIMIT == 0) {
 		return ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT;
 	}
 	size_t destination_count = route_bindings_destination_count(bindings);
@@ -917,6 +967,18 @@ route_resolution_build_status route_resolution_build(const route_bindings *bindi
 	resolution->bucket_count = (size_t)RESOLVER_CACHE_ENTRY_LIMIT;
 	resolution->cache = cache;
 	resolution->destination_count = destination_count;
+	resolution->entry_pool = (route_pool){
+		.storage = storage,
+		.offset = offsetof(route_resolution_entry_block, slots),
+		.stride = sizeof(route_resolution_entry_slot),
+		.link_offset = offsetof(route_resolution_entry_slot, link)
+	};
+	resolution->target_pool = (route_pool){
+		.storage = storage,
+		.offset = offsetof(route_resolution_target_block, slots),
+		.stride = sizeof(route_resolution_target_slot),
+		.link_offset = offsetof(route_resolution_target_slot, link)
+	};
 	resolution->hosts = hosts;
 	resolution->buckets = calloc(resolution->bucket_count, sizeof(*resolution->buckets));
 	resolution->destinations = calloc(destination_count == 0 ? 1U : destination_count, sizeof(*resolution->destinations));
@@ -1074,8 +1136,8 @@ bool route_resolution_destination_target_get(const route_resolution *resolution,
 		return false;
 	}
 	const route_resolution_target *target = resolution->destinations[destination_index].targets.targets[target_index];
-	result->addresses = target->hosts.addresses;
-	result->address_count = target->hosts.address_count;
+	result->addresses = target->hosts == NULL ? NULL : target->hosts->result.addresses;
+	result->address_count = target->hosts == NULL ? 0 : target->hosts->result.address_count;
 	result->ipv4_entry = target->ipv4_entry == NULL ? NULL : target->ipv4_entry->cache_entry;
 	result->ipv6_entry = target->ipv6_entry == NULL ? NULL : target->ipv6_entry->cache_entry;
 	result->name = target->name;
@@ -1085,11 +1147,25 @@ bool route_resolution_destination_target_get(const route_resolution *resolution,
 }
 
 void route_resolution_destroy(route_resolution *resolution) {
-	route_resolution_resources_destroy(resolution, true);
+	if (resolution == NULL) {
+		return;
+	}
+	if (resolution->buckets != NULL) {
+		for (size_t bucket = 0; bucket < resolution->bucket_count; bucket++) {
+			for (route_resolution_entry *entry = resolution->buckets[bucket]; entry != NULL; entry = entry->hash_next) {
+				if (entry->owned) {
+					resolver_cache_entry_release(entry->cache_entry);
+				}
+			}
+		}
+	}
+	route_resolution_resources_destroy(resolution);
 }
 
 void route_resolution_dispose_in_child(route_resolution *resolution) {
-	route_resolution_resources_destroy(resolution, false);
+	if (resolution != NULL) {
+		route_resolution_resources_destroy(resolution);
+	}
 }
 
 route_prewarm_status route_resolution_schedule(route_resolution *resolution, resolver_supervisor *supervisor, const struct timespec *now, size_t batch_limit) {

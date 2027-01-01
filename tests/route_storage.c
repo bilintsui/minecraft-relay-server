@@ -19,6 +19,7 @@
 
 /* section: headers (project) */
 #include "route/activity.h"
+#include "route/pool.h"
 
 /* section: defines */
 /* glibc redirects mmap to mmap64 in large-file builds, including armhf with 64-bit time. */
@@ -56,6 +57,15 @@ typedef struct {
 	bool fail_unmap;
 	bool invalid;
 } mapping_probe;
+
+typedef struct {
+	uint64_t value;
+	route_pool_link link;
+} pool_slot;
+typedef struct {
+	route_pool_block block;
+	pool_slot slots[];
+} pool_layout;
 
 /* section: global variables */
 static mapping_probe probe;
@@ -194,6 +204,43 @@ static bool page_lifetime(void) {
 	return true;
 }
 
+static bool pool_lifetime(void) {
+	route_storage storage = { .page_size = 4096 };
+	route_pool pool = { .storage = &storage, .offset = offsetof(pool_layout, slots), .stride = sizeof(pool_slot), .link_offset = offsetof(pool_slot, link) };
+	const size_t sizes[] = { 4096, 16384, 65536 };
+	for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+		storage.page_size = sizes[i];
+		pool_slot *first = route_pool_allocate(&pool);
+		CHECK(first && first->value == 0 && pool.last_size == sizes[i]);
+		route_pool_block *block = first->link.block;
+		CHECK(block->capacity == (sizes[i] - pool.offset) / pool.stride);
+		first->value = UINT64_MAX;
+		while (pool.available != NULL) {
+			CHECK(route_pool_allocate(&pool));
+		}
+		CHECK(pool.full == block && block->initialized == block->capacity);
+		pool_slot *next = route_pool_allocate(&pool);
+		CHECK(next && next->link.block != block && pool.last_size == sizes[i == 2 ? i : i + 1]);
+		route_pool_release(&pool, first);
+		CHECK(pool.available == block && route_pool_allocate(&pool) == first && first->value == 0 && block->initialized == block->capacity);
+		route_pool_release(&pool, next);
+		CHECK(pool.available == NULL && pool.full == block);
+		route_pool_destroy(&pool);
+		CHECK(!pool.full && !pool.available && pool.last_size == 0);
+	}
+	pool.stride = storage.page_size - pool.offset;
+	pool_slot *only = route_pool_allocate(&pool);
+	CHECK(only && pool.full && !pool.available);
+	route_pool_release(&pool, only);
+	CHECK(!pool.full && !pool.available && !pool.last_size);
+	pool.stride = SIZE_MAX;
+	CHECK(!route_pool_allocate(&pool));
+	pool.offset = SIZE_MAX;
+	pool.stride = sizeof(pool_slot);
+	CHECK(!route_pool_allocate(&pool));
+	return true;
+}
+
 static bool release_failures(void) {
 	probe = (mapping_probe){ 0 };
 	route_activity_pool pool;
@@ -286,5 +333,6 @@ int __wrap_munmap(void *address, size_t length) {
 
 /* section: functions (entry point) */
 int main(void) {
-	return allocation_failures(ROUTE_STORAGE_TABLE) && allocation_failures(ROUTE_STORAGE_ACTIVITY) && page_geometry() && page_lifetime() && release_failures() ? EXIT_SUCCESS : EXIT_FAILURE;
+	return allocation_failures(ROUTE_STORAGE_TABLE) && allocation_failures(ROUTE_STORAGE_ACTIVITY) && page_geometry() && page_lifetime() && pool_lifetime() && release_failures()
+		? EXIT_SUCCESS : EXIT_FAILURE;
 }

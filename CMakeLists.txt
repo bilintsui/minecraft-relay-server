@@ -27,7 +27,7 @@ add_custom_target(version_header ALL
 	VERBATIM)
 set(RESOLVER_CACHE_SOURCES src/resolver/cache.c src/resolver/cache_pool.c)
 set(RESOLVER_DNS_SOURCES src/resolver/dns.c src/resolver/dns_address.c src/resolver/dns_srv.c)
-set(ROUTE_STORAGE_SOURCES src/route/activity.c src/route/storage.c)
+set(ROUTE_STORAGE_SOURCES src/route/activity.c src/route/pool.c src/route/storage.c)
 set(ROUTE_TABLE_SOURCES ${ROUTE_STORAGE_SOURCES} src/route/table.c)
 add_executable(mcrelay${EXEC_SUFFIX}
 	src/basic.c src/config.c src/connection/dial.c src/connection/observation.c src/connection/setup.c src/connection/setup_long.c src/connection/setup_short.c

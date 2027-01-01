@@ -20,6 +20,7 @@
 #include "../resolver/supervisor.h"
 #include "bindings.h"
 #include "srv.h"
+#include "storage.h"
 
 /* section: types */
 typedef struct route_resolution route_resolution;
@@ -86,7 +87,8 @@ route_resolution_release_status route_resolution_background_release(route_resolu
 /* The bindings, hosts table, and cache must outlive the returned generation coordinator. Building observes fresh entries at now so a replacement generation retains discovered targets
  * before the old generation is destroyed. Forked workers must use route_resolution_dispose_in_child().
  */
-route_resolution_build_status route_resolution_build(const route_bindings *bindings, const hosts_table *hosts, resolver_cache *cache, const struct timespec *now, route_resolution **result);
+route_resolution_build_status route_resolution_build(const route_bindings *bindings, const hosts_table *hosts, resolver_cache *cache, route_storage *storage,
+	const struct timespec *now, route_resolution **result);
 /* Observing a completion never consumes it; the caller remains responsible for completion destruction. */
 /* Completion observation also releases obsolete dynamic background interests through this temporary supervisor context. */
 route_resolution_completion_status route_resolution_completion_observe_with_supervisor(route_resolution *resolution, resolver_supervisor *supervisor,
