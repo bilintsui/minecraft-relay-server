@@ -432,8 +432,6 @@ static void route_resolution_resources_destroy(route_resolution *resolution) {
 	while (resolution->hosts_results != NULL) {
 		route_resolution_hosts_remove(resolution, resolution->hosts_results);
 	}
-	route_pool_destroy(&resolution->entry_pool);
-	route_pool_destroy(&resolution->target_pool);
 	free(resolution->buckets);
 	free(resolution->destinations);
 	free(resolution->static_entries);
@@ -982,12 +980,14 @@ route_resolution_build_status route_resolution_build(const route_bindings *bindi
 	resolution->cache = cache;
 	resolution->destination_count = destination_count;
 	resolution->entry_pool = (route_pool){
+		.kind = ROUTE_STORAGE_SRV_ENTRY,
 		.storage = storage,
 		.offset = offsetof(route_resolution_entry_block, slots),
 		.stride = sizeof(route_resolution_entry_slot),
 		.link_offset = offsetof(route_resolution_entry_slot, link)
 	};
 	resolution->target_pool = (route_pool){
+		.kind = ROUTE_STORAGE_SRV_TARGET,
 		.storage = storage,
 		.offset = offsetof(route_resolution_target_block, slots),
 		.stride = sizeof(route_resolution_target_slot),
@@ -1174,10 +1174,13 @@ void route_resolution_destroy(route_resolution *resolution) {
 			}
 		}
 	}
+	route_pool_destroy(&resolution->entry_pool);
+	route_pool_destroy(&resolution->target_pool);
 	route_resolution_resources_destroy(resolution);
 }
 
 void route_resolution_dispose_in_child(route_resolution *resolution) {
+	/* Only the independent heap allocations survive fork. Even static hash links can point into excluded blocks. */
 	if (resolution != NULL) {
 		route_resolution_resources_destroy(resolution);
 	}

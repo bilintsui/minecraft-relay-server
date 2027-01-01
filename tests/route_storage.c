@@ -113,7 +113,7 @@ static bool fork_exclusion(size_t page_size) {
 		valid = valid && range->excluded && range->length % page_size == 0;
 		for (size_t offset = 0; offset < range->length; offset += page_size) {
 			unsigned char resident;
-			int result = mincore((unsigned char *)range->base + offset, page_size, &resident);
+			int result = mincore((unsigned char *)range->base + offset, 1, &resident);
 			valid = valid && (pid == 0 ? result == -1 && errno == ENOMEM : result == 0);
 		}
 	}
@@ -205,9 +205,10 @@ static bool page_lifetime(void) {
 	return true;
 }
 
-static bool pool_lifetime(void) {
+static bool pool_lifetime(route_storage_kind kind) {
+	probe = (mapping_probe){ 0 };
 	route_storage storage = { .page_size = 4096 };
-	route_pool pool = { .storage = &storage, .offset = offsetof(pool_layout, slots), .stride = sizeof(pool_slot), .link_offset = offsetof(pool_slot, link) };
+	route_pool pool = { .storage = &storage, .kind = kind, .offset = offsetof(pool_layout, slots), .stride = sizeof(pool_slot), .link_offset = offsetof(pool_slot, link) };
 	const size_t sizes[] = { 4096, 16384, 65536 };
 	for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
 		storage.page_size = sizes[i];
@@ -233,7 +234,25 @@ static bool pool_lifetime(void) {
 	pool_slot *only = route_pool_allocate(&pool);
 	CHECK(only && pool.full && !pool.available);
 	route_pool_release(&pool, only);
-	CHECK(!pool.full && !pool.available && !pool.last_size);
+	CHECK(!pool.full && !pool.available && !pool.last_size && !probe.count && !probe.invalid);
+	only = route_pool_allocate(&pool);
+	CHECK(only && fork_exclusion((size_t)sysconf(_SC_PAGESIZE)));
+	probe.fail_unmap = true;
+	errno = ERANGE;
+	route_pool_release(&pool, only);
+	CHECK(errno == ERANGE && pool.available && !pool.full && !pool.available->live && !storage.retired[kind]);
+	unsigned maps = probe.maps;
+	CHECK(storage.diagnostics.release_kind == kind && route_pool_allocate(&pool) == only && maps == probe.maps);
+	route_pool_release(&pool, only);
+	probe.fail_advice = true;
+	void *bad = NULL;
+	CHECK(route_storage_allocate(&storage, kind, storage.page_size, &bad) == ROUTE_STORAGE_FATAL);
+	CHECK(!route_pool_allocate(&pool) && errno == EINVAL && probe.maps == maps + 1);
+	route_pool_destroy(&pool);
+	CHECK(storage.retired[kind] && !pool.available && !pool.full && probe.count == 2);
+	probe.fail_unmap = false;
+	route_storage_destroy(&storage);
+	CHECK(!probe.count && !probe.invalid && !storage.retired[kind] && route_storage_fork_allowed(&storage));
 	pool.stride = SIZE_MAX;
 	CHECK(!route_pool_allocate(&pool));
 	pool.offset = SIZE_MAX;
@@ -356,6 +375,7 @@ int __wrap_munmap(void *address, size_t length) {
 
 /* section: functions (entry point) */
 int main(void) {
-	return allocation_failures(ROUTE_STORAGE_TABLE) && allocation_failures(ROUTE_STORAGE_ACTIVITY) && page_geometry() && page_lifetime() && pool_lifetime()
-		&& pool_mapping(ROUTE_STORAGE_SRV_TARGET) && pool_mapping(ROUTE_STORAGE_SRV_ENTRY) && release_failures() ? EXIT_SUCCESS : EXIT_FAILURE;
+	return allocation_failures(ROUTE_STORAGE_TABLE) && allocation_failures(ROUTE_STORAGE_ACTIVITY) && page_geometry() && page_lifetime()
+		&& pool_lifetime(ROUTE_STORAGE_SRV_TARGET) && pool_lifetime(ROUTE_STORAGE_SRV_ENTRY) && pool_mapping(ROUTE_STORAGE_SRV_TARGET) && pool_mapping(ROUTE_STORAGE_SRV_ENTRY)
+		&& release_failures() ? EXIT_SUCCESS : EXIT_FAILURE;
 }

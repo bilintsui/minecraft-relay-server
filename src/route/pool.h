@@ -29,6 +29,7 @@ typedef struct {
 	route_pool_block *available;
 	route_pool_block *full;
 	route_storage *storage;
+	route_storage_kind kind;
 	size_t offset;
 	size_t stride;
 	size_t link_offset;

@@ -30,6 +30,7 @@
 #include "resolver/supervisor.h"
 #include "route/activity.h"
 #include "route/bindings.h"
+#include "route/pool.h"
 #include "route/prewarmer.h"
 #include "route/resolution.h"
 #include "route/table.h"
@@ -59,6 +60,9 @@ static size_t fail_allocation;
 static size_t heap_count;
 static void *heap_live[1024];
 static bool heap_watch;
+static route_storage_kind injected_kind;
+static size_t injected_slot;
+static bool injected_unprotected;
 static size_t override_entry_count;
 static size_t resolution_release_count;
 static resolver_cache_entry *resolution_release_entries[16];
@@ -398,6 +402,64 @@ cleanup:
 	route_table_destroy(routes);
 	cJSON_Delete(config.proxy);
 	return test_result;
+}
+
+/* Force failures at slot boundaries independent of the architecture's actual page capacity. */
+static bool resolution_test_expansion_failure(const hosts_table *hosts, unsigned path, bool fatal, route_storage_kind kind) {
+	static const char json[] = "[{\"vhost\":[\"srv\"],\"address\":\"srv.example\"}]";
+	static const char *const names[] = { "host.target", "new.target" };
+	bool test_result = false;
+	conf config = { 0 };
+	resolver_cache *cache = resolver_cache_create(NULL);
+	route_bindings *bindings = NULL;
+	route_resolution *resolution = NULL;
+	route_table *routes = NULL;
+	route_binding_view owner;
+	route_resolution_destination_view view;
+	route_storage storage = { .page_size = activity_pool.storage.page_size };
+	const struct timespec now = { .tv_sec = 200 };
+	resolver_supervisor *supervisor = (resolver_supervisor *)(uintptr_t)1;
+	CHECK(cache && resolution_bindings_build(json, hosts, cache, &config, &routes, &bindings) && route_bindings_destination_get(bindings, 0, &owner), "cannot create failure fixture");
+	heap_watch = true;
+	if (path != 0) {
+		CHECK(route_resolution_build(bindings, hosts, cache, &storage, &now, &resolution) == ROUTE_RESOLUTION_BUILD_OK, "cannot build cold coordinator");
+	}
+	CHECK(resolution_srv_publish(owner.srv_entry, names, 2, 60, &now), "cannot store failure fixture");
+	injected_kind = kind;
+	injected_slot = 2;
+	injected_unprotected = fatal;
+	if (path == 0) {
+		route_resolution_build_status status = route_resolution_build(bindings, hosts, cache, &storage, &now, &resolution);
+		CHECK(status == (fatal ? ROUTE_RESOLUTION_BUILD_FATAL : ROUTE_RESOLUTION_BUILD_OK) && (resolution == NULL) == fatal, "warm expansion failure misclassified");
+	} else if (path == 1) {
+		resolution_schedule_reset(supervisor, &now);
+		resolution_schedule_fixtures[0] = (resolution_schedule_fixture){ .entry = owner.srv_entry, .status = RESOLVER_SUPERVISOR_SCHEDULE_FRESH };
+		resolution_schedule_fixture_count = 1;
+		CHECK(route_resolution_schedule(resolution, supervisor, &now, 1) == (fatal ? ROUTE_PREWARM_FATAL : ROUTE_PREWARM_COMPLETE), "prewarm failure misclassified");
+	} else {
+		route_resolution_completion_status status;
+		if (path == 2) {
+			resolver_supervisor_completion completion = resolution_completion(owner.srv_entry, RESOLVER_CACHE_PUBLISH_STORED, RESOLVER_IPC_LOOKUP_OK);
+			status = resolution_completion_observe(resolution, &completion, &now);
+		} else {
+			route_resolution_srv_published(resolution, owner.srv_entry);
+			status = route_resolution_srv_reconcile(resolution, supervisor, &now);
+		}
+		CHECK(status == (fatal ? ROUTE_RESOLUTION_COMPLETION_FATAL : ROUTE_RESOLUTION_COMPLETION_OK), "completion failure misclassified");
+	}
+	CHECK(!injected_slot && route_storage_fork_allowed(&storage) != fatal && resolution_cache_entry_count(cache) == 1, "partial family retained after failure");
+	CHECK(!resolution || (route_resolution_destination_get(resolution, 0, &view) && !view.target_count && view.result == ROUTE_RESOLUTION_DESTINATION_UNAVAILABLE), "failed expansion exposed targets");
+	test_result = true;
+
+cleanup:
+	injected_slot = 0;
+	heap_watch = false;
+	route_resolution_destroy(resolution);
+	route_bindings_destroy(bindings);
+	resolver_cache_destroy(cache);
+	route_table_destroy(routes);
+	cJSON_Delete(config.proxy);
+	return test_result && !heap_count;
 }
 
 static bool resolution_test_generation(const hosts_table *hosts) {
@@ -929,6 +991,7 @@ void *__real_calloc(size_t count, size_t size);
 void __real_free(void *ptr);
 void *__real_realloc(void *ptr, size_t size);
 size_t __real_route_bindings_entry_count(const route_bindings *bindings);
+void *__real_route_pool_allocate(route_pool *pool);
 
 void *__wrap_calloc(size_t count, size_t size) {
 	if (++allocation_count == fail_allocation) {
@@ -990,6 +1053,17 @@ size_t __wrap_route_bindings_entry_count(const route_bindings *bindings) {
 	return override_entry_count != 0 ? override_entry_count : __real_route_bindings_entry_count(bindings);
 }
 
+void *__wrap_route_pool_allocate(route_pool *pool) {
+	if (injected_slot && pool->kind == injected_kind && --injected_slot == 0) {
+		if (injected_unprotected) {
+			/* Simulate only the latch here. The mapping tests exercise the actual rollback. */
+			pool->storage->unprotected_length = pool->storage->page_size;
+		}
+		return NULL;
+	}
+	return __real_route_pool_allocate(pool);
+}
+
 /* section: functions (entry point) */
 int main(void) {
 	int test_result = EXIT_FAILURE;
@@ -1004,6 +1078,12 @@ int main(void) {
 	CHECK(hosts_table_load(filename, &hosts, &malformed_line_count) == HOSTS_LOAD_OK && hosts != NULL && malformed_line_count == 0, "cannot load route-resolution hosts fixture");
 	CHECK(resolution_test_arguments(hosts), "route-resolution argument tests failed");
 	CHECK(resolution_test_dynamic_lifetime(hosts), "dynamic ownership tests failed");
+	for (unsigned path = 0; path < 4; path++) {
+		for (unsigned fatal = 0; fatal < 2; fatal++) {
+			CHECK(resolution_test_expansion_failure(hosts, path, fatal, ROUTE_STORAGE_SRV_TARGET), "target failure test failed");
+			CHECK(resolution_test_expansion_failure(hosts, path, fatal, ROUTE_STORAGE_SRV_ENTRY), "entry failure test failed");
+		}
+	}
 	CHECK(resolution_test_generation(hosts), "route-resolution generation tests failed");
 	CHECK(resolution_test_mixed_ownership(hosts), "route-resolution mixed ownership tests failed");
 	CHECK(resolution_test_release_statuses(hosts), "route-resolution release-status tests failed");

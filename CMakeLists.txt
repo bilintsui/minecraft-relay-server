@@ -324,7 +324,7 @@ if(BUILD_TESTING)
 	target_compile_definitions(route_resolution_test PRIVATE _GNU_SOURCE)
 	target_link_libraries(route_resolution_test -lcjson -lresolv)
 	set(ROUTE_RESOLUTION_TEST_LINK_FLAGS "-Wl,--wrap=calloc,--wrap=free,--wrap=realloc\
-		-Wl,--wrap=resolver_supervisor_entry_background_release,--wrap=resolver_supervisor_entry_schedule,--wrap=route_bindings_entry_count")
+		-Wl,--wrap=resolver_supervisor_entry_background_release,--wrap=resolver_supervisor_entry_schedule,--wrap=route_bindings_entry_count,--wrap=route_pool_allocate")
 	set_target_properties(route_resolution_test PROPERTIES LINK_FLAGS "${ROUTE_RESOLUTION_TEST_LINK_FLAGS}")
 	add_test(NAME route_resolution COMMAND route_resolution_test)
 	add_executable(route_storage_test tests/route_storage.c ${ROUTE_STORAGE_SOURCES})

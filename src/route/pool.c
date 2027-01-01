@@ -6,8 +6,8 @@
  */
 
 /* section: headers (library) */
+#include <errno.h>
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 
 /* section: headers (self) */
@@ -52,10 +52,11 @@ static bool pool_grow(route_pool *pool) {
 	if (bytes < pool->offset || bytes - pool->offset < pool->stride) {
 		return false;
 	}
-	route_pool_block *block = calloc(1, bytes);
-	if (block == NULL) {
+	void *base = NULL;
+	if (route_storage_allocate(pool->storage, pool->kind, bytes, &base) != ROUTE_STORAGE_OK) {
 		return false;
 	}
+	route_pool_block *block = base;
 	block->capacity = (bytes - pool->offset) / pool->stride;
 	pool->last_size = bytes;
 	pool_attach(&pool->available, block);
@@ -66,16 +67,21 @@ static route_pool_link *pool_link(const route_pool *pool, void *slot) {
 	return (route_pool_link *)((unsigned char *)slot + pool->link_offset);
 }
 
-static void pool_list_destroy(route_pool_block *block) {
+static void pool_list_destroy(route_pool_block *block, route_storage_kind kind) {
 	while (block != NULL) {
 		route_pool_block *next = block->next;
-		free(block);
+		route_storage_release(&block->mapping, kind);
 		block = next;
 	}
 }
 
 /* section: functions (exported) */
 void *route_pool_allocate(route_pool *pool) {
+	/* Even a spare slot cannot be used after a failed exclusion and rollback. */
+	if (!route_storage_fork_allowed(pool->storage)) {
+		errno = pool->storage->diagnostics.advice_errno;
+		return NULL;
+	}
 	if (pool->available == NULL && !pool_grow(pool)) {
 		return NULL;
 	}
@@ -96,8 +102,8 @@ void *route_pool_allocate(route_pool *pool) {
 }
 
 void route_pool_destroy(route_pool *pool) {
-	pool_list_destroy(pool->available);
-	pool_list_destroy(pool->full);
+	pool_list_destroy(pool->available, pool->kind);
+	pool_list_destroy(pool->full, pool->kind);
 	pool->available = NULL;
 	pool->full = NULL;
 	pool->last_size = 0;
@@ -114,8 +120,9 @@ void route_pool_release(route_pool *pool, void *object) {
 	block->returned = object;
 	if (--block->live == 0) {
 		pool_detach(&pool->available, block);
-		free(block);
-		if (pool->available == NULL && pool->full == NULL) {
+		if (!route_storage_try_release(&block->mapping, pool->kind)) {
+			pool_attach(&pool->available, block);
+		} else if (pool->available == NULL && pool->full == NULL) {
 			pool->last_size = 0;
 		}
 	}
