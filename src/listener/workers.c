@@ -254,6 +254,10 @@ void listener_workers_destroy(listener_context *context) {
 
 listener_connection_progress listener_workers_dispatch(listener_connection *connections, listener_connection *connection, listener_socket *listener, listener_events *events,
 	pid_t listener_pid, listener_context *context, const struct timespec *now) {
+	if (!route_storage_fork_allowed(&context->activity_pool.storage)) {
+		listener_generation_storage_fatal(context);
+		return LISTENER_CONNECTION_FATAL;
+	}
 	if (context->workers.count >= LISTENER_WORKER_LIMIT) {
 		listener_metrics_worker_capacity_refusal_record(&context->metrics);
 		listener_worker_refusal_log(context);

@@ -28,6 +28,9 @@ struct route_generation_registry {
 
 /* section: functions (local) */
 static route_resolution_completion_status route_generation_registry_completion_status_merge(route_resolution_completion_status current, route_resolution_completion_status update) {
+	if (current == ROUTE_RESOLUTION_COMPLETION_FATAL || update == ROUTE_RESOLUTION_COMPLETION_FATAL) {
+		return ROUTE_RESOLUTION_COMPLETION_FATAL;
+	}
 	if (current == ROUTE_RESOLUTION_COMPLETION_BAD_ARGUMENT || current == ROUTE_RESOLUTION_COMPLETION_IO || current == ROUTE_RESOLUTION_COMPLETION_TIME) {
 		return current;
 	}
@@ -102,6 +105,9 @@ route_resolution_completion_status route_generation_registry_completion_observe(
 		}
 		route_resolution_completion_status status = route_resolution_completion_observe_with_supervisor(route_generation_resolution(generations[generation_index]), supervisor, completion, now);
 		result = route_generation_registry_completion_status_merge(result, status);
+		if (result == ROUTE_RESOLUTION_COMPLETION_FATAL) {
+			break;
+		}
 	}
 	return result;
 }

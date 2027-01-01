@@ -97,6 +97,10 @@ static listener_route_prepare_status listener_route_resolution_prepare(listener_
 	if (status == ROUTE_RESOLUTION_BUILD_OK) {
 		return LISTENER_ROUTE_PREPARE_OK;
 	}
+	if (status == ROUTE_RESOLUTION_BUILD_FATAL) {
+		listener_generation_storage_fatal(context);
+		return LISTENER_ROUTE_PREPARE_FATAL;
+	}
 	const char *reason = status == ROUTE_RESOLUTION_BUILD_MEMORY ? "memory allocation failed" : "invalid internal resolution state";
 	LISTENER_LOG(context, failure_level, "Cannot prepare proxy route resolution: %s%s.", reason, failure_action);
 	return LISTENER_ROUTE_PREPARE_CANDIDATE_ERROR;

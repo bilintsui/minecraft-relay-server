@@ -94,7 +94,8 @@ typedef enum {
 	ROUTE_RESOLUTION_OPERATION_OK,
 	ROUTE_RESOLUTION_OPERATION_BAD_ARGUMENT,
 	ROUTE_RESOLUTION_OPERATION_IO,
-	ROUTE_RESOLUTION_OPERATION_TIME
+	ROUTE_RESOLUTION_OPERATION_TIME,
+	ROUTE_RESOLUTION_OPERATION_FATAL
 } route_resolution_operation_status;
 typedef struct {
 	uint64_t identity;
@@ -177,6 +178,8 @@ static route_resolution_completion_status route_resolution_completion_from_opera
 			return ROUTE_RESOLUTION_COMPLETION_OK;
 		case ROUTE_RESOLUTION_OPERATION_IO:
 			return ROUTE_RESOLUTION_COMPLETION_IO;
+		case ROUTE_RESOLUTION_OPERATION_FATAL:
+			return ROUTE_RESOLUTION_COMPLETION_FATAL;
 		case ROUTE_RESOLUTION_OPERATION_TIME:
 			return ROUTE_RESOLUTION_COMPLETION_TIME;
 		case ROUTE_RESOLUTION_OPERATION_BAD_ARGUMENT:
@@ -381,7 +384,7 @@ static void route_resolution_hosts_remove(route_resolution *resolution, route_re
 }
 
 static route_resolution_operation_status route_resolution_operation_merge(route_resolution_operation_status current, route_resolution_operation_status update) {
-	return current == ROUTE_RESOLUTION_OPERATION_OK ? update : current;
+	return update == ROUTE_RESOLUTION_OPERATION_FATAL || current == ROUTE_RESOLUTION_OPERATION_OK ? update : current;
 }
 
 static route_prewarm_status route_resolution_prewarm_from_operation(route_resolution_operation_status status) {
@@ -390,6 +393,8 @@ static route_prewarm_status route_resolution_prewarm_from_operation(route_resolu
 			return ROUTE_PREWARM_MORE;
 		case ROUTE_RESOLUTION_OPERATION_IO:
 			return ROUTE_PREWARM_IO;
+		case ROUTE_RESOLUTION_OPERATION_FATAL:
+			return ROUTE_PREWARM_FATAL;
 		case ROUTE_RESOLUTION_OPERATION_TIME:
 			return ROUTE_PREWARM_TIME;
 		case ROUTE_RESOLUTION_OPERATION_BAD_ARGUMENT:
@@ -816,7 +821,10 @@ static route_resolution_operation_status route_resolution_destination_expand(rou
 	size_t new_target_count = 0;
 	route_resolution_destination_result failure_result = ROUTE_RESOLUTION_DESTINATION_UNAVAILABLE;
 	if (!route_resolution_target_set_build(resolution, view, retain_records, destination->needs_srv_order, &candidate, &new_targets, &new_target_count, &failure_result)) {
-		return route_resolution_destination_fail(resolution, destination, failure_result, context);
+		/* Fatal cleanup must not release interests into a supervisor that could dispatch more work. */
+		bool fatal = !route_storage_fork_allowed(resolution->target_pool.storage);
+		route_resolution_operation_status failure = route_resolution_destination_fail(resolution, destination, failure_result, fatal ? NULL : context);
+		return fatal ? ROUTE_RESOLUTION_OPERATION_FATAL : failure;
 	}
 	route_resolution_operation_status status = route_resolution_destination_targets_replace(resolution, destination, &candidate, context);
 	free(new_targets);
@@ -858,6 +866,9 @@ static route_resolution_operation_status route_resolution_entry_terminal_observe
 					status = route_resolution_operation_merge(status,
 						route_resolution_destination_fail(resolution, dependency->destination, ROUTE_RESOLUTION_DESTINATION_UNAVAILABLE, context));
 				}
+			}
+			if (status == ROUTE_RESOLUTION_OPERATION_FATAL) {
+				return status;
 			}
 			dependency = next;
 		}
@@ -953,6 +964,9 @@ route_resolution_build_status route_resolution_build(const route_bindings *bindi
 	const struct timespec *now, route_resolution **result) {
 	if (bindings == NULL || hosts == NULL || cache == NULL || storage == NULL || !timeutil_valid(now) || result == NULL || *result != NULL || RESOLVER_CACHE_ENTRY_LIMIT == 0) {
 		return ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT;
+	}
+	if (!route_storage_fork_allowed(storage)) {
+		return ROUTE_RESOLUTION_BUILD_FATAL;
 	}
 	size_t destination_count = route_bindings_destination_count(bindings);
 	size_t entry_count = route_bindings_entry_count(bindings);
@@ -1059,9 +1073,10 @@ route_resolution_build_status route_resolution_build(const route_bindings *bindi
 	}
 	route_prewarmer_reset(&resolution->prewarmer, bindings);
 	for (size_t entry_index = 0; entry_index < entry_count; entry_index++) {
-		if (route_resolution_entry_fresh_observe(resolution, &resolution->static_entries[entry_index], now, NULL) != ROUTE_RESOLUTION_OPERATION_OK) {
+		route_resolution_operation_status observed = route_resolution_entry_fresh_observe(resolution, &resolution->static_entries[entry_index], now, NULL);
+		if (observed != ROUTE_RESOLUTION_OPERATION_OK) {
 			route_resolution_destroy(resolution);
-			return ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT;
+			return observed == ROUTE_RESOLUTION_OPERATION_FATAL ? ROUTE_RESOLUTION_BUILD_FATAL : ROUTE_RESOLUTION_BUILD_BAD_ARGUMENT;
 		}
 	}
 	*result = resolution;
@@ -1171,6 +1186,9 @@ void route_resolution_dispose_in_child(route_resolution *resolution) {
 route_prewarm_status route_resolution_schedule(route_resolution *resolution, resolver_supervisor *supervisor, const struct timespec *now, size_t batch_limit) {
 	if (resolution == NULL || supervisor == NULL || !timeutil_valid(now) || batch_limit == 0) {
 		return ROUTE_PREWARM_BAD_ARGUMENT;
+	}
+	if (!route_storage_fork_allowed(resolution->target_pool.storage)) {
+		return ROUTE_PREWARM_FATAL;
 	}
 	route_resolution_operation_context context = { .now = now, .release_background = true, .supervisor = supervisor };
 	size_t calls = 0;

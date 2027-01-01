@@ -105,7 +105,12 @@ static int listener_notify_reloading(void) {
 	return 0;
 }
 
-static int listener_resolver_completion_check(route_resolution_completion_status status) {
+static int listener_resolver_completion_check(listener_context *context, route_resolution_completion_status status) {
+	if (status == ROUTE_RESOLUTION_COMPLETION_FATAL) {
+		listener_generation_storage_fatal(context);
+		errno = context->activity_pool.storage.diagnostics.advice_errno;
+		return -1;
+	}
 	if (status == ROUTE_RESOLUTION_COMPLETION_OK || status == ROUTE_RESOLUTION_COMPLETION_IGNORED) {
 		return 0;
 	}
@@ -123,6 +128,9 @@ static void listener_resolver_destroy(listener_context *context) {
 static int listener_resolver_events_process(listener_context *context, listener_connection *connections, const struct timespec *now) {
 	resolver_supervisor_event_status status = resolver_supervisor_events_process(context->resolver, now);
 	if (status != RESOLVER_SUPERVISOR_EVENT_OK) {
+		if (!route_storage_fork_allowed(&context->activity_pool.storage)) {
+			listener_generation_storage_fatal(context);
+		}
 		errno = status == RESOLVER_SUPERVISOR_EVENT_TIME ? EOVERFLOW : status == RESOLVER_SUPERVISOR_EVENT_IO ? EIO : EINVAL;
 		return -1;
 	}
@@ -132,6 +140,10 @@ static int listener_resolver_events_process(listener_context *context, listener_
 			context->refresh_dirty = true;
 		}
 		route_resolution_completion_status completion_status = route_generation_registry_completion_observe(context->generations, &completion, context->resolver, now);
+		if (completion_status == ROUTE_RESOLUTION_COMPLETION_FATAL) {
+			resolver_supervisor_completion_destroy(&completion);
+			return listener_resolver_completion_check(context, completion_status);
+		}
 		bool waiter_invalid = false;
 		for (listener_connection *connection = connections; connection != NULL; connection = connection->next) {
 			if (connection->waiter == NULL || connection->closing) {
@@ -143,7 +155,7 @@ static int listener_resolver_events_process(listener_context *context, listener_
 			}
 		}
 		resolver_supervisor_completion_destroy(&completion);
-		if (listener_resolver_completion_check(completion_status) == -1) {
+		if (listener_resolver_completion_check(context, completion_status) == -1) {
 			return -1;
 		}
 		if (waiter_invalid) {
@@ -154,7 +166,7 @@ static int listener_resolver_events_process(listener_context *context, listener_
 	/* Orphans publish without a completion. Reconcile both generations before waking any waiter, even with refresh disabled. */
 	route_resolution *live[] = { context->route_resolution, route_generation_resolution(route_generation_registry_retired(context->generations)) };
 	for (size_t i = 0; i < sizeof(live) / sizeof(live[0]); i++) {
-		if (live[i] != NULL && listener_resolver_completion_check(route_resolution_srv_reconcile(live[i], context->resolver, now)) == -1) {
+		if (live[i] != NULL && listener_resolver_completion_check(context, route_resolution_srv_reconcile(live[i], context->resolver, now)) == -1) {
 			return -1;
 		}
 	}
@@ -179,13 +191,17 @@ static void listener_resolver_observe(void *data, resolver_cache_entry *entry, r
 	}
 }
 
+static bool listener_resolver_fork_allowed(void *data) {
+	return route_storage_fork_allowed(data);
+}
+
 static int listener_resolver_init(listener_context *context, listener_events *events) {
 	struct timespec now;
 	context->dns_cache = resolver_cache_create(&context->dns_diagnostics);
 	if (context->dns_cache == NULL || clock_gettime(CLOCK_MONOTONIC, &now) == -1) {
 		return -1;
 	}
-	context->resolver = resolver_supervisor_create(&events->previous_signal_mask, &now);
+	context->resolver = resolver_supervisor_create_guarded(&events->previous_signal_mask, &now, listener_resolver_fork_allowed, &context->activity_pool.storage);
 	if (context->resolver == NULL || listener_events_resolver_add(events, resolver_supervisor_event_fd(context->resolver)) == -1) {
 		return -1;
 	}
@@ -262,6 +278,11 @@ static int listener_route_refresh(listener_context *context, const listener_rout
 
 static int listener_route_runtime_schedule(listener_context *context, listener_route_runtime *runtime, listener_events *events, const listener_socket *listener, const struct timespec *now) {
 	route_prewarm_status status = route_resolution_schedule(context->route_resolution, context->resolver, now, LISTENER_ROUTE_PREWARM_BATCH_LIMIT);
+	if (status == ROUTE_PREWARM_FATAL) {
+		listener_generation_storage_fatal(context);
+		errno = context->activity_pool.storage.diagnostics.advice_errno;
+		return -1;
+	}
 	if (status == ROUTE_PREWARM_BAD_ARGUMENT || status == ROUTE_PREWARM_IO || status == ROUTE_PREWARM_TIME) {
 		errno = status == ROUTE_PREWARM_TIME ? EOVERFLOW : status == ROUTE_PREWARM_IO ? EIO : EINVAL;
 		return -1;

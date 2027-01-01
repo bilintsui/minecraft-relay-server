@@ -217,6 +217,12 @@ static bool generation_registry_test_completion(void) {
 	CHECK(route_generation_registry_completion_observe(registry, &completion, generation_registry_supervisor(), &now) == ROUTE_RESOLUTION_COMPLETION_TIME
 		&& generation_fixtures[0].completion_count == 4 && generation_fixtures[1].completion_count == 4,
 		"TIME completion status prevented full generation fan-out or was not propagated");
+	generation_fixtures[0].completion_status = ROUTE_RESOLUTION_COMPLETION_FATAL;
+	CHECK(route_generation_registry_completion_observe(registry, &completion, generation_registry_supervisor(), &now) == ROUTE_RESOLUTION_COMPLETION_FATAL
+		&& generation_fixtures[0].completion_count == 5 && generation_fixtures[1].completion_count == 5, "a retired storage failure was hidden by the active error");
+	generation_fixtures[1].completion_status = ROUTE_RESOLUTION_COMPLETION_FATAL;
+	CHECK(route_generation_registry_completion_observe(registry, &completion, generation_registry_supervisor(), &now) == ROUTE_RESOLUTION_COMPLETION_FATAL
+		&& generation_fixtures[0].completion_count == 5 && generation_fixtures[1].completion_count == 6, "retired generation processed after a fatal active error");
 	route_generation_release(generation_fixture_get(0));
 	CHECK(route_generation_registry_collect(registry, generation_registry_supervisor(), &now) == ROUTE_GENERATION_REGISTRY_COLLECT_COLLECTED
 		&& generation_fixtures[0].background_release_count == 1, "unpinned completion-test retired generation was not collected");

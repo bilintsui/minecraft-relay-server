@@ -360,6 +360,10 @@ static bool supervisor_refresh_owner(resolver_cache_entry *owner, const struct t
 	return status == RESOLVER_CACHE_PUBLISH_STORED;
 }
 
+static bool supervisor_spawn_allowed(void *data) {
+	return *(bool *)data;
+}
+
 static bool supervisor_test_arguments(void) {
 	bool test_result = false;
 	sigset_t signal_mask;
@@ -372,6 +376,19 @@ static bool supervisor_test_arguments(void) {
 	resolver_supervisor_completion completion = { 0 };
 	supervisor_fake_reset();
 	CHECK(resolver_supervisor_create(NULL, &now) == NULL && resolver_supervisor_create(&signal_mask, &invalid_time) == NULL, "invalid supervisor creation arguments were accepted");
+	bool allowed = false;
+	supervisor_start_failures = RESOLVER_SUPERVISOR_HELPER_COUNT;
+	supervisor = resolver_supervisor_create_guarded(&signal_mask, &now, supervisor_spawn_allowed, &allowed);
+	CHECK(supervisor == NULL && errno == ECANCELED && supervisor_start_failures == RESOLVER_SUPERVISOR_HELPER_COUNT, "initial helper guard bypassed");
+	allowed = true;
+	supervisor = resolver_supervisor_create_guarded(&signal_mask, &now, supervisor_spawn_allowed, &allowed);
+	CHECK(supervisor && !supervisor_start_failures, "guarded supervisor setup failed");
+	allowed = false;
+	CHECK(resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_IO, "helper guard refusal entered backoff");
+	allowed = true;
+	CHECK(resolver_supervisor_events_process(supervisor, &now) == RESOLVER_SUPERVISOR_EVENT_IO, "helper guard refusal was retried");
+	resolver_supervisor_destroy(supervisor);
+	supervisor_fake_reset();
 	supervisor_start_failures = RESOLVER_SUPERVISOR_HELPER_COUNT;
 	supervisor = resolver_supervisor_create(&signal_mask, &now);
 	cache = resolver_cache_create(NULL);

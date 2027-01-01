@@ -274,6 +274,8 @@ void resolver_supervisor_completion_destroy(resolver_supervisor_completion *comp
 /* Completions passed to completion_take must be zero-initialized or previously destroyed. */
 bool resolver_supervisor_completion_take(resolver_supervisor *supervisor, resolver_supervisor_completion *completion);
 resolver_supervisor *resolver_supervisor_create(const sigset_t *helper_signal_mask, const struct timespec *now);
+/* The optional guard must outlive the supervisor. Refusal permanently prevents helper creation. */
+resolver_supervisor *resolver_supervisor_create_guarded(const sigset_t *helper_signal_mask, const struct timespec *now, bool (*allow_spawn)(void *), void *spawn_data);
 void resolver_supervisor_destroy(resolver_supervisor *supervisor);
 /* Use only in a forked non-listener child. This releases inherited local state without signalling or reaping listener-owned helper processes. The cache must outlive this call. */
 void resolver_supervisor_dispose_in_child(resolver_supervisor *supervisor);

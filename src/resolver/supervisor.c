@@ -130,6 +130,9 @@ typedef struct {
 	uint64_t saturation_total;
 } resolver_supervisor_metrics_state;
 struct resolver_supervisor {
+	bool (*allow_spawn)(void *);
+	void *spawn_data;
+	bool spawn_denied;
 	resolver_ipc_assembly_budget *assembly_budget;
 	resolver_supervisor_job_queue background_queue;
 	resolver_supervisor_job **buckets;
@@ -806,7 +809,13 @@ static void resolver_supervisor_process_terminate(pid_t process_id, int signal_n
 	}
 }
 
-static int resolver_supervisor_helper_spawn(resolver_supervisor *supervisor, size_t helper_index, const struct timespec *now) {
+static bool resolver_supervisor_helper_spawn_or_backoff(resolver_supervisor *supervisor, size_t helper_index, const struct timespec *now) {
+	/* Normal start errors enter backoff. Only a guard refusal stops the supervisor. */
+	if (supervisor->spawn_denied || (supervisor->allow_spawn != NULL && !supervisor->allow_spawn(supervisor->spawn_data))) {
+		supervisor->spawn_denied = true;
+		errno = ECANCELED;
+		return false;
+	}
 	resolver_supervisor_helper *helper = &supervisor->helpers[helper_index];
 	resolver_supervisor_metrics_increment(supervisor, &supervisor->metrics.helper.spawn_attempt);
 	char process_name[RESOLVER_SUPERVISOR_PROCESS_NAME_CAPACITY];
@@ -816,7 +825,7 @@ static int resolver_supervisor_helper_spawn(resolver_supervisor *supervisor, siz
 	if (resolver_helper_process_start(&supervisor->helper_signal_mask, process_name, &process_id, &socket_fd) == -1) {
 		helper->last_failed_process_id = -1;
 		resolver_supervisor_helper_respawn_schedule(supervisor, helper_index, RESOLVER_SUPERVISOR_HELPER_FAILURE_SPAWN, now);
-		return -1;
+		return true;
 	}
 	struct epoll_event event;
 	memset(&event, 0, sizeof(event));
@@ -827,7 +836,7 @@ static int resolver_supervisor_helper_spawn(resolver_supervisor *supervisor, siz
 		close(socket_fd);
 		resolver_supervisor_process_terminate(process_id, SIGKILL);
 		resolver_supervisor_helper_respawn_schedule(supervisor, helper_index, RESOLVER_SUPERVISOR_HELPER_FAILURE_SPAWN, now);
-		return -1;
+		return true;
 	}
 	helper->fd = socket_fd;
 	helper->next_event_at = *now;
@@ -837,7 +846,7 @@ static int resolver_supervisor_helper_spawn(resolver_supervisor *supervisor, siz
 	helper->process_id = process_id;
 	helper->state = RESOLVER_SUPERVISOR_HELPER_IDLE;
 	resolver_supervisor_metrics_increment(supervisor, &supervisor->metrics.helper.spawn_success);
-	return 0;
+	return true;
 }
 
 static void resolver_supervisor_process_reap_or_kill(pid_t process_id) {
@@ -1358,7 +1367,7 @@ static resolver_supervisor_schedule_status resolver_supervisor_entry_schedule_pr
 	return RESOLVER_SUPERVISOR_SCHEDULE_STARTED;
 }
 
-static void resolver_supervisor_timers_process_helpers(resolver_supervisor *supervisor, const struct timespec *now) {
+static bool resolver_supervisor_timers_process_helpers(resolver_supervisor *supervisor, const struct timespec *now) {
 	for (size_t helper_index = 0; helper_index < RESOLVER_SUPERVISOR_HELPER_COUNT; helper_index++) {
 		resolver_supervisor_helper *helper = &supervisor->helpers[helper_index];
 		if (helper->state == RESOLVER_SUPERVISOR_HELPER_BUSY && helper->job != NULL && timeutil_compare(now, &helper->job->deadline) >= 0) {
@@ -1374,11 +1383,14 @@ static void resolver_supervisor_timers_process_helpers(resolver_supervisor *supe
 		}
 		helper = &supervisor->helpers[helper_index];
 		if (helper->state == RESOLVER_SUPERVISOR_HELPER_BACKOFF && timeutil_compare(now, &helper->next_event_at) >= 0) {
-			resolver_supervisor_helper_spawn(supervisor, helper_index, now);
+			if (!resolver_supervisor_helper_spawn_or_backoff(supervisor, helper_index, now)) {
+				return false;
+			}
 		} else if (helper->state == RESOLVER_SUPERVISOR_HELPER_SHUTTING_DOWN && timeutil_compare(now, &helper->next_event_at) >= 0) {
 			resolver_supervisor_helper_stop(supervisor, helper, true);
 		}
 	}
+	return true;
 }
 
 static void resolver_supervisor_timers_process_jobs(resolver_supervisor *supervisor, const struct timespec *now) {
@@ -1430,6 +1442,10 @@ bool resolver_supervisor_completion_take(resolver_supervisor *supervisor, resolv
 }
 
 resolver_supervisor *resolver_supervisor_create(const sigset_t *helper_signal_mask, const struct timespec *now) {
+	return resolver_supervisor_create_guarded(helper_signal_mask, now, NULL, NULL);
+}
+
+resolver_supervisor *resolver_supervisor_create_guarded(const sigset_t *helper_signal_mask, const struct timespec *now, bool (*allow_spawn)(void *), void *spawn_data) {
 	if (helper_signal_mask == NULL || !timeutil_valid(now) || RESOLVER_SUPERVISOR_HELPER_COUNT == 0 || RESOLVER_SUPERVISOR_JOB_LIMIT == 0
 		|| RESOLVER_SUPERVISOR_INTERACTIVE_RESERVE > RESOLVER_SUPERVISOR_JOB_LIMIT || RESOLVER_SUPERVISOR_INTEREST_COUNT_LIMIT == 0
 		|| RESOLVER_SUPERVISOR_HELPER_COUNT > INT_MAX - 1 || RESOLVER_SUPERVISOR_JITTER_PERCENT > 100 || RESOLVER_SUPERVISOR_QUERY_RETRY_INITIAL_MS == 0
@@ -1449,6 +1465,8 @@ resolver_supervisor *resolver_supervisor_create(const sigset_t *helper_signal_ma
 	supervisor->next_query_id = 1;
 	supervisor->last_now = *now;
 	supervisor->helper_signal_mask = *helper_signal_mask;
+	supervisor->allow_spawn = allow_spawn;
+	supervisor->spawn_data = spawn_data;
 	if ((size_t)RESOLVER_SUPERVISOR_JOB_LIMIT > SIZE_MAX / sizeof(*supervisor->buckets) || (size_t)RESOLVER_SUPERVISOR_HELPER_COUNT > SIZE_MAX / sizeof(*supervisor->helpers)) {
 		errno = EOVERFLOW;
 		goto fail;
@@ -1478,7 +1496,9 @@ resolver_supervisor *resolver_supervisor_create(const sigset_t *helper_signal_ma
 		goto fail;
 	}
 	for (size_t helper_index = 0; helper_index < RESOLVER_SUPERVISOR_HELPER_COUNT; helper_index++) {
-		resolver_supervisor_helper_spawn(supervisor, helper_index, now);
+		if (!resolver_supervisor_helper_spawn_or_backoff(supervisor, helper_index, now)) {
+			goto fail;
+		}
 	}
 	if (resolver_supervisor_timer_rearm(supervisor) == -1) {
 		goto fail;
@@ -1690,7 +1710,9 @@ resolver_supervisor_event_status resolver_supervisor_events_process(resolver_sup
 	if (timer_ready && resolver_supervisor_timer_drain(supervisor->timer_fd) == -1) {
 		return RESOLVER_SUPERVISOR_EVENT_IO;
 	}
-	resolver_supervisor_timers_process_helpers(supervisor, now);
+	if (!resolver_supervisor_timers_process_helpers(supervisor, now)) {
+		return RESOLVER_SUPERVISOR_EVENT_IO;
+	}
 	resolver_supervisor_timers_process_jobs(supervisor, now);
 	resolver_supervisor_dispatch(supervisor, now);
 	return resolver_supervisor_timer_rearm(supervisor) == -1 ? RESOLVER_SUPERVISOR_EVENT_IO : RESOLVER_SUPERVISOR_EVENT_OK;
