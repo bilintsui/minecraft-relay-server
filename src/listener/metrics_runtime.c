@@ -21,6 +21,7 @@
 #include "../timeutil.h"
 #include "context.h"
 #include "events.h"
+#include "generation.h"
 #include "metrics.h"
 
 /* section: headers (self) */
@@ -91,7 +92,7 @@ void listener_metrics_storage_diagnostics(listener_context *context, uint8_t lev
 	}
 	const route_storage_diagnostics *routes = &context->activity_pool.storage.diagnostics;
 	if (listener_metrics_storage_log_due(routes->release_failures, &context->route_release_logged, &context->route_release_at, now)) {
-		const char *object = routes->release_kind == ROUTE_STORAGE_TABLE ? "route table" : "route activity page";
+		const char *object = listener_generation_storage_name(routes->release_kind);
 		MKSYS_LOG(context->log_filename, level, MKSYS_LEVEL_WARNING, "Cannot release %s mapping (total=%ju): %s", object, (uintmax_t)routes->release_failures, strerror(routes->release_errno));
 	}
 	errno = saved_errno;

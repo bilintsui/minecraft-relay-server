@@ -247,6 +247,28 @@ const char *listener_generation_publish_error(route_generation_registry_publish_
 	return status == ROUTE_GENERATION_REGISTRY_PUBLISH_BLOCKED ? "a retired generation is still pinned" : strerror(errno);
 }
 
+void listener_generation_storage_fatal(listener_context *context) {
+	const route_storage_diagnostics *diag = &context->activity_pool.storage.diagnostics;
+	const char *object = listener_generation_storage_name(diag->kind);
+	LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot exclude %s from fork: %s.", object, strerror(diag->advice_errno));
+	LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot roll back %s mapping: %s.", object, strerror(diag->rollback_errno));
+}
+
+const char *listener_generation_storage_name(route_storage_kind kind) {
+	switch (kind) {
+		case ROUTE_STORAGE_TABLE:
+			return "route table";
+		case ROUTE_STORAGE_ACTIVITY:
+			return "route activity page";
+		case ROUTE_STORAGE_SRV_TARGET:
+			return "SRV target block";
+		case ROUTE_STORAGE_SRV_ENTRY:
+			return "SRV address entry block";
+		default:
+			return "route storage";
+	}
+}
+
 listener_route_prepare_status listener_generation_table_build(listener_context *context, conf *config, mksys_level failure_level, const char *failure_action, route_table **result) {
 	route_activity_pool *pool = &context->activity_pool;
 	route_table_build_status status = route_table_build(config, pool, context->routes, result);
@@ -255,10 +277,9 @@ listener_route_prepare_status listener_generation_table_build(listener_context *
 		return LISTENER_ROUTE_PREPARE_OK;
 	}
 	const route_storage_diagnostics *diag = &pool->storage.diagnostics;
-	const char *object = diag->kind == ROUTE_STORAGE_TABLE ? "route table" : "route activity page";
+	const char *object = listener_generation_storage_name(diag->kind);
 	if (status == ROUTE_TABLE_BUILD_FATAL) {
-		LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot exclude %s from fork: %s.", object, strerror(diag->advice_errno));
-		LISTENER_LOG(context, MKSYS_LEVEL_CRITICAL, "Cannot roll back %s mapping: %s.", object, strerror(diag->rollback_errno));
+		listener_generation_storage_fatal(context);
 		return LISTENER_ROUTE_PREPARE_FATAL;
 	}
 	if (status != ROUTE_TABLE_BUILD_MEMORY) {

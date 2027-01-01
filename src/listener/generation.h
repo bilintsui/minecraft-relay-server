@@ -19,6 +19,7 @@
 #include "../resolver/hosts.h"
 #include "../route/generation.h"
 #include "../route/generation_registry.h"
+#include "../route/storage.h"
 
 /* section: defines */
 #ifndef LISTENER_HOSTS_FILENAME
@@ -47,6 +48,8 @@ listener_route_prepare_status listener_generation_prepare(struct listener_contex
 	mksys_level failure_level, const char *failure_action, route_generation **result);
 route_generation_registry_publish_status listener_generation_publish(struct listener_context *context, route_generation **candidate);
 const char *listener_generation_publish_error(route_generation_registry_publish_status status);
+void listener_generation_storage_fatal(struct listener_context *context);
+const char *listener_generation_storage_name(route_storage_kind kind);
 listener_route_prepare_status listener_generation_table_build(struct listener_context *context, conf *config, mksys_level failure_level, const char *failure_action, route_table **result);
 bool listener_hosts_prepare(struct listener_context *context, mksys_level failure_level, const char *failure_action, hosts_table **result);
 

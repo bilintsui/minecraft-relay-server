@@ -467,7 +467,7 @@ void route_table_destroy(route_table *table) {
 	for (size_t route_index = 0; route_index < table->route_count; route_index++) {
 		route_activity_table_remove(table->routes[route_index].activity);
 	}
-	route_storage_release(&table->mapping);
+	route_storage_release(&table->mapping, ROUTE_STORAGE_TABLE);
 }
 
 bool route_table_find(const route_table *table, const char *vhost, route_view *result) {

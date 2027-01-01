@@ -31,12 +31,12 @@ static bool storage_unmap(route_storage *storage, route_storage_kind kind, void 
 
 /* section: functions (exported) */
 route_storage_status route_storage_allocate(route_storage *storage, route_storage_kind kind, size_t bytes, void **result) {
-	if (storage == NULL || result == NULL || *result != NULL || storage->page_size == 0 || (kind != ROUTE_STORAGE_TABLE && kind != ROUTE_STORAGE_ACTIVITY)) {
+	if (storage == NULL || result == NULL || *result != NULL || storage->page_size == 0 || (unsigned)kind >= ROUTE_STORAGE_KIND_COUNT) {
 		errno = EINVAL;
 		return ROUTE_STORAGE_MEMORY;
 	}
 	route_storage_diagnostics *diag = &storage->diagnostics;
-	if (storage->unprotected_length != 0) {
+	if (!route_storage_fork_allowed(storage)) {
 		errno = diag->advice_errno;
 		return ROUTE_STORAGE_FATAL;
 	}
@@ -75,13 +75,15 @@ route_storage_status route_storage_allocate(route_storage *storage, route_storag
 }
 
 void route_storage_destroy(route_storage *storage) {
-	/* Retry each failed release once. A retired table has already dropped its activity references. */
-	route_storage_mapping *mapping = storage->retired;
-	storage->retired = NULL;
-	while (mapping != NULL) {
-		route_storage_mapping *next = mapping->next;
-		route_storage_release(mapping);
-		mapping = next;
+	/* Retry only the mapping. All references have already been dropped. */
+	for (size_t i = 0; i < ROUTE_STORAGE_KIND_COUNT; i++) {
+		route_storage_mapping *mapping = storage->retired[i];
+		storage->retired[i] = NULL;
+		while (mapping != NULL) {
+			route_storage_mapping *next = mapping->next;
+			route_storage_release(mapping, (route_storage_kind)i);
+			mapping = next;
+		}
 	}
 	if (storage->unprotected_length != 0 && storage_unmap(storage, storage->diagnostics.kind, storage->unprotected, storage->unprotected_length)) {
 		storage->unprotected = NULL;
@@ -89,14 +91,18 @@ void route_storage_destroy(route_storage *storage) {
 	}
 }
 
-void route_storage_release(route_storage_mapping *mapping) {
+bool route_storage_fork_allowed(const route_storage *storage) {
+	return storage != NULL && storage->unprotected_length == 0;
+}
+
+void route_storage_release(route_storage_mapping *mapping, route_storage_kind kind) {
 	route_storage *storage = mapping->owner;
-	if (!storage_unmap(storage, ROUTE_STORAGE_TABLE, mapping, mapping->length)) {
-		mapping->next = storage->retired;
-		storage->retired = mapping;
+	if (!route_storage_try_release(mapping, kind)) {
+		mapping->next = storage->retired[kind];
+		storage->retired[kind] = mapping;
 	}
 }
 
-bool route_storage_release_activity(route_storage_mapping *mapping) {
-	return storage_unmap(mapping->owner, ROUTE_STORAGE_ACTIVITY, mapping, mapping->length);
+bool route_storage_try_release(route_storage_mapping *mapping, route_storage_kind kind) {
+	return storage_unmap(mapping->owner, kind, mapping, mapping->length);
 }

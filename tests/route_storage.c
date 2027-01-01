@@ -83,7 +83,7 @@ static bool allocation_failures(route_storage_kind kind) {
 	CHECK(route_storage_allocate(storage, kind, 0, &table) == ROUTE_STORAGE_MEMORY && errno == EINVAL && probe.maps == 0);
 	for (unsigned stage = 0; stage < 3; stage++) {
 		probe = (mapping_probe){ .fail_map = stage == 0, .fail_advice = stage > 0, .fail_unmap = stage == 2 };
-		route_storage_status status = kind == ROUTE_STORAGE_TABLE ? route_storage_allocate(storage, kind, storage->page_size + 1, &table) : route_activity_allocate(&pool, &activity);
+		route_storage_status status = kind != ROUTE_STORAGE_ACTIVITY ? route_storage_allocate(storage, kind, storage->page_size + 1, &table) : route_activity_allocate(&pool, &activity);
 		CHECK(status == (stage == 2 ? ROUTE_STORAGE_FATAL : ROUTE_STORAGE_MEMORY));
 		CHECK(table == NULL && activity == NULL && pool.available == NULL);
 		CHECK(probe.maps == 1 && probe.exclusions == (stage != 0) && probe.unmaps == (stage != 0) && !probe.invalid);
@@ -92,13 +92,14 @@ static bool allocation_failures(route_storage_kind kind) {
 		CHECK(diag->rollback_errno == (stage == 2 ? EBUSY : 0) && diag->release_failures == 0);
 		CHECK(probe.count == (stage == 2));
 	}
+	CHECK(!route_storage_fork_allowed(storage));
 	CHECK(storage->unprotected == probe.ranges[0].base && storage->unprotected_length == probe.ranges[0].length);
-	CHECK(storage->unprotected_length == storage->page_size * (kind == ROUTE_STORAGE_TABLE ? 2 : 1));
+	CHECK(storage->unprotected_length == storage->page_size * (kind != ROUTE_STORAGE_ACTIVITY ? 2 : 1));
 	CHECK(route_storage_allocate(storage, ROUTE_STORAGE_TABLE, storage->page_size, &table) == ROUTE_STORAGE_FATAL);
 	CHECK(route_activity_allocate(&pool, &activity) == ROUTE_STORAGE_FATAL && probe.maps == 1 && diag->kind == kind);
 	probe.fail_unmap = false;
 	route_activity_pool_destroy(&pool);
-	CHECK(probe.unmaps == 2 && probe.count == 0 && !probe.invalid && storage->unprotected_length == 0);
+	CHECK(probe.unmaps == 2 && probe.count == 0 && !probe.invalid && route_storage_fork_allowed(storage));
 	CHECK(diag->advice_errno == EINVAL && diag->rollback_errno == EBUSY);
 	return true;
 }
@@ -194,7 +195,7 @@ static bool page_lifetime(void) {
 	CHECK(slots[0]->workers == 1 && slots[0]->last_active_at.tv_sec == 1 && slots[capacity]->tables == 1);
 	slots[capacity]->tables--;
 	route_activity_release(slots[capacity]);
-	route_storage_release(header);
+	route_storage_release(header, ROUTE_STORAGE_TABLE);
 	CHECK(probe.count == 1 && fork_exclusion(pool.storage.page_size));
 	slots[0]->workers--;
 	route_activity_release(slots[0]);
@@ -241,6 +242,28 @@ static bool pool_lifetime(void) {
 	return true;
 }
 
+static bool pool_mapping(route_storage_kind kind) {
+	route_activity_pool pool;
+	CHECK(allocation_failures(kind) && route_activity_pool_init(&pool));
+	probe = (mapping_probe){ 0 };
+	route_storage *storage = &pool.storage;
+	void *block = NULL;
+	CHECK(route_storage_allocate(storage, kind, storage->page_size + 1, &block) == ROUTE_STORAGE_OK && probe.count == 1);
+	CHECK(probe.ranges[0].length == 2 * storage->page_size && fork_exclusion(storage->page_size));
+	probe.fail_unmap = true;
+	errno = ERANGE;
+	CHECK(!route_storage_try_release(block, kind) && !storage->retired[kind] && errno == ERANGE);
+	route_storage_release(block, kind);
+	CHECK(storage->retired[kind] == block && storage->diagnostics.release_kind == kind && storage->diagnostics.release_failures == 2);
+	storage->diagnostics.release_kind = ROUTE_STORAGE_TABLE;
+	route_storage_destroy(storage);
+	CHECK(storage->retired[kind] == block && storage->diagnostics.release_kind == kind && storage->diagnostics.release_failures == 3 && errno == ERANGE);
+	probe.fail_unmap = false;
+	route_storage_destroy(storage);
+	CHECK(!storage->retired[kind] && !probe.count && probe.unmaps == 4 && !probe.invalid);
+	return true;
+}
+
 static bool release_failures(void) {
 	probe = (mapping_probe){ 0 };
 	route_activity_pool pool;
@@ -254,8 +277,8 @@ static bool release_failures(void) {
 	CHECK(route_activity_allocate(&pool, &slot) == ROUTE_STORAGE_OK && probe.count == 3);
 	probe.fail_unmap = true;
 	errno = EDOM;
-	route_storage_release(first);
-	route_storage_release(second);
+	route_storage_release(first, ROUTE_STORAGE_TABLE);
+	route_storage_release(second, ROUTE_STORAGE_TABLE);
 	CHECK(errno == EDOM && diag->release_failures == 2 && diag->release_kind == ROUTE_STORAGE_TABLE && diag->release_errno == EBUSY);
 	slot->tables = 0;
 	route_activity_release(slot);
@@ -270,7 +293,7 @@ static bool release_failures(void) {
 	CHECK(probe.unmaps == 7 && probe.count == 3 && diag->release_failures == UINT64_MAX);
 	probe.fail_unmap = false;
 	route_activity_pool_destroy(&pool);
-	CHECK(probe.unmaps == 10 && probe.count == 0 && !probe.invalid && pool.storage.retired == NULL && pool.available == NULL);
+	CHECK(probe.unmaps == 10 && probe.count == 0 && !probe.invalid && pool.storage.retired[ROUTE_STORAGE_TABLE] == NULL && pool.available == NULL);
 	return true;
 }
 
@@ -333,6 +356,6 @@ int __wrap_munmap(void *address, size_t length) {
 
 /* section: functions (entry point) */
 int main(void) {
-	return allocation_failures(ROUTE_STORAGE_TABLE) && allocation_failures(ROUTE_STORAGE_ACTIVITY) && page_geometry() && page_lifetime() && pool_lifetime() && release_failures()
-		? EXIT_SUCCESS : EXIT_FAILURE;
+	return allocation_failures(ROUTE_STORAGE_TABLE) && allocation_failures(ROUTE_STORAGE_ACTIVITY) && page_geometry() && page_lifetime() && pool_lifetime()
+		&& pool_mapping(ROUTE_STORAGE_SRV_TARGET) && pool_mapping(ROUTE_STORAGE_SRV_ENTRY) && release_failures() ? EXIT_SUCCESS : EXIT_FAILURE;
 }

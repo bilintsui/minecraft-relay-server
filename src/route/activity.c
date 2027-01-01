@@ -62,7 +62,7 @@ static void activity_page_remove(route_activity_pool *pool, route_activity_page 
 
 static void activity_page_release(route_activity_pool *pool, route_activity_page *page) {
 	activity_page_remove(pool, page);
-	if (!route_storage_release_activity(&page->mapping)) {
+	if (!route_storage_try_release(&page->mapping, ROUTE_STORAGE_ACTIVITY)) {
 		activity_page_add(pool, page);
 	}
 }
@@ -73,7 +73,7 @@ route_storage_status route_activity_allocate(route_activity_pool *pool, route_ac
 		errno = EINVAL;
 		return ROUTE_STORAGE_MEMORY;
 	}
-	if (pool->storage.unprotected_length != 0) {
+	if (!route_storage_fork_allowed(&pool->storage)) {
 		errno = pool->storage.diagnostics.advice_errno;
 		return ROUTE_STORAGE_FATAL;
 	}
