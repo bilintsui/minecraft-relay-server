@@ -56,6 +56,9 @@ static size_t allocation_count;
 static size_t entry_array_count;
 static size_t entry_array_length;
 static size_t fail_allocation;
+static size_t heap_count;
+static void *heap_live[1024];
+static bool heap_watch;
 static size_t override_entry_count;
 static size_t resolution_release_count;
 static resolver_cache_entry *resolution_release_entries[16];
@@ -137,6 +140,9 @@ static bool resolution_dispose_in_worker(route_resolution *active, route_binding
 		route_resolution_dispose_in_child(active);
 		route_bindings_dispose_in_child(bindings);
 		route_resolution_dispose_in_child(retired);
+		if (heap_count != 0) {
+			_exit(EXIT_FAILURE);
+		}
 		route_bindings_dispose_in_child(previous);
 		_exit(EXIT_SUCCESS);
 	}
@@ -161,6 +167,25 @@ static int resolution_fixture_write(const char *filename) {
 	}
 	errno = saved_errno;
 	return written == fixture_size ? 0 : -1;
+}
+
+/* Account for the coordinator and its heap children across fork, including resized hosts vectors. */
+static void resolution_heap_add(void *ptr) {
+	if (heap_watch && ptr != NULL) {
+		if (heap_count == sizeof(heap_live) / sizeof(heap_live[0])) {
+			abort();
+		}
+		heap_live[heap_count++] = ptr;
+	}
+}
+
+static size_t resolution_heap_find(const void *ptr) {
+	for (size_t i = 0; i < heap_count; i++) {
+		if (heap_live[i] == ptr) {
+			return i;
+		}
+	}
+	return heap_count;
 }
 
 static void resolution_schedule_reset(resolver_supervisor *supervisor, const struct timespec *now) {
@@ -301,6 +326,72 @@ static bool resolution_test_arguments(const hosts_table *hosts) {
 
 cleanup:
 	route_resolution_destroy(resolution);
+	route_bindings_destroy(bindings);
+	resolver_cache_destroy(cache);
+	route_table_destroy(routes);
+	cJSON_Delete(config.proxy);
+	return test_result;
+}
+
+static bool resolution_test_dynamic_lifetime(const hosts_table *hosts) {
+	static const char json[] = "["
+		"{\"vhost\":[\"one\"],\"address\":\"one.example\",\"srv_failover\":true},"
+		"{\"vhost\":[\"two\"],\"address\":\"two.example\"},"
+		"{\"vhost\":[\"direct\"],\"address\":\"static.target\",\"port\":25565}"
+	"]";
+	static const char *const names[] = { "host.target", "shared.target", "host.target", "192.0.2.1", "static.target", "shared.target" };
+	bool test_result = false;
+	conf config = { 0 };
+	resolver_cache *cache = resolver_cache_create(NULL);
+	route_bindings *bindings = NULL;
+	route_resolution *active = NULL;
+	route_resolution *retired = NULL;
+	route_table *routes = NULL;
+	route_binding_view owners[3];
+	route_resolution_target_view a, b;
+	route_resolution_destination_view view;
+	const struct timespec now = { .tv_sec = 200 };
+	CHECK(cache != NULL && resolution_bindings_build(json, hosts, cache, &config, &routes, &bindings), "dynamic lifetime fixture failed");
+	for (size_t i = 0; i < 3; i++) {
+		CHECK(route_bindings_destination_get(bindings, i, &owners[i]), "missing binding");
+		if (i < 2) {
+			CHECK(resolution_srv_publish(owners[i].srv_entry, names, 6, 60, &now), "cannot warm mixed SRV answer");
+		}
+	}
+	heap_watch = true;
+	CHECK(route_resolution_build(bindings, hosts, cache, &now, &retired) == ROUTE_RESOLUTION_BUILD_OK
+		&& route_resolution_build(bindings, hosts, cache, &now, &active) == ROUTE_RESOLUTION_BUILD_OK && heap_count > 0, "cannot build two warm coordinators");
+	CHECK(route_resolution_destination_get(active, 0, &view) && view.target_count == 4 && view.srv_record_count == 6
+		&& route_resolution_destination_target_get(active, 0, 3, &a) && a.ipv4_entry == owners[2].ipv4_entry && a.ipv6_entry == owners[2].ipv6_entry, "static keys lost or duplicated");
+	CHECK(route_resolution_destination_target_get(active, 0, 0, &a) && route_resolution_destination_target_get(active, 1, 0, &b)
+		&& a.address_count == 2 && a.addresses == b.addresses && route_resolution_destination_target_get(retired, 0, 0, &b)
+		&& a.addresses != b.addresses && b.address_count == 2, "hosts ownership escaped generation");
+	CHECK(resolution_cache_entry_count(cache) == 6 && resolution_dispose_in_worker(active, NULL, retired, NULL), "inherited dynamic allocations survived Worker disposal");
+
+	dns_srv_record next[] = { { .target = "next.example" }, { .target = "shared.target" }, { .target = "host.target" } };
+	resolver_supervisor_completion completion = resolution_completion(owners[0].srv_entry, RESOLVER_CACHE_PUBLISH_TRANSIENT, RESOLVER_IPC_LOOKUP_OK);
+	completion.response.payload.srv.records = next;
+	completion.response.payload.srv.record_count = 3;
+	CHECK(resolution_completion_observe(active, &completion, &now) == ROUTE_RESOLUTION_COMPLETION_OK && resolution_cache_entry_count(cache) == 8
+		&& route_resolution_destination_get(active, 0, &view) && view.target_count == 3 && view.srv_records == NULL, "overlapping transient replacement failed");
+	strcpy(next[0].target, "partial.example");
+	strcpy(next[2].target, "invalid..");
+	CHECK(resolution_completion_observe(active, &completion, &now) == ROUTE_RESOLUTION_COMPLETION_OK && resolution_cache_entry_count(cache) == 6
+		&& route_resolution_destination_get(active, 0, &view) && view.target_count == 0 && view.result == ROUTE_RESOLUTION_DESTINATION_UNAVAILABLE, "replacement rollback failed");
+	CHECK(resolution_dispose_in_worker(active, NULL, retired, NULL) && route_resolution_destination_target_get(active, 1, 0, &a)
+		&& resolution_address_equal(&a.addresses[0], AF_INET, "192.0.2.50"), "replacement damaged a shared hosts target");
+	route_resolution_destroy(active);
+	active = NULL;
+	CHECK(resolution_cache_entry_count(cache) == 6 && resolution_dispose_in_worker(retired, NULL, NULL, NULL), "retired target was released early");
+	route_resolution_destroy(retired);
+	retired = NULL;
+	CHECK(heap_count == 0 && resolution_cache_entry_count(cache) == 4, "dynamic storage or keys survived destruction");
+	test_result = true;
+
+cleanup:
+	heap_watch = false;
+	route_resolution_destroy(active);
+	route_resolution_destroy(retired);
 	route_bindings_destroy(bindings);
 	resolver_cache_destroy(cache);
 	route_table_destroy(routes);
@@ -831,6 +922,8 @@ static bool resolution_test_static_entries(const hosts_table *hosts) {
 
 /* section: functions (exported) */
 void *__real_calloc(size_t count, size_t size);
+void __real_free(void *ptr);
+void *__real_realloc(void *ptr, size_t size);
 size_t __real_route_bindings_entry_count(const route_bindings *bindings);
 
 void *__wrap_calloc(size_t count, size_t size) {
@@ -841,7 +934,30 @@ void *__wrap_calloc(size_t count, size_t size) {
 	if (count == entry_array_length && size > sizeof(void *)) {
 		entry_array_count++;
 	}
-	return __real_calloc(count, size);
+	void *ptr = __real_calloc(count, size);
+	resolution_heap_add(ptr);
+	return ptr;
+}
+
+void __wrap_free(void *ptr) {
+	size_t i = resolution_heap_find(ptr);
+	if (i < heap_count) {
+		heap_live[i] = heap_live[--heap_count];
+	}
+	__real_free(ptr);
+}
+
+void *__wrap_realloc(void *ptr, size_t size) {
+	size_t i = resolution_heap_find(ptr);
+	void *result = __real_realloc(ptr, size);
+	if (result != NULL) {
+		if (i < heap_count) {
+			heap_live[i] = result;
+		} else {
+			resolution_heap_add(result);
+		}
+	}
+	return result;
 }
 
 resolver_supervisor_release_status __wrap_resolver_supervisor_entry_background_release(resolver_supervisor *supervisor, resolver_cache_entry *entry, const struct timespec *now) {
@@ -883,6 +999,7 @@ int main(void) {
 	CHECK(resolution_fixture_write(filename) == 0, "cannot write route-resolution hosts fixture");
 	CHECK(hosts_table_load(filename, &hosts, &malformed_line_count) == HOSTS_LOAD_OK && hosts != NULL && malformed_line_count == 0, "cannot load route-resolution hosts fixture");
 	CHECK(resolution_test_arguments(hosts), "route-resolution argument tests failed");
+	CHECK(resolution_test_dynamic_lifetime(hosts), "dynamic ownership tests failed");
 	CHECK(resolution_test_generation(hosts), "route-resolution generation tests failed");
 	CHECK(resolution_test_mixed_ownership(hosts), "route-resolution mixed ownership tests failed");
 	CHECK(resolution_test_release_statuses(hosts), "route-resolution release-status tests failed");

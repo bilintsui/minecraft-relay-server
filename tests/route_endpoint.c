@@ -540,7 +540,10 @@ static bool endpoint_test_srv_compact(const hosts_table *hosts) {
 	CHECK(allocation_count == 1 && sizeof(route_endpoint_target) < ROUTE_ENDPOINT_TEXT_SIZE && allocation_size == 3 * sizeof(route_endpoint_target) + names_size,
 		"backup storage must contain only descriptors and actual name bytes in a single allocation");
 	route_endpoint_snapshot_move(&moved, &snapshot);
+	dns_srv_record replacement = { .target = "192.0.2.84", .port = 25580 };
+	CHECK(endpoint_srv_publish(&fixture, binding.srv_entry, destination, &replacement, 1, 30, &now), "cannot replace answer after snapshot");
 	endpoint_fixture_destroy(&fixture);
+	CHECK(moved.backup_count == 3 && moved.backups[1].dial.count == 1 && endpoint_address_equal(&moved.backups[1].dial.items[0], AF_INET, ipv4[0]), "frozen DNS backup changed");
 	for (size_t i = 0; i < moved.backup_count; i++) {
 		CHECK(strcmp(route_endpoint_target_name(&moved, &moved.backups[i]), records[i + 1].target) == 0 && moved.backups[i].port == records[i + 1].port, "packed backup name or port changed");
 	}
